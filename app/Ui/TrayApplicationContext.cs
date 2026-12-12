@@ -1,0 +1,447 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using NHelper.Diagnostics;
+using NHelper.Engine;
+using NHelper.Enums;
+using NHelper.Helpers;
+using NHelper.Localization;
+using NHelper.Managers;
+
+namespace NHelper.Ui;
+
+/// <summary>
+/// Single-process WinForms application host managing the system tray icon,
+/// MainPopupForm, left-docked FansPowerForm, ExtraForm, OsdForm, and TelemetryOverlayForm.
+/// </summary>
+public sealed class TrayApplicationContext : ApplicationContext
+{
+    private readonly NHelperEngine _engine;
+    private readonly NotifyIcon _trayIcon;
+    private readonly ContextMenuStrip _trayMenu;
+    private readonly OsdForm _osd;
+    private TelemetryOverlayForm? _overlay;
+
+    private MainPopupForm? _mainPopup;
+    private FansPowerForm? _fansForm;
+    private ExtraForm? _extraForm;
+
+    private Icon? _currentTrayIcon;
+    private PowerProfile? _lastIconProfile;
+    private TrayIconStyle? _lastIconStyle;
+    private AccentPreset? _lastIconAccent;
+    private int _lastIconTemp = -1;
+
+    private EventWaitHandle? _showEvent;
+    private RegisteredWaitHandle? _showWaitReg;
+    private readonly Control _uiMarshal;
+    private bool _exiting;
+
+    public TrayApplicationContext(NHelperEngine engine)
+    {
+        _engine = engine;
+
+        // Hidden control guarantees BeginInvoke marshaling on the WinForms UI thread even before any Form opens.
+        _uiMarshal = new Control();
+        _uiMarshal.CreateControl();
+
+        _osd = new OsdForm();
+        _trayMenu = BuildTrayMenu();
+        _trayIcon = new NotifyIcon
+        {
+            Visible = true,
+            Text = AppIdentity.ProductName,
+            ContextMenuStrip = _trayMenu
+        };
+        _trayIcon.MouseUp += OnTrayMouseUp;
+
+        _engine.TelemetryUpdated += OnTelemetryUpdated;
+        _engine.StateChanged += OnStateChanged;
+        _engine.ModeOsdRequested += (mode, sub) => RunOnUi(() => _osd.ShowMode(mode, sub));
+        _engine.StatusOsdRequested += (title, sub) => RunOnUi(() => _osd.ShowStatus(title, sub));
+        _engine.ToggleMainPopupRequested += () => RunOnUi(ToggleMainPopup);
+        _engine.ToggleOverlayRequested += enabled => RunOnUi(() => SetOverlayVisible(enabled));
+        _engine.KeepAwakeRequested += (disp, sys) => RunOnUi(() => KeepAwake.Apply(disp, sys));
+
+        AppEvents.AppearanceChanged += () => RunOnUi(RefreshTrayIconAndMenu);
+        AppEvents.LanguageChanged += () => RunOnUi(RebuildTrayMenu);
+
+        _engine.Start();
+        RefreshTrayIcon(force: true);
+
+        if (_engine.OverlayEnabled)
+            SetOverlayVisible(true);
+
+        SetupSingleInstanceShowListener();
+
+        // If started interactively without --minimized, show the sleek popup near tray on launch
+        bool startMinimized = Array.Exists(Environment.GetCommandLineArgs(),
+            a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase));
+        if (!startMinimized)
+            ShowMainPopup();
+    }
+
+    private void SetupSingleInstanceShowListener()
+    {
+        try
+        {
+            _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppIdentity.ShowWindowEvent);
+            _showWaitReg = ThreadPool.RegisterWaitForSingleObject(
+                _showEvent,
+                (_, _) => RunOnUi(ShowMainPopup),
+                null,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Tray: could not create single-instance wakeup event.", ex);
+        }
+    }
+
+    private void OnTrayMouseUp(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        // If clicking the tray icon just deactivated & auto-hid the popup <250ms ago, keep it hidden.
+        if (_mainPopup is { IsDisposed: false, Visible: false } &&
+            DateTime.UtcNow - _mainPopup.LastHiddenUtc < TimeSpan.FromMilliseconds(250))
+        {
+            return;
+        }
+        ToggleMainPopup();
+    }
+
+    private void ToggleMainPopup()
+    {
+        if (_mainPopup is { IsDisposed: false, Visible: true })
+        {
+            _mainPopup.Hide();
+            return;
+        }
+        ShowMainPopup();
+    }
+
+    private void ShowMainPopup()
+    {
+        if (_exiting) return;
+        if (_mainPopup == null || _mainPopup.IsDisposed)
+        {
+            _mainPopup = new MainPopupForm(
+                _engine,
+                openFansPower: ToggleFansPowerForm,
+                openExtra: OpenExtraForm,
+                requestQuit: QuitApplication,
+                hasOwnedChildFocused: HasSecondaryWindowActive,
+                onHidden: ScheduleMemoryTrimIfIdle);
+        }
+
+        _mainPopup.RefreshFromEngine();
+        _mainPopup.PositionNearTray();
+
+        // Reliably lift above any foreground browser/game when triggered from Nitro key or hotkey
+        _mainPopup.TopMost = true;
+        if (!_mainPopup.Visible) _mainPopup.Show();
+        _mainPopup.BringToFront();
+        _mainPopup.Activate();
+        SetForegroundWindow(_mainPopup.Handle);
+        _mainPopup.TopMost = false;
+    }
+
+    private bool HasSecondaryWindowActive()
+    {
+        bool fansActive = _fansForm is { IsDisposed: false, Visible: true } && (_fansForm.ContainsFocus || Form.ActiveForm == _fansForm);
+        bool extraActive = _extraForm is { IsDisposed: false, Visible: true } && (_extraForm.ContainsFocus || Form.ActiveForm == _extraForm);
+        return fansActive || extraActive;
+    }
+
+    private void ToggleFansPowerForm()
+    {
+        if (_fansForm is { IsDisposed: false, Visible: true })
+        {
+            _fansForm.Close();
+            return;
+        }
+
+        if (_fansForm == null || _fansForm.IsDisposed)
+        {
+            _fansForm = new FansPowerForm(_engine);
+            _fansForm.FormClosed += (_, _) =>
+            {
+                _fansForm = null;
+                ScheduleMemoryTrimIfIdle();
+            };
+        }
+
+        _fansForm.LoadStateFromEngine();
+        if (_mainPopup is { IsDisposed: false, Visible: true })
+            _fansForm.PositionLeftOf(_mainPopup);
+        else
+            _fansForm.StartPosition = FormStartPosition.CenterScreen;
+
+        _fansForm.Show();
+        _fansForm.Activate();
+        SetForegroundWindow(_fansForm.Handle);
+    }
+
+    private void OpenExtraForm()
+    {
+        if (_extraForm == null || _extraForm.IsDisposed)
+        {
+            _extraForm = new ExtraForm(_engine, () => _osd.ShowMode(_engine.CurrentProfile, AppIdentity.ProductName));
+            _extraForm.FormClosed += (_, _) =>
+            {
+                _extraForm = null;
+                ScheduleMemoryTrimIfIdle();
+            };
+        }
+
+        _extraForm.LoadAllData();
+        if (_mainPopup is { IsDisposed: false, Visible: true })
+            _extraForm.PositionNear(_mainPopup);
+        else
+            _extraForm.StartPosition = FormStartPosition.CenterScreen;
+
+        if (!_extraForm.Visible) _extraForm.Show();
+        _extraForm.Activate();
+        SetForegroundWindow(_extraForm.Handle);
+    }
+
+    private void ScheduleMemoryTrimIfIdle()
+    {
+        if (_exiting) return;
+        bool anyVisible =
+            (_mainPopup is { IsDisposed: false, Visible: true }) ||
+            (_fansForm is { IsDisposed: false, Visible: true }) ||
+            (_extraForm is { IsDisposed: false, Visible: true });
+        if (anyVisible) return;
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                using var cur = Process.GetCurrentProcess();
+                SetProcessWorkingSetSize(cur.Handle, -1, -1);
+            }
+            catch { }
+        });
+    }
+
+    private void SetOverlayVisible(bool visible)
+    {
+        if (visible)
+        {
+            if (_overlay == null || _overlay.IsDisposed)
+                _overlay = new TelemetryOverlayForm(_engine.GpuManager);
+            _overlay.SetOverlayActive(true);
+        }
+        else
+        {
+            _overlay?.SetOverlayActive(false);
+        }
+    }
+
+    private ContextMenuStrip BuildTrayMenu()
+    {
+        var menu = new ContextMenuStrip
+        {
+            Renderer = new NMenuRenderer(),
+            ShowImageMargin = false
+        };
+        PopulateMenu(menu);
+        return menu;
+    }
+
+    private void RebuildTrayMenu()
+    {
+        _trayMenu.Items.Clear();
+        PopulateMenu(_trayMenu);
+        RefreshTrayIcon(force: true);
+    }
+
+    private void PopulateMenu(ContextMenuStrip menu)
+    {
+        var openItem = new ToolStripMenuItem(Loc.Get("NH_TrayShow")) { Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+        openItem.Click += (_, _) => ShowMainPopup();
+        menu.Items.Add(openItem);
+        menu.Items.Add(new ToolStripSeparator());
+
+        var allowed = _engine.GetAllowedModes(_engine.IsAcPower);
+        foreach (var mode in allowed)
+        {
+            var label = mode switch
+            {
+                PowerProfile.Eco => Loc.Get("NH_ModeEco"),
+                PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
+                PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
+                PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
+                PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
+                _ => mode.ToString()
+            };
+            AddModeItem(menu, mode, label);
+        }
+
+        menu.Items.Add(new ToolStripSeparator());
+
+        var fansItem = new ToolStripMenuItem(Loc.Get("NH_TrayFans"));
+        fansItem.Click += (_, _) => ToggleFansPowerForm();
+        menu.Items.Add(fansItem);
+
+        var extraItem = new ToolStripMenuItem(Loc.Get("NH_TrayExtra"));
+        extraItem.Click += (_, _) => OpenExtraForm();
+        menu.Items.Add(extraItem);
+
+        var osdItem = new ToolStripMenuItem(Loc.Get("NH_OverlayEnable")) { Checked = _engine.OverlayEnabled };
+        osdItem.Click += (_, _) => _engine.SetOverlayEnabled(!_engine.OverlayEnabled);
+        menu.Items.Add(osdItem);
+
+        var awakeItem = new ToolStripMenuItem(Loc.IsRussian ? "Keep Awake (не спать)" : "Keep Awake (prevent sleep)")
+        {
+            Checked = _engine.KeepAwakeEnabled
+        };
+        awakeItem.Click += (_, _) => _engine.SetKeepAwake(!_engine.KeepAwakeEnabled);
+        menu.Items.Add(awakeItem);
+
+        menu.Items.Add(new ToolStripSeparator());
+
+        var quitItem = new ToolStripMenuItem(Loc.Get("NH_BtnQuit"));
+        quitItem.Click += (_, _) => QuitApplication();
+        menu.Items.Add(quitItem);
+    }
+
+    private void AddModeItem(ContextMenuStrip menu, PowerProfile profile, string text)
+    {
+        var item = new ToolStripMenuItem(text)
+        {
+            Checked = _engine.CurrentProfile == profile,
+            Enabled = AcerWmiManager.IsModeAllowed(profile, _engine.IsAcPower)
+        };
+        item.Click += (_, _) => _ = _engine.SetPowerModeAsync(profile);
+        menu.Items.Add(item);
+    }
+
+    private void RefreshTrayIconAndMenu()
+    {
+        RebuildTrayMenu();
+        RefreshTrayIcon(force: true);
+    }
+
+    private void RefreshTrayIcon(bool force = false)
+    {
+        var style = NTheme.TrayStyle;
+        var accent = NTheme.Accent;
+        var profile = _engine.CurrentProfile;
+        int temp = _engine.Telemetry.CpuTempC;
+
+        bool changed = force ||
+                       style != _lastIconStyle ||
+                       accent != _lastIconAccent ||
+                       profile != _lastIconProfile ||
+                       (style == TrayIconStyle.CpuTemp && temp != _lastIconTemp);
+
+        if (changed)
+        {
+            _lastIconStyle = style;
+            _lastIconAccent = accent;
+            _lastIconProfile = profile;
+            _lastIconTemp = temp;
+
+            var old = _currentTrayIcon;
+            _currentTrayIcon = NLogoRenderer.CreateTrayIcon(profile, style, temp > 0 ? temp : null, 32);
+            _trayIcon.Icon = _currentTrayIcon;
+            old?.Dispose();
+        }
+
+        var t = _engine.Telemetry;
+        string tip = t.CpuTempC > 0
+            ? $"{AppIdentity.ProductName} · {profile}\nCPU {t.CpuTempC}°C · GPU {(t.GpuSleepingD3 ? "D3" : $"{t.GpuTempC}°C")}"
+            : $"{AppIdentity.ProductName} · {profile}";
+        _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
+    }
+
+    private void OnTelemetryUpdated(NTelemetrySnapshot snapshot) => RunOnUi(() => RefreshTrayIcon(force: false));
+    private void OnStateChanged() => RunOnUi(RefreshTrayIconAndMenu);
+
+    private void RunOnUi(Action action)
+    {
+        if (_exiting || _uiMarshal.IsDisposed) return;
+        try
+        {
+            if (_uiMarshal.InvokeRequired) _uiMarshal.BeginInvoke(action);
+            else action();
+        }
+        catch { }
+    }
+
+    private void QuitApplication()
+    {
+        if (_exiting) return;
+        _exiting = true;
+
+        Logger.Info("Tray: exiting N-Helper cleanly.");
+        try { KeepAwake.Apply(false, false); } catch { }
+        try { _showWaitReg?.Unregister(null); } catch { }
+        try { _showEvent?.Dispose(); } catch { }
+
+        _trayIcon.Visible = false;
+        _trayIcon.Dispose();
+        _currentTrayIcon?.Dispose();
+        _trayMenu.Dispose();
+
+        _overlay?.Dispose();
+        _osd.Dispose();
+        _fansForm?.Dispose();
+        _extraForm?.Dispose();
+        _mainPopup?.Dispose();
+        _engine.Dispose();
+        _uiMarshal.Dispose();
+
+        ExitThread();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);
+
+    private sealed class NMenuRenderer : ToolStripProfessionalRenderer
+    {
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            using var b = new SolidBrush(NTheme.Current.Card);
+            e.Graphics.FillRectangle(b, e.AffectedBounds);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using var p = new Pen(NTheme.Current.Border);
+            e.Graphics.DrawRectangle(p, 0, 0, e.AffectedBounds.Width - 1, e.AffectedBounds.Height - 1);
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            var p = NTheme.Current;
+            var fill = e.Item.Selected && e.Item.Enabled ? NTheme.Blend(p.Card, p.Accent, p.IsDark ? 0.25f : 0.14f) : p.Card;
+            using var b = new SolidBrush(fill);
+            e.Graphics.FillRectangle(b, new Rectangle(2, 1, e.Item.Width - 4, e.Item.Height - 2));
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? NTheme.Current.TextPrimary : NTheme.Current.TextMuted;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            using var pen = new Pen(NTheme.Current.Divider);
+            int y = e.Item.Height / 2;
+            e.Graphics.DrawLine(pen, 8, y, e.Item.Width - 8, y);
+        }
+    }
+}

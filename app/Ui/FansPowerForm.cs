@@ -1,0 +1,1181 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+using NHelper.Engine;
+using NHelper.Enums;
+using NHelper.Helpers;
+using NHelper.Localization;
+using NHelper.Managers;
+using NHelper.Ui.Controls;
+
+namespace NHelper.Ui;
+
+/// <summary>
+/// Left-docked companion window to MainPopupForm.
+/// Left column: CPU (AMD Ryzen SMU or Intel PL1/PL2 Power Cap + EPP + Boost),
+/// GPU (dynamic NVIDIA OC/Temp/Clock/Whisper), PawnIO + Safety.
+/// Right column: Always-visible interactive CPU &amp; GPU fan curve editors with live sensor indicators.
+/// </summary>
+public sealed class FansPowerForm : NForm
+{
+    private readonly NHelperEngine _engine;
+    private bool _suppressUi;
+    private PowerProfile _editingProfile;
+
+    // Left Column
+    private NTabStrip _leftTabs = null!;
+    private Panel _pnlCpu = null!;
+    private Panel _pnlGpu = null!;
+    private Panel _pnlPawn = null!;
+
+    // CPU Tab — Shared
+    private Label _lblCpuExtTelemetry = null!;
+    private Label _lblEppTitle = null!;
+    private NComboBox _cmbEpp = null!;
+    private Label _lblBoostTitle = null!;
+    private NComboBox _cmbBoost = null!;
+    private NTileButton? _btnApplyCpu;
+    private NTileButton? _btnResetCpu;
+    private Label _lblCpuFeedback = null!;
+
+    // CPU Tab — AMD SMU
+    private Label? _lblSmuPresets;
+    private readonly NTileButton?[] _smuPresetBtns = new NTileButton?[5];
+    private readonly string[] _smuPresetKeys = { "Cool", "Quiet", "Balanced", "Performance", "Max" };
+    private Label? _lblStapmTitle, _lblStapmVal;
+    private NSlider? _sldStapm;
+    private Label? _lblSlowTitle, _lblSlowVal;
+    private NSlider? _sldSlow;
+    private Label? _lblFastTitle, _lblFastVal;
+    private NSlider? _sldFast;
+    private Label? _lblCpuTempTitle, _lblCpuTempVal;
+    private NSlider? _sldCpuTemp;
+    private CheckBox? _chkSmuAuto;
+
+    // CPU Tab — Intel PL1/PL2 Power Cap
+    private Label? _lblIntelHeader;
+    private Label? _lblPl1Title, _lblPl1Val;
+    private NSlider? _sldPl1;
+    private Label? _lblPl2Title, _lblPl2Val;
+    private NSlider? _sldPl2;
+    private Label? _lblIntelHint;
+
+    // CPU Tab — Generic Fallback
+    private Label? _lblCpuStockNotice;
+
+    // GPU Tab Controls
+    private Label _lblGpuLiveCard = null!;
+    private Label? _lblNoGpuNotice;
+    private Label? _lblCoreOcTitle, _lblCoreOcVal;
+    private NSlider? _sldCoreOc;
+    private Label? _lblMemOcTitle, _lblMemOcVal;
+    private NSlider? _sldMemOc;
+    private Label? _lblGpuTempTitle, _lblGpuTempVal;
+    private NSlider? _sldGpuTemp;
+    private Label? _lblGpuCapTitle, _lblGpuCapVal;
+    private NSlider? _sldGpuCap;
+    private Label? _lblGpuWhisper;
+    private NToggle? _tglGpuWhisper;
+    private NTileButton? _btnApplyGpu;
+    private NTileButton? _btnResetGpu;
+    private Label? _lblGpuFeedback;
+
+    // PawnIO Tab Controls
+    private NSectionHeader _hdrPawnDriver = null!;
+    private Label _lblPawnStatus = null!;
+    private NTileButton _btnPawnStart = null!;
+    private NTileButton _btnPawnStop = null!;
+    private NTileButton _btnPawnDownload = null!;
+    private Label _lblAutoAc = null!;
+    private NToggle _tglAutoAc = null!;
+    private Label _lblAntiThrottle = null!;
+    private NToggle _tglAntiThrottle = null!;
+    private Label _lblAtTempTitle = null!, _lblAtTempVal = null!;
+    private NSlider _sldAtTemp = null!;
+    private Label _lblFanRamp = null!;
+    private NComboBox _cmbFanRamp = null!;
+
+    // Right Column (Fan Curves)
+    private Panel _vertDivider = null!;
+    private NSectionHeader _hdrCurves = null!;
+    private NComboBox _cmbCurveProfile = null!;
+    private NTileButton _btnFanAuto = null!;
+    private NTileButton _btnFanMax = null!;
+    private NTileButton _btnFanCustom = null!;
+    private NFanCurveCanvas _cpuCanvas = null!;
+    private NFanCurveCanvas _gpuCanvas = null!;
+    private NTileButton _btnResetCurves = null!;
+    private NTileButton _btnApplyCurves = null!;
+
+    private PowerProfile[] _profileItems =
+    {
+        PowerProfile.Quiet,
+        PowerProfile.Balanced,
+        PowerProfile.Performance,
+        PowerProfile.Turbo,
+        PowerProfile.Eco
+    };
+
+    public FansPowerForm(NHelperEngine engine)
+    {
+        _engine = engine;
+        _editingProfile = engine.CurrentProfile;
+        ShowInTaskbar = false;
+        Text = Loc.Get("NH_FansWindowTitle");
+
+        // Build supported profile list from host laptop capabilities
+        var allModes = new List<PowerProfile>();
+        foreach (var m in _engine.GetAllowedModes(true).Concat(_engine.GetAllowedModes(false)))
+        {
+            if (!allModes.Contains(m)) allModes.Add(m);
+        }
+        if (allModes.Count > 0)
+            _profileItems = allModes.ToArray();
+        if (!_profileItems.Contains(_editingProfile))
+            _editingProfile = _profileItems[0];
+
+        BuildLayout();
+        ApplyLocalization();
+        ApplyTheme();
+        LoadStateFromEngine();
+
+        _engine.TelemetryUpdated += OnTelemetryUpdated;
+        _engine.StateChanged += OnStateChanged;
+        AppEvents.AppearanceChanged += OnAppearanceOrLangChanged;
+        AppEvents.LanguageChanged += OnAppearanceOrLangChanged;
+    }
+
+    public void SelectTab(int index) => _leftTabs.SelectedIndex = Math.Clamp(index, 0, 2);
+
+    public void PositionLeftOf(Form anchor)
+    {
+        var wa = Screen.FromControl(anchor).WorkingArea;
+        int gap = S(8);
+        int x = anchor.Left - Width - gap;
+        if (x < wa.Left + S(8)) x = wa.Left + S(8);
+        int y = Math.Clamp(anchor.Bottom - Height, wa.Top + S(8), Math.Max(wa.Top + S(8), wa.Bottom - Height - S(8)));
+        Location = new Point(x, y);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Escape)
+        {
+            Close();
+            e.Handled = true;
+        }
+    }
+
+    private void BuildLayout()
+    {
+        int w = S(780);
+        int h = S(614);
+        int pad = S(14);
+        int leftW = S(316);
+        int divX = pad + leftW + S(12);
+        int rightX = divX + S(13);
+        int rightW = w - rightX - pad;
+
+        ClientSize = new Size(w, h);
+
+        // --- Left Tab Strip ---
+        _leftTabs = new NTabStrip
+        {
+            Location = new Point(pad, pad),
+            Size = new Size(leftW, S(32))
+        };
+        _leftTabs.SelectedIndexChanged += (_, _) => SwitchLeftTab(_leftTabs.SelectedIndex);
+        Controls.Add(_leftTabs);
+
+        var leftBounds = new Rectangle(pad, pad + S(42), leftW, h - pad * 2 - S(42));
+        _pnlCpu = new Panel { Bounds = leftBounds, BackColor = Color.Transparent };
+        _pnlGpu = new Panel { Bounds = leftBounds, BackColor = Color.Transparent, Visible = false };
+        _pnlPawn = new Panel { Bounds = leftBounds, BackColor = Color.Transparent, Visible = false };
+        Controls.Add(_pnlCpu);
+        Controls.Add(_pnlGpu);
+        Controls.Add(_pnlPawn);
+
+        BuildCpuTab(leftW);
+        BuildGpuTab(leftW);
+        BuildPawnTab(leftW);
+
+        // --- Vertical Divider ---
+        _vertDivider = new Panel { Location = new Point(divX, pad), Size = new Size(1, h - pad * 2) };
+        Controls.Add(_vertDivider);
+
+        // --- Right Column: Fan Curves ---
+        int ry = pad;
+        _hdrCurves = new NSectionHeader
+        {
+            Location = new Point(rightX, ry + S(3)),
+            Size = new Size(rightW - S(124), S(24)),
+            IconKind = NIconKind.Fans
+        };
+        _cmbCurveProfile = new NComboBox
+        {
+            Location = new Point(rightX + rightW - S(118), ry),
+            Size = new Size(S(118), S(28))
+        };
+        _cmbCurveProfile.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi || _cmbCurveProfile.SelectedIndex < 0 || _cmbCurveProfile.SelectedIndex >= _profileItems.Length) return;
+            _editingProfile = _profileItems[_cmbCurveProfile.SelectedIndex];
+            LoadCurvesFor(_editingProfile);
+        };
+        Controls.Add(_hdrCurves);
+        Controls.Add(_cmbCurveProfile);
+        ry += S(36);
+
+        int btnW = (rightW - S(8)) / 3;
+        _btnFanAuto = new NTileButton
+        {
+            Location = new Point(rightX, ry),
+            Size = new Size(btnW, S(32)),
+            TileLayout = NTileLayout.TextOnly,
+            ActiveColor = NTheme.BalancedColor,
+            CornerRadius = 7
+        };
+        _btnFanAuto.Click += (_, _) => _ = _engine.SetFanModeAsync(AppFanMode.Auto);
+
+        _btnFanMax = new NTileButton
+        {
+            Location = new Point(rightX + btnW + S(4), ry),
+            Size = new Size(btnW, S(32)),
+            TileLayout = NTileLayout.TextOnly,
+            ActiveColor = NTheme.TurboColor,
+            CornerRadius = 7
+        };
+        _btnFanMax.Click += (_, _) => _ = _engine.SetFanModeAsync(AppFanMode.Max);
+
+        _btnFanCustom = new NTileButton
+        {
+            Location = new Point(rightX + (btnW + S(4)) * 2, ry),
+            Size = new Size(rightW - (btnW + S(4)) * 2, S(32)),
+            TileLayout = NTileLayout.TextOnly,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 7
+        };
+        _btnFanCustom.Click += (_, _) => _ = _engine.SetFanModeAsync(AppFanMode.Custom);
+
+        Controls.Add(_btnFanAuto);
+        Controls.Add(_btnFanMax);
+        Controls.Add(_btnFanCustom);
+        ry += S(42);
+
+        int canvasH = S(226);
+        _cpuCanvas = new NFanCurveCanvas
+        {
+            Location = new Point(rightX, ry),
+            Size = new Size(rightW, canvasH),
+            LineColor = NTheme.BalancedColor
+        };
+        Controls.Add(_cpuCanvas);
+        ry += canvasH + S(10);
+
+        _gpuCanvas = new NFanCurveCanvas
+        {
+            Location = new Point(rightX, ry),
+            Size = new Size(rightW, canvasH),
+            LineColor = NTheme.PerformanceColor
+        };
+        Controls.Add(_gpuCanvas);
+        ry += canvasH + S(12);
+
+        _btnResetCurves = new NTileButton
+        {
+            Location = new Point(rightX, ry),
+            Size = new Size(S(110), S(32)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnResetCurves.Click += (_, _) =>
+        {
+            _cpuCanvas.SetPoints(FanCurveHelper.GetDefaultCpuCurve(_editingProfile));
+            _gpuCanvas.SetPoints(FanCurveHelper.GetDefaultGpuCurve(_editingProfile));
+        };
+
+        _btnApplyCurves = new NTileButton
+        {
+            Location = new Point(rightX + rightW - S(170), ry),
+            Size = new Size(S(170), S(32)),
+            TileLayout = NTileLayout.TextOnly,
+            AccentFilled = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 7
+        };
+        _btnApplyCurves.Click += async (_, _) =>
+        {
+            await _engine.SaveAndApplyCurvesAsync(_editingProfile, _cpuCanvas.Points, _gpuCanvas.Points, activateCustom: true);
+        };
+
+        Controls.Add(_btnResetCurves);
+        Controls.Add(_btnApplyCurves);
+    }
+
+    private void BuildCpuTab(int w)
+    {
+        int y = 0;
+        _lblCpuExtTelemetry = new Label
+        {
+            Location = new Point(0, y),
+            Size = new Size(w, S(28)),
+            Font = new Font("Segoe UI", 7.9f, FontStyle.Bold, GraphicsUnit.Point),
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(S(8), 0, S(6), 0),
+            Tag = "card"
+        };
+        _pnlCpu.Controls.Add(_lblCpuExtTelemetry);
+        y += S(34);
+
+        if (_engine.IsAmdCpu)
+        {
+            _lblSmuPresets = MakeLabel(0, y, w, S(18), bold: true);
+            _pnlCpu.Controls.Add(_lblSmuPresets);
+            y += S(22);
+
+            int pw = (w - S(16)) / 5;
+            for (int i = 0; i < 5; i++)
+            {
+                string key = _smuPresetKeys[i];
+                var btn = new NTileButton
+                {
+                    Location = new Point(i * (pw + S(4)), y),
+                    Size = new Size(pw, S(28)),
+                    TileLayout = NTileLayout.TextOnly,
+                    CornerRadius = 6,
+                    Secondary = true,
+                    ActiveColor = NTheme.PerformanceColor
+                };
+                btn.Click += (_, _) => ApplySmuPresetToSliders(key);
+                _smuPresetBtns[i] = btn;
+                _pnlCpu.Controls.Add(btn);
+            }
+            y += S(38);
+
+            (_lblStapmTitle, _lblStapmVal, _sldStapm) = AddSliderRow(_pnlCpu, w, ref y, 15, 54, 1, v => $"{v} W");
+            (_lblSlowTitle, _lblSlowVal, _sldSlow) = AddSliderRow(_pnlCpu, w, ref y, 15, 54, 1, v => $"{v} W");
+            (_lblFastTitle, _lblFastVal, _sldFast) = AddSliderRow(_pnlCpu, w, ref y, 15, 65, 1, v => $"{v} W");
+            (_lblCpuTempTitle, _lblCpuTempVal, _sldCpuTemp) = AddSliderRow(_pnlCpu, w, ref y, 70, 95, 1, v => $"{v} °C");
+            y += S(4);
+        }
+        else if (_engine.IsIntelCpu)
+        {
+            _lblIntelHeader = MakeLabel(0, y, w, S(20), bold: true);
+            _pnlCpu.Controls.Add(_lblIntelHeader);
+            y += S(26);
+
+            (_lblPl1Title, _lblPl1Val, _sldPl1) = AddSliderRow(_pnlCpu, w, ref y, CpuPowerCap.FloorWatts, 115, 1, v => $"{v} W");
+            (_lblPl2Title, _lblPl2Val, _sldPl2) = AddSliderRow(_pnlCpu, w, ref y, CpuPowerCap.FloorWatts, 160, 1, v => $"{v} W");
+            _sldPl1.ValueChanged += (_, _) =>
+            {
+                if (_sldPl2 != null && _sldPl2.Value < _sldPl1.Value)
+                    _sldPl2.Value = _sldPl1.Value;
+            };
+            _sldPl2.ValueChanged += (_, _) =>
+            {
+                if (_sldPl1 != null && _sldPl1.Value > _sldPl2.Value)
+                    _sldPl1.Value = _sldPl2.Value;
+            };
+
+            _lblIntelHint = MakeLabel(0, y, w, S(44));
+            _pnlCpu.Controls.Add(_lblIntelHint);
+            y += S(52);
+        }
+        else
+        {
+            _lblCpuStockNotice = MakeLabel(0, y, w, S(56));
+            _pnlCpu.Controls.Add(_lblCpuStockNotice);
+            y += S(64);
+        }
+
+        // Shared Windows Power Controls (EPP + CPU Boost)
+        _lblEppTitle = MakeLabel(0, y, w, S(18));
+        _pnlCpu.Controls.Add(_lblEppTitle);
+        y += S(20);
+
+        _cmbEpp = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
+        _cmbEpp.Items.AddRange(new object[] { "0% — Max Performance", "33% — Performance", "50% — Balanced", "80% — Power Saver" });
+        _cmbEpp.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi || _engine.IsPreviewMode) return;
+            int[] map = { 0, 33, 50, 80 };
+            if (_cmbEpp.SelectedIndex >= 0 && _cmbEpp.SelectedIndex < map.Length)
+                _ = CpuPowerManager.ApplyEppAsync(_engine.IsAcPower, map[_cmbEpp.SelectedIndex]);
+        };
+        _pnlCpu.Controls.Add(_cmbEpp);
+        y += S(34);
+
+        _lblBoostTitle = MakeLabel(0, y, w, S(18));
+        _pnlCpu.Controls.Add(_lblBoostTitle);
+        y += S(20);
+
+        _cmbBoost = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
+        _cmbBoost.Items.AddRange(new object[] { "Disabled (0)", "Enabled (1)", "Aggressive (2)", "Efficient Aggressive (4)" });
+        _cmbBoost.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi || _engine.IsPreviewMode) return;
+            int[] map = { 0, 1, 2, 4 };
+            if (_cmbBoost.SelectedIndex >= 0 && _cmbBoost.SelectedIndex < map.Length)
+                _ = CpuPowerManager.ApplyBoostModeAsync(_engine.IsAcPower, map[_cmbBoost.SelectedIndex]);
+        };
+        _pnlCpu.Controls.Add(_cmbBoost);
+        y += S(38);
+
+        if (_engine.IsAmdCpu)
+        {
+            _chkSmuAuto = new CheckBox { Location = new Point(0, y), Size = new Size(w, S(22)) };
+            _chkSmuAuto.CheckedChanged += (_, _) =>
+            {
+                if (_suppressUi) return;
+                SettingsManager.Save("ManageAmdSmu", _chkSmuAuto.Checked ? 1 : 0);
+            };
+            _pnlCpu.Controls.Add(_chkSmuAuto);
+            y += S(28);
+        }
+
+        if (_engine.IsAmdCpu || _engine.IsIntelCpu)
+        {
+            _btnResetCpu = new NTileButton
+            {
+                Location = new Point(0, y),
+                Size = new Size(S(96), S(32)),
+                TileLayout = NTileLayout.TextOnly,
+                Secondary = true,
+                CornerRadius = 7
+            };
+            _btnResetCpu.Click += OnResetCpuClick;
+
+            _btnApplyCpu = new NTileButton
+            {
+                Location = new Point(S(104), y),
+                Size = new Size(w - S(104), S(32)),
+                TileLayout = NTileLayout.TextOnly,
+                AccentFilled = true,
+                ActiveColor = NTheme.PerformanceColor,
+                CornerRadius = 7
+            };
+            _btnApplyCpu.Click += OnApplyCpuClick;
+
+            _pnlCpu.Controls.Add(_btnResetCpu);
+            _pnlCpu.Controls.Add(_btnApplyCpu);
+            y += S(38);
+        }
+
+        _lblCpuFeedback = MakeLabel(0, y, w, S(36));
+        _pnlCpu.Controls.Add(_lblCpuFeedback);
+    }
+
+    private void BuildGpuTab(int w)
+    {
+        int y = 0;
+        _lblGpuLiveCard = new Label
+        {
+            Location = new Point(0, y),
+            Size = new Size(w, S(38)),
+            Font = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point),
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(S(8), 0, S(8), 0),
+            Tag = "card"
+        };
+        _pnlGpu.Controls.Add(_lblGpuLiveCard);
+        y += S(48);
+
+        if (!_engine.HasNvidiaGpu)
+        {
+            _lblNoGpuNotice = MakeLabel(0, y, w, S(76));
+            _pnlGpu.Controls.Add(_lblNoGpuNotice);
+            return;
+        }
+
+        (_lblCoreOcTitle, _lblCoreOcVal, _sldCoreOc) = AddSliderRow(_pnlGpu, w, ref y, -250, 250, 5, v => v > 0 ? $"+{v} MHz" : $"{v} MHz");
+        (_lblMemOcTitle, _lblMemOcVal, _sldMemOc) = AddSliderRow(_pnlGpu, w, ref y, -500, 1000, 25, v => v > 0 ? $"+{v} MHz" : $"{v} MHz");
+        (_lblGpuTempTitle, _lblGpuTempVal, _sldGpuTemp) = AddSliderRow(_pnlGpu, w, ref y, 70, 87, 1, v => $"{v} °C");
+        (_lblGpuCapTitle, _lblGpuCapVal, _sldGpuCap) = AddSliderRow(_pnlGpu, w, ref y, 0, 2550, 50, v => v < 1000 ? Loc.Get("NH_GpuNoCap") : $"{v} MHz");
+
+        y += S(10);
+        _lblGpuWhisper = MakeLabel(0, y + S(3), w - S(50), S(20));
+        _tglGpuWhisper = new NToggle { Location = new Point(w - S(42), y), Size = new Size(S(40), S(22)) };
+        _tglGpuWhisper.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressUi) _engine.SetWhisperMode(_tglGpuWhisper.Checked);
+        };
+        _pnlGpu.Controls.Add(_lblGpuWhisper);
+        _pnlGpu.Controls.Add(_tglGpuWhisper);
+        y += S(40);
+
+        _btnResetGpu = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(S(96), S(32)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnResetGpu.Click += OnResetGpuClick;
+
+        _btnApplyGpu = new NTileButton
+        {
+            Location = new Point(S(104), y),
+            Size = new Size(w - S(104), S(32)),
+            TileLayout = NTileLayout.TextOnly,
+            AccentFilled = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 7
+        };
+        _btnApplyGpu.Click += OnApplyGpuClick;
+
+        _pnlGpu.Controls.Add(_btnResetGpu);
+        _pnlGpu.Controls.Add(_btnApplyGpu);
+        y += S(40);
+
+        _lblGpuFeedback = MakeLabel(0, y, w, S(42));
+        _pnlGpu.Controls.Add(_lblGpuFeedback);
+    }
+
+    private void BuildPawnTab(int w)
+    {
+        int y = 0;
+        _hdrPawnDriver = new NSectionHeader { Location = new Point(0, y), Size = new Size(w, S(22)), IconKind = NIconKind.Shield };
+        _pnlPawn.Controls.Add(_hdrPawnDriver);
+        y += S(28);
+
+        _lblPawnStatus = MakeLabel(0, y, w, S(34), bold: true);
+        _pnlPawn.Controls.Add(_lblPawnStatus);
+        y += S(38);
+
+        int halfW = (w - S(8)) / 2;
+        _btnPawnStart = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(halfW, S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            ActiveColor = NTheme.EcoColor,
+            CornerRadius = 7
+        };
+        _btnPawnStart.Click += async (_, _) =>
+        {
+            if (_engine.IsPreviewMode) return;
+            var res = await PawnIoServiceController.ResumeDriverAsync();
+            _lblPawnStatus.Text = res.Detail;
+            LoadStateFromEngine();
+        };
+
+        _btnPawnStop = new NTileButton
+        {
+            Location = new Point(halfW + S(8), y),
+            Size = new Size(w - halfW - S(8), S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            ActiveColor = NTheme.Current.Warning,
+            CornerRadius = 7
+        };
+        _btnPawnStop.Click += async (_, _) =>
+        {
+            if (_engine.IsPreviewMode) return;
+            var res = await PawnIoServiceController.PauseForAntiCheatAsync();
+            _lblPawnStatus.Text = res.Detail;
+            LoadStateFromEngine();
+        };
+
+        _pnlPawn.Controls.Add(_btnPawnStart);
+        _pnlPawn.Controls.Add(_btnPawnStop);
+        y += S(40);
+
+        _btnPawnDownload = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(w, S(30)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            ActiveColor = NTheme.BalancedColor,
+            CornerRadius = 7,
+            Visible = false
+        };
+        _btnPawnDownload.Click += (_, _) => UpdateManager.OpenUrlInBrowser(AppIdentity.PawnIoUrl);
+        _pnlPawn.Controls.Add(_btnPawnDownload);
+        y += S(38);
+
+        _lblAutoAc = MakeLabel(0, y + S(2), w - S(50), S(34));
+        _tglAutoAc = new NToggle { Location = new Point(w - S(42), y + S(4)), Size = new Size(S(40), S(22)) };
+        _tglAutoAc.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressUi) AutoAntiCheatManager.IsEnabled = _tglAutoAc.Checked;
+        };
+        _pnlPawn.Controls.Add(_lblAutoAc);
+        _pnlPawn.Controls.Add(_tglAutoAc);
+        y += S(44);
+
+        _lblAntiThrottle = MakeLabel(0, y + S(2), w - S(50), S(34));
+        _tglAntiThrottle = new NToggle { Location = new Point(w - S(42), y + S(4)), Size = new Size(S(40), S(22)) };
+        _tglAntiThrottle.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressUi) _engine.SetAntiThrottle(_tglAntiThrottle.Checked, _sldAtTemp.Value);
+        };
+        _pnlPawn.Controls.Add(_lblAntiThrottle);
+        _pnlPawn.Controls.Add(_tglAntiThrottle);
+        y += S(44);
+
+        (_lblAtTempTitle, _lblAtTempVal, _sldAtTemp) = AddSliderRow(_pnlPawn, w, ref y, 75, 98, 1, v => $"{v} °C");
+        _sldAtTemp.ValueCommitted += (_, _) =>
+        {
+            if (!_suppressUi) _engine.SetAntiThrottle(_tglAntiThrottle.Checked, _sldAtTemp.Value);
+        };
+        y += S(10);
+
+        _lblFanRamp = MakeLabel(0, y, w, S(20));
+        _pnlPawn.Controls.Add(_lblFanRamp);
+        y += S(22);
+
+        _cmbFanRamp = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
+        _cmbFanRamp.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            string[] presets = { "Off", "Gentle", "Balanced", "Fast" };
+            if (_cmbFanRamp.SelectedIndex >= 0 && _cmbFanRamp.SelectedIndex < presets.Length)
+                SettingsManager.Save(NHelperEngine.FanRampPresetKey, presets[_cmbFanRamp.SelectedIndex]);
+        };
+        _pnlPawn.Controls.Add(_cmbFanRamp);
+    }
+
+    private (Label Title, Label Value, NSlider Slider) AddSliderRow(
+        Panel parent, int w, ref int y, int min, int max, int step, Func<int, string> format)
+    {
+        var lblTitle = MakeLabel(0, y, w - S(78), S(18));
+        var lblVal = new Label
+        {
+            Location = new Point(w - S(76), y),
+            Size = new Size(S(76), S(18)),
+            Font = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point),
+            TextAlign = ContentAlignment.MiddleRight,
+            BackColor = Color.Transparent
+        };
+        y += S(19);
+        var sld = new NSlider
+        {
+            Location = new Point(0, y),
+            Size = new Size(w, S(24)),
+            Minimum = min,
+            Maximum = max,
+            Step = step
+        };
+        sld.ValueChanged += (_, _) => lblVal.Text = format(sld.Value);
+        y += S(30);
+
+        parent.Controls.Add(lblTitle);
+        parent.Controls.Add(lblVal);
+        parent.Controls.Add(sld);
+        return (lblTitle, lblVal, sld);
+    }
+
+    private Label MakeLabel(int x, int y, int w, int h, bool bold = false) => new()
+    {
+        Location = new Point(x, y),
+        Size = new Size(w, h),
+        Font = new Font("Segoe UI", 8.5f, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point),
+        BackColor = Color.Transparent
+    };
+
+    private void SwitchLeftTab(int idx)
+    {
+        _pnlCpu.Visible = idx == 0;
+        _pnlGpu.Visible = idx == 1;
+        _pnlPawn.Visible = idx == 2;
+    }
+
+    private void ApplySmuPresetToSliders(string key)
+    {
+        if (AmdRyzenSmuManager.TryGetPreset(key, out var limits))
+            SetSmuSliders(limits);
+        else if (string.Equals(key, "Performance", StringComparison.OrdinalIgnoreCase))
+            SetSmuSliders(new AmdSmuLimits(45, 50, 60, 90));
+    }
+
+    private void SetSmuSliders(AmdSmuLimits l)
+    {
+        if (_sldStapm == null || _sldSlow == null || _sldFast == null || _sldCpuTemp == null) return;
+        _sldStapm.Value = Math.Clamp(l.StapmWatts, 15, 54);
+        _sldSlow.Value = Math.Clamp(l.SlowPptWatts, 15, 54);
+        _sldFast.Value = Math.Clamp(l.FastPptWatts, 15, 65);
+        _sldCpuTemp.Value = Math.Clamp(l.TempLimitC, 70, 95);
+        _lblStapmVal!.Text = $"{_sldStapm.Value} W";
+        _lblSlowVal!.Text = $"{_sldSlow.Value} W";
+        _lblFastVal!.Text = $"{_sldFast.Value} W";
+        _lblCpuTempVal!.Text = $"{_sldCpuTemp.Value} °C";
+    }
+
+    private async void OnResetCpuClick(object? sender, EventArgs e)
+    {
+        if (_engine.IsAmdCpu)
+        {
+            var def = AmdRyzenSmuManager.GetDefaultLimits(_engine.CurrentProfile, !_engine.IsAcPower);
+            SetSmuSliders(def);
+            AmdRyzenSmuManager.ClearSavedFor(_engine.CurrentProfile, !_engine.IsAcPower);
+            _lblCpuFeedback.Text = Loc.IsRussian ? "Лимиты сброшены к заводским." : "Reset to stock limits.";
+            _lblCpuFeedback.ForeColor = NTheme.Current.TextSecondary;
+            return;
+        }
+
+        if (_engine.IsIntelCpu && _btnResetCpu != null)
+        {
+            _btnResetCpu.Enabled = false;
+            try
+            {
+                var res = await _engine.ResetIntelPowerCapAsync(_engine.CurrentProfile);
+                _lblCpuFeedback.Text = res.Message;
+                _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
+                LoadStateFromEngine();
+            }
+            finally
+            {
+                _btnResetCpu.Enabled = true;
+            }
+        }
+    }
+
+    private async void OnApplyCpuClick(object? sender, EventArgs e)
+    {
+        if (_engine.IsAmdCpu && _sldStapm != null && _sldSlow != null && _sldFast != null && _sldCpuTemp != null)
+        {
+            var limits = new AmdSmuLimits(_sldStapm.Value, _sldSlow.Value, _sldFast.Value, _sldCpuTemp.Value);
+            AmdRyzenSmuManager.SaveFor(_engine.CurrentProfile, !_engine.IsAcPower, limits);
+            SettingsManager.Save("ManageAmdSmu", 1);
+            if (_chkSmuAuto != null) _chkSmuAuto.Checked = true;
+
+            if (_engine.IsPreviewMode)
+            {
+                _lblCpuFeedback.Text = $"SMU Preview: {limits.StapmWatts}W / {limits.SlowPptWatts}W / {limits.FastPptWatts}W · {limits.TempLimitC}°C";
+                return;
+            }
+
+            if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
+            try
+            {
+                var res = await AmdRyzenSmuManager.ApplyAsync(_engine.CurrentProfile, !_engine.IsAcPower, limits, "ui");
+                _lblCpuFeedback.Text = res.Message;
+                _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
+            }
+            finally
+            {
+                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = true;
+            }
+        }
+        else if (_engine.IsIntelCpu && _sldPl1 != null && _sldPl2 != null)
+        {
+            if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
+            try
+            {
+                var res = await _engine.ApplyIntelPowerCapAsync(_engine.CurrentProfile, _sldPl1.Value, _sldPl2.Value);
+                _lblCpuFeedback.Text = res.Message;
+                _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
+            }
+            finally
+            {
+                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = true;
+            }
+        }
+    }
+
+    private void OnApplyGpuClick(object? sender, EventArgs e)
+    {
+        if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
+        int core = _sldCoreOc.Value;
+        int mem = _sldMemOc.Value;
+        int temp = _sldGpuTemp.Value;
+        int cap = _sldGpuCap.Value < 1000 ? 0 : _sldGpuCap.Value;
+        var profile = _engine.CurrentProfile;
+
+        SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, (core != 0 || mem != 0) ? 1 : 0);
+        SettingsManager.Save($"GpuCore_{profile}", core);
+        SettingsManager.Save($"GpuMem_{profile}", mem);
+        GpuThermalTarget.SaveFor(profile, temp);
+        GpuClockLimit.SaveFor(profile, cap);
+
+        if (_engine.IsPreviewMode)
+        {
+            _lblGpuFeedback!.Text = $"{_engine.GpuName} Preview: Core {core:+#;-#;0} / Mem {mem:+#;-#;0} · {temp}°C";
+            return;
+        }
+
+        string? err = null;
+        bool ok = _engine.GpuManager?.TrySetClocks(core, mem, out err, "ui") ?? false;
+        var tRes = GpuThermalTarget.Apply(temp);
+        var cRes = GpuClockLimit.Apply(cap > 0 ? cap : null, core);
+
+        _lblGpuFeedback!.Text = ok ? $"{tRes.Message}" : (err ?? cRes.Message);
+        _lblGpuFeedback.ForeColor = ok ? NTheme.Current.Success : NTheme.Current.Warning;
+    }
+
+    private void OnResetGpuClick(object? sender, EventArgs e)
+    {
+        if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
+        _sldCoreOc.Value = 0;
+        _sldMemOc.Value = 0;
+        _sldGpuTemp.Value = 87;
+        _sldGpuCap.Value = 0;
+        UpdateGpuSliderLabels();
+
+        SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, 0);
+        if (!_engine.IsPreviewMode)
+        {
+            string? msg = null;
+            _engine.GpuManager?.TryClearAppliedOffsets(out msg);
+            GpuThermalTarget.Apply(null);
+            GpuClockLimit.Apply(null, 0);
+            if (_lblGpuFeedback != null) _lblGpuFeedback.Text = msg ?? "Reset";
+        }
+    }
+
+    private void UpdateGpuSliderLabels()
+    {
+        if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
+        _lblCoreOcVal!.Text = _sldCoreOc.Value > 0 ? $"+{_sldCoreOc.Value} MHz" : $"{_sldCoreOc.Value} MHz";
+        _lblMemOcVal!.Text = _sldMemOc.Value > 0 ? $"+{_sldMemOc.Value} MHz" : $"{_sldMemOc.Value} MHz";
+        _lblGpuTempVal!.Text = $"{_sldGpuTemp.Value} °C";
+        _lblGpuCapVal!.Text = _sldGpuCap.Value < 1000 ? Loc.Get("NH_GpuNoCap") : $"{_sldGpuCap.Value} MHz";
+    }
+
+    public void ApplyLocalization()
+    {
+        Text = Loc.Get("NH_FansWindowTitle");
+        _leftTabs.SetTabs(Loc.Get("NH_TabCpu"), Loc.Get("NH_TabGpu"), Loc.Get("NH_TabPawn"));
+
+        if (_lblSmuPresets != null)
+        {
+            _lblSmuPresets.Text = Loc.Get("NH_SmuPresets");
+            _smuPresetBtns[0]!.Text = Loc.Get("NH_PresetCool");
+            _smuPresetBtns[1]!.Text = Loc.Get("NH_PresetQuiet");
+            _smuPresetBtns[2]!.Text = Loc.Get("NH_PresetBalanced");
+            _smuPresetBtns[3]!.Text = Loc.Get("NH_PresetPerf");
+            _smuPresetBtns[4]!.Text = Loc.Get("NH_PresetMax");
+            _lblStapmTitle!.Text = Loc.Get("NH_SmuStapm");
+            _lblSlowTitle!.Text = Loc.Get("NH_SmuSlow");
+            _lblFastTitle!.Text = Loc.Get("NH_SmuFast");
+            _lblCpuTempTitle!.Text = Loc.Get("NH_SmuTemp");
+            if (_chkSmuAuto != null) _chkSmuAuto.Text = Loc.Get("NH_AutoApply");
+        }
+
+        if (_lblIntelHeader != null)
+        {
+            _lblIntelHeader.Text = Loc.Get("NH_IntelCapHeader");
+            _lblPl1Title!.Text = Loc.Get("NH_IntelPl1");
+            _lblPl2Title!.Text = Loc.Get("NH_IntelPl2");
+        }
+
+        if (_lblCpuStockNotice != null)
+            _lblCpuStockNotice.Text = Loc.Get("NH_CpuStockNotice");
+
+        _lblEppTitle.Text = Loc.Get("NH_WinPowerMode");
+        _lblBoostTitle.Text = Loc.Get("NH_CpuBoost");
+        if (_btnApplyCpu != null) _btnApplyCpu.Text = Loc.Get("NH_Apply");
+        if (_btnResetCpu != null) _btnResetCpu.Text = Loc.Get("NH_Reset");
+
+        if (_lblNoGpuNotice != null)
+        {
+            _lblNoGpuNotice.Text = Loc.Get("NH_GpuNotDetected");
+        }
+        else
+        {
+            _lblCoreOcTitle!.Text = Loc.Get("NH_GpuCoreOc");
+            _lblMemOcTitle!.Text = Loc.Get("NH_GpuMemOc");
+            _lblGpuTempTitle!.Text = Loc.Get("NH_GpuTempTarget");
+            _lblGpuCapTitle!.Text = Loc.Get("NH_GpuClockCap");
+            _lblGpuWhisper!.Text = Loc.Get("NH_GpuWhisper");
+            _btnApplyGpu!.Text = Loc.Get("NH_Apply");
+            _btnResetGpu!.Text = Loc.Get("NH_Reset");
+        }
+
+        _hdrPawnDriver.Title = Loc.Get("NH_PawnDriverSection");
+        _btnPawnStart.Text = Loc.Get("NH_PawnStart");
+        _btnPawnStop.Text = Loc.Get("NH_PawnStop");
+        _btnPawnDownload.Text = Loc.Get("NH_PawnDownload");
+        _lblAutoAc.Text = Loc.Get("NH_AutoAntiCheat");
+        _lblAntiThrottle.Text = Loc.Get("NH_AntiThrottle");
+        _lblAtTempTitle.Text = Loc.Get("NH_AntiThrottleThresh");
+        _lblFanRamp.Text = Loc.Get("NH_FanRampLabel");
+
+        _suppressUi = true;
+        int prevRamp = Math.Max(0, _cmbFanRamp.SelectedIndex);
+        _cmbFanRamp.Items.Clear();
+        _cmbFanRamp.Items.AddRange(new object[]
+        {
+            Loc.Get("Loc_RampOff"),
+            Loc.Get("Loc_RampGentle"),
+            Loc.Get("Loc_RampBalanced"),
+            Loc.Get("Loc_RampFast")
+        });
+        _cmbFanRamp.SelectedIndex = Math.Min(prevRamp, _cmbFanRamp.Items.Count - 1);
+
+        int prevProf = Array.IndexOf(_profileItems, _editingProfile);
+        _cmbCurveProfile.Items.Clear();
+        foreach (var prof in _profileItems)
+        {
+            _cmbCurveProfile.Items.Add(prof switch
+            {
+                PowerProfile.Eco => Loc.Get("NH_ModeEco"),
+                PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
+                PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
+                PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
+                PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
+                _ => prof.ToString()
+            });
+        }
+        _cmbCurveProfile.SelectedIndex = Math.Max(0, prevProf);
+        _suppressUi = false;
+
+        _hdrCurves.Title = Loc.Get("NH_FanCurvesTitle");
+        _btnFanAuto.Text = Loc.Get("NH_FanAuto");
+        _btnFanMax.Text = Loc.Get("NH_FanMax");
+        _btnFanCustom.Text = Loc.Get("NH_FanCustom");
+        _cpuCanvas.Title = Loc.Get("NH_CpuFanGraph");
+        _gpuCanvas.Title = Loc.Get("NH_GpuFanGraph");
+        _btnResetCurves.Text = Loc.Get("NH_ResetCurves");
+        _btnApplyCurves.Text = Loc.Get("NH_ApplyCurves");
+
+        UpdateGpuSliderLabels();
+    }
+
+    public override void ApplyTheme()
+    {
+        base.ApplyTheme();
+        var p = NTheme.Current;
+        if (_pnlCpu != null) _pnlCpu.BackColor = p.Surface;
+        if (_pnlGpu != null) _pnlGpu.BackColor = p.Surface;
+        if (_pnlPawn != null) _pnlPawn.BackColor = p.Surface;
+        if (_vertDivider != null) _vertDivider.BackColor = p.Divider;
+        if (_lblCpuExtTelemetry != null)
+        {
+            _lblCpuExtTelemetry.BackColor = p.Card;
+            _lblCpuExtTelemetry.ForeColor = p.TextPrimary;
+        }
+        if (_lblGpuLiveCard != null)
+        {
+            _lblGpuLiveCard.BackColor = p.Card;
+            _lblGpuLiveCard.ForeColor = p.TextPrimary;
+        }
+        SetSecondaryColors(_pnlCpu, p);
+        SetSecondaryColors(_pnlGpu, p);
+        SetSecondaryColors(_pnlPawn, p);
+    }
+
+    private static void SetSecondaryColors(Control? parent, NPalette p)
+    {
+        if (parent == null) return;
+        foreach (Control c in parent.Controls)
+        {
+            if (c is Label lbl && lbl.Tag as string != "card")
+                lbl.ForeColor = lbl.Font.Bold ? p.TextPrimary : p.TextSecondary;
+        }
+    }
+
+    public void LoadStateFromEngine()
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired) { try { BeginInvoke(new Action(LoadStateFromEngine)); } catch { } return; }
+
+        _suppressUi = true;
+        try
+        {
+            var profile = _engine.CurrentProfile;
+            if (_engine.IsAmdCpu)
+            {
+                var smu = AmdRyzenSmuManager.LoadFor(profile, !_engine.IsAcPower);
+                SetSmuSliders(smu);
+                if (_chkSmuAuto != null)
+                    _chkSmuAuto.Checked = SettingsManager.Get("ManageAmdSmu", 0) == 1;
+            }
+            else if (_engine.IsIntelCpu && _sldPl1 != null && _sldPl2 != null)
+            {
+                LoadIntelCapState(profile);
+            }
+
+            if (_cmbEpp.SelectedIndex < 0) _cmbEpp.SelectedIndex = 2;
+            if (_cmbBoost.SelectedIndex < 0) _cmbBoost.SelectedIndex = 3;
+
+            if (_engine.HasNvidiaGpu && _sldCoreOc != null && _sldMemOc != null && _sldGpuTemp != null && _sldGpuCap != null)
+            {
+                _sldCoreOc.Value = Math.Clamp(SettingsManager.Get($"GpuCore_{profile}", 0), -250, 250);
+                _sldMemOc.Value = Math.Clamp(SettingsManager.Get($"GpuMem_{profile}", 0), -500, 1000);
+                var savedT = GpuThermalTarget.SavedFor(profile);
+                _sldGpuTemp.Value = Math.Clamp(savedT > 0 ? savedT : 87, 70, 87);
+                var savedCap = GpuClockLimit.SavedFor(profile);
+                _sldGpuCap.Value = savedCap >= 1000 ? Math.Clamp(savedCap, 1000, 2550) : 0;
+                UpdateGpuSliderLabels();
+                if (_tglGpuWhisper != null) _tglGpuWhisper.Checked = _engine.WhisperModeEnabled;
+            }
+
+            _tglAutoAc.Checked = AutoAntiCheatManager.IsEnabled;
+            _tglAntiThrottle.Checked = _engine.AntiThrottleEnabled;
+            _sldAtTemp.Value = _engine.AntiThrottleThresholdC;
+            _lblAtTempVal.Text = $"{_sldAtTemp.Value} °C";
+
+            var ramp = SettingsManager.Get(NHelperEngine.FanRampPresetKey, "Balanced");
+            _cmbFanRamp.SelectedIndex = ramp switch { "Off" => 0, "Gentle" => 1, "Fast" => 3, _ => 2 };
+
+            _btnFanAuto.Active = _engine.CurrentFanMode == AppFanMode.Auto;
+            _btnFanMax.Active = _engine.CurrentFanMode == AppFanMode.Max;
+            _btnFanCustom.Active = _engine.CurrentFanMode == AppFanMode.Custom;
+
+            bool editable = _engine.CurrentFanMode == AppFanMode.Custom || _engine.IsPreviewMode;
+            _cpuCanvas.Interactive = editable;
+            _gpuCanvas.Interactive = editable;
+
+            LoadCurvesFor(_editingProfile);
+            UpdateTelemetry(_engine.Telemetry);
+        }
+        finally
+        {
+            _suppressUi = false;
+        }
+    }
+
+    private void LoadIntelCapState(PowerProfile profile)
+    {
+        if (_sldPl1 == null || _sldPl2 == null || _lblIntelHint == null) return;
+
+        int maxPl1 = 65;
+        int maxPl2 = 115;
+        int curPl1 = 45;
+        int curPl2 = 80;
+        bool writable = true;
+
+        if (_engine.IsPreviewMode)
+        {
+            maxPl1 = _engine.Telemetry.IntelAskPl1W ?? 65;
+            maxPl2 = _engine.Telemetry.IntelAskPl2W ?? 115;
+            curPl1 = _engine.Telemetry.IntelPl1W ?? 45;
+            curPl2 = _engine.Telemetry.IntelPl2W ?? 80;
+            _lblIntelHint.Text = Loc.IsRussian
+                ? $"Потолок прошивки для {profile}: PL1 {maxPl1}W / PL2 {maxPl2}W (безопасное снижение)."
+                : $"Firmware ceiling for {profile}: PL1 {maxPl1}W / PL2 {maxPl2}W (lower-only safe cap).";
+        }
+        else if (!PawnIo.Answers)
+        {
+            writable = false;
+            _lblIntelHint.Text = Loc.Get("NH_IntelNoPawnHint");
+        }
+        else if (!CpuPowerCap.IsWritable())
+        {
+            writable = false;
+            _lblIntelHint.Text = Loc.Get("NH_IntelMsrLocked");
+        }
+        else
+        {
+            var ceilings = CpuPowerCap.Ceilings(profile);
+            if (ceilings is { Pl1: >= CpuPowerCap.FloorWatts, Pl2: >= CpuPowerCap.FloorWatts } c)
+            {
+                maxPl1 = c.Pl1;
+                maxPl2 = c.Pl2;
+            }
+            var saved = CpuPowerCap.SavedFor(profile);
+            var applied = CpuPowerCap.Applied();
+            curPl1 = saved.Pl1 > 0 ? saved.Pl1 : applied?.Pl1 ?? maxPl1;
+            curPl2 = saved.Pl2 > 0 ? saved.Pl2 : applied?.Pl2 ?? maxPl2;
+            _lblIntelHint.Text = Loc.IsRussian
+                ? $"Потолок прошивки: PL1 {maxPl1}W / PL2 {maxPl2}W. Лимиты ограничены сверху запросом EC."
+                : $"Firmware ceiling: PL1 {maxPl1}W / PL2 {maxPl2}W. Caps never exceed firmware limits.";
+        }
+
+        _sldPl1.Maximum = Math.Max(CpuPowerCap.FloorWatts + 5, maxPl1);
+        _sldPl2.Maximum = Math.Max(CpuPowerCap.FloorWatts + 5, maxPl2);
+        _sldPl1.Value = Math.Clamp(curPl1, _sldPl1.Minimum, _sldPl1.Maximum);
+        _sldPl2.Value = Math.Clamp(curPl2, _sldPl2.Minimum, _sldPl2.Maximum);
+        _lblPl1Val!.Text = $"{_sldPl1.Value} W";
+        _lblPl2Val!.Text = $"{_sldPl2.Value} W";
+
+        _sldPl1.Enabled = writable;
+        _sldPl2.Enabled = writable;
+        if (_btnApplyCpu != null) _btnApplyCpu.Enabled = writable;
+        if (_btnResetCpu != null) _btnResetCpu.Enabled = writable;
+    }
+
+    private void LoadCurvesFor(PowerProfile profile)
+    {
+        _cpuCanvas.SetPoints(_engine.GetCpuCurve(profile));
+        _gpuCanvas.SetPoints(_engine.GetGpuCurve(profile));
+    }
+
+    private void UpdateTelemetry(NTelemetrySnapshot t)
+    {
+        _cpuCanvas.UpdateLiveSensor(t.CpuTempC > 0 ? t.CpuTempC : null, t.CpuRpm > 0 ? t.CpuRpm : null);
+        _gpuCanvas.UpdateLiveSensor(t.GpuTempC > 0 ? t.GpuTempC : null, t.GpuRpm > 0 ? t.GpuRpm : null);
+
+        if (_engine.IsAmdCpu)
+        {
+            var vc = t.CpuVcoreV is > 0.2 ? $"{t.CpuVcoreV.Value.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}V" : "--";
+            var pm = t.PmStapmW is > 0 ? $"PM {t.PmStapmW.Value:0}/{t.PmSlowW ?? 0:0}/{t.PmFastW ?? 0:0}W" : "PM --";
+            var igpu = t.IgpuLoadPct.HasValue
+                ? $"{_engine.IgpuName} {t.IgpuLoadPct.Value}%{(t.IgpuVramUsedMb is > 0 ? $" ({t.IgpuVramUsedMb}MB)" : "")}"
+                : $"{_engine.IgpuName} --";
+            _lblCpuExtTelemetry.Text = $"Vcore {vc} · {pm} · {igpu}";
+        }
+        else if (_engine.IsIntelCpu)
+        {
+            var msr = t.IntelPl1W is > 0 ? $"MSR {t.IntelPl1W}/{t.IntelPl2W ?? 0}W" : "MSR --";
+            var ask = t.IntelAskPl1W is > 0 ? $"Ask {t.IntelAskPl1W}/{t.IntelAskPl2W ?? 0}W" : "Ask --";
+            _lblCpuExtTelemetry.Text = $"{_engine.CpuName} · {msr} · {ask}";
+        }
+        else
+        {
+            var clk = t.CpuClockMhz is > 0 ? $"{t.CpuClockMhz} MHz" : "--";
+            _lblCpuExtTelemetry.Text = $"{_engine.CpuName} · {clk}";
+        }
+
+        if (!_engine.HasNvidiaGpu)
+        {
+            _lblGpuLiveCard.Text = $"{_engine.IgpuName} · Integrated Graphics";
+        }
+        else
+        {
+            _lblGpuLiveCard.Text = t.GpuSleepingD3
+                ? $"{_engine.GpuName} · {Loc.Get("NH_GpuD3Sleep")} · {t.GpuTempC}°C"
+                : $"{_engine.GpuName} · {t.GpuTempC}°C · {t.GpuClockMhz ?? 0} MHz · {t.GpuWatts?.ToString("0") ?? "--"}W";
+        }
+
+        string backend = _engine.IsAmdCpu ? "SMU + MSR" : _engine.IsIntelCpu ? "MSR + MCHBAR" : "Driver";
+        _lblPawnStatus.Text = t.PawnState switch
+        {
+            PawnIoDriverState.Running => $"● {Loc.Get("NH_StatusPawnOk")} ({_engine.CpuName} · {backend})",
+            PawnIoDriverState.PausedForAntiCheat => $"● {Loc.Get("NH_StatusPawnPaused")}",
+            _ => $"● {Loc.Get("NH_StatusPawnOff")}"
+        };
+        _btnPawnDownload.Visible = t.PawnState == PawnIoDriverState.NotInstalled;
+    }
+
+    private void OnTelemetryUpdated(NTelemetrySnapshot t)
+    {
+        if (IsDisposed || !Visible) return;
+        try { BeginInvoke(new Action(() => UpdateTelemetry(t))); } catch { }
+    }
+
+    private void OnStateChanged() => LoadStateFromEngine();
+
+    private void OnAppearanceOrLangChanged()
+    {
+        if (IsDisposed) return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                ApplyLocalization();
+                ApplyTheme();
+                LoadStateFromEngine();
+            }));
+        }
+        catch { }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _engine.TelemetryUpdated -= OnTelemetryUpdated;
+            _engine.StateChanged -= OnStateChanged;
+            AppEvents.AppearanceChanged -= OnAppearanceOrLangChanged;
+            AppEvents.LanguageChanged -= OnAppearanceOrLangChanged;
+        }
+        base.Dispose(disposing);
+    }
+}

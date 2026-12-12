@@ -1,0 +1,330 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using NHelper.Diagnostics;
+using NHelper.Enums;
+using NHelper.Helpers;
+using NHelper.Localization;
+
+namespace NHelper.Managers;
+
+/// <summary>
+/// One named bundle of settings. Every part is optional: a scene that only changes the fans must not
+/// also move the power mode, so each field has a toggle. The tray applies a scene in one pass; the
+/// dashboards only write the request.
+///
+/// The display rate is deliberately not part of a scene. Per-monitor rates already belong to the
+/// display's own AC/DC setting, and a scene that carried one would fight an undock.
+/// </summary>
+public sealed class Scene
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("n");
+    public string Name { get; set; } = "";
+
+    /// <summary>A free line the cards show under the summary; empty hides it.</summary>
+    public string Description { get; set; } = "";
+
+    public bool SetProfile { get; set; } = true;
+    public PowerProfile Profile { get; set; } = PowerProfile.Performance;
+
+    public bool SetFan { get; set; } = true;
+    public AppFanMode Fan { get; set; } = AppFanMode.Auto;
+
+    /// <summary>
+    /// CoolBoost, where APGeAction function 7 is CoolBoost. Off means "leave it alone"; the editor
+    /// only offers the choice on a model that reports the function.
+    /// </summary>
+    public bool SetCoolBoost { get; set; }
+    public bool CoolBoostOn { get; set; }
+
+    /// <summary>
+    /// CPU tuning: the processor boost mode on every board, plus the package power limits on an Intel
+    /// board where PawnIo is present. The min/max state is not here; it is a property of the profile.
+    /// </summary>
+    public bool SetCpu { get; set; }
+    public int CpuBoost { get; set; } = -1;
+
+    /// <summary>The boost option's own name, so a card reads like the SETUP dropdown.</summary>
+    public string CpuBoostName { get; set; } = "";
+
+    public int CpuPl1 { get; set; }
+    public int CpuPl2 { get; set; }
+
+    /// <summary>
+    /// Opt-in GPU tuning: offsets, the thermal target and a clock cap. All of it is saved onto the
+    /// power mode the scene applies and recorded as the GPU tuning profile, so the watchdog keeps
+    /// re-asserting it and a later mode change leaves it alone.
+    /// A zero thermal target or clock cap means the driver default / no cap.
+    /// </summary>
+    public bool SetGpu { get; set; }
+    public int GpuCore { get; set; }
+    public int GpuMemory { get; set; }
+    public int GpuThermal { get; set; }
+    public int GpuClock { get; set; }
+
+    public bool SetAudio { get; set; }
+    public string Audio { get; set; } = "";
+
+    /// <summary>The one-line summary the cards show.</summary>
+    [JsonIgnore]
+    public string Summary
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (SetProfile) parts.Add(LocalizedProfile(Profile));
+            if (SetFan) parts.Add(LocalizedFan(Fan));
+            if (SetCoolBoost)
+                parts.Add(Loc.IsRussian
+                    ? (CoolBoostOn ? "CoolBoost вкл" : "CoolBoost выкл")
+                    : (CoolBoostOn ? "CoolBoost on" : "CoolBoost off"));
+            if (SetCpu) parts.Add(CpuSummary());
+            if (SetGpu) parts.Add(GpuSummary());
+            if (SetAudio && !string.IsNullOrWhiteSpace(Audio)) parts.Add(DtsTrueHarmony.LabelFor(Audio));
+            return parts.Count == 0
+                ? (Loc.IsRussian ? "Ничего не меняет" : "Changes nothing yet")
+                : string.Join(" · ", parts);
+        }
+    }
+
+    private static string LocalizedProfile(PowerProfile profile) => profile switch
+    {
+        PowerProfile.Eco => Loc.Get("Loc_ModeEco"),
+        PowerProfile.Quiet => Loc.Get("Loc_ModeQuiet"),
+        PowerProfile.Balanced => Loc.Get("Loc_ModeBalanced"),
+        PowerProfile.Performance => Loc.Get("Loc_ModePerformance"),
+        PowerProfile.Turbo => Loc.Get("Loc_ModeTurbo"),
+        _ => profile.ToString()
+    };
+
+    private static string LocalizedFan(AppFanMode fan) => fan switch
+    {
+        AppFanMode.Auto => Loc.IsRussian ? "Кулеры: Авто" : "Auto fans",
+        AppFanMode.Max => Loc.IsRussian ? "Кулеры: Макс" : "Max fans",
+        AppFanMode.Custom => Loc.IsRussian ? "Кулеры: Свои" : "Custom fans",
+        _ => $"{fan} fans"
+    };
+
+    private string CpuSummary()
+    {
+        var text = CpuBoost >= 0
+            ? $"CPU {CpuBoostName}".TrimEnd()
+            : "CPU";
+        if (CpuPl1 > 0 || CpuPl2 > 0) text += $" {CpuPl1}/{CpuPl2} {(Loc.IsRussian ? "Вт" : "W")}";
+        return text;
+    }
+
+    internal string GpuSummary()
+    {
+        var text = $"GPU {NvidiaGpuManager.FormatOffset(GpuCore)}/{NvidiaGpuManager.FormatOffset(GpuMemory)}";
+        if (GpuThermal > 0) text += $" · {TemperatureDisplay.Short(GpuThermal)}";
+        if (GpuClock > 0) text += $" · {GpuClock} {(Loc.IsRussian ? "МГц" : "MHz")}";
+        return text;
+    }
+}
+
+/// <summary>
+/// The scene list, stored as one JSON value. The dashboards write it and bump <see cref="SceneStore.RequestKey"/>;
+/// the tray watches that value and applies the scene. No cross-process signal is needed.
+/// </summary>
+public static class SceneStore
+{
+    public const string ScenesKey = "Scenes";
+    public const string ActiveKey = "ActiveScene";
+
+    /// <summary>The scenes the power source applies when Auto-Switch is on.</summary>
+    public const string AutoSwitchAcKey = "AutoSwitchSceneAc";
+    public const string AutoSwitchDcKey = "AutoSwitchSceneDc";
+
+    /// <summary>The seeded scenes Auto-Switch starts on: daily on AC, quiet on battery.</summary>
+    public const string DefaultAcSceneId = "daily-occasion";
+    public const string DefaultDcSceneId = "quiet-occasion";
+
+    /// <summary>
+    /// Bumped on every apply so clicking the same scene again re-runs it. The tray follows this
+    /// value, not the active id, which only changes when the choice changes.
+    /// </summary>
+    public const string RequestKey = "SceneRequest";
+
+    /// <summary>Written by every save, so the tray's tracker can tell a save from a manual change.</summary>
+    private const string SavedAtKey = "SceneSavedAt";
+
+    private const string SeededKey = "ScenesSeeded";
+    private const int MaxScenes = 24;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    /// <summary>
+    /// The three scenes a fresh install starts with. Their ids are fixed so a later build can point
+    /// a power-source default at one without having to match on a name the user may have edited.
+    /// </summary>
+    public static List<Scene> Defaults() =>
+    [
+        new() { Id = "quiet-occasion", Name = Loc.IsRussian ? "Тихий сценарий" : "Quiet occasion", Profile = PowerProfile.Quiet, Fan = AppFanMode.Auto },
+        new() { Id = "daily-occasion", Name = Loc.IsRussian ? "Повседневный сценарий" : "Daily occasion", Profile = PowerProfile.Balanced, Fan = AppFanMode.Auto },
+        new() { Id = "gaming-occasion", Name = Loc.IsRussian ? "Игровой сценарий" : "Gaming occasion", Profile = PowerProfile.Performance, Fan = AppFanMode.Max }
+    ];
+
+    public static List<Scene> Load()
+    {
+        SeedDefaultsIfNeeded();
+
+        var json = SettingsManager.Get(ScenesKey, "");
+        if (string.IsNullOrWhiteSpace(json))
+            return new List<Scene>();
+
+        try
+        {
+            var scenes = JsonSerializer.Deserialize<List<Scene>>(json, JsonOptions);
+            return Sanitize(scenes ?? new List<Scene>());
+        }
+        catch (JsonException ex)
+        {
+            Logger.Warn("Scenes: the saved list is not valid JSON; ignoring it.", ex);
+            return new List<Scene>();
+        }
+    }
+
+    /// <summary>
+    /// Writes the three starter scenes once. An install that already has scenes - or deliberately
+    /// emptied the list - is never re-seeded; the flag is what distinguishes that from a fresh one.
+    /// </summary>
+    private static void SeedDefaultsIfNeeded()
+    {
+        if (SettingsManager.Get(SeededKey, 0) == 1) return;
+
+        SettingsManager.Save(SeededKey, 1);
+
+        if (!string.IsNullOrWhiteSpace(SettingsManager.Get(ScenesKey, ""))) return;
+
+        var scenes = Defaults();
+        SettingsManager.Save(ScenesKey, JsonSerializer.Serialize(scenes, JsonOptions));
+        Logger.Info($"Scenes: created the starter scenes ({string.Join(", ", scenes.Select(scene => scene.Name))}).");
+    }
+
+    public static void Save(IEnumerable<Scene> scenes)
+    {
+        // Stamped first: a tracker tick that lands between the stamp and the JSON sees the save
+        // and stands down instead of reading the list mid-write.
+        SettingsManager.Save(SavedAtKey, DateTime.UtcNow.Ticks);
+
+        var clean = Sanitize(scenes);
+        SettingsManager.Save(ScenesKey, JsonSerializer.Serialize(clean, JsonOptions));
+
+        // An active scene that was deleted leaves no id behind for the tray to chase.
+        var active = SettingsManager.Get(ActiveKey, "");
+        if (!string.IsNullOrEmpty(active) && clean.All(scene => scene.Id != active))
+            SettingsManager.Save(ActiveKey, "");
+    }
+
+    public static string ActiveId => SettingsManager.Get(ActiveKey, "");
+
+    /// <summary>
+    /// When the list was last written. The tray's scene tracker reads it so a dashboard save that
+    /// has landed but has not been applied yet is not mistaken for a manual change.
+    /// </summary>
+    public static DateTime SavedAt => new(SettingsManager.Get(SavedAtKey, 0L), DateTimeKind.Utc);
+
+    /// <summary>The scene id Auto-Switch applies on that power source.</summary>
+    public static string AutoSwitchId(bool online) => SettingsManager.Get(
+        online ? AutoSwitchAcKey : AutoSwitchDcKey,
+        online ? DefaultAcSceneId : DefaultDcSceneId);
+
+    /// <summary>The Auto-Switch scene for a power source, or null when it was deleted.</summary>
+    public static Scene? AutoSwitchScene(bool online)
+    {
+        var id = AutoSwitchId(online);
+        return Load().FirstOrDefault(scene => scene.Id == id);
+    }
+
+    /// <summary>The last apply request; it changes on every click, including a repeat of the same scene.</summary>
+    public static string Request => SettingsManager.Get(RequestKey, "");
+
+    public static void SetActive(string id)
+    {
+        SettingsManager.Save(ActiveKey, id ?? "");
+        SettingsManager.Save(RequestKey, $"{id}|{Guid.NewGuid():n}");
+    }
+
+    public static List<Scene> Sanitize(IEnumerable<Scene> scenes)
+    {
+        var clean = new List<Scene>();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var scene in scenes)
+        {
+            scene.Name = (scene.Name ?? "").Trim();
+            if (scene.Name.Length == 0) continue;
+
+            scene.Description = (scene.Description ?? "").Trim();
+            if (scene.Description.Length > 200) scene.Description = scene.Description[..200];
+
+            // A duplicate name is confusing on a card, not an error: keep the first.
+            if (!names.Add(scene.Name)) continue;
+
+            if (string.IsNullOrWhiteSpace(scene.Id)) scene.Id = Guid.NewGuid().ToString("n");
+
+            // A hand-edited settings file can repeat an id; the tray would then apply the first only.
+            if (!ids.Add(scene.Id)) scene.Id = Guid.NewGuid().ToString("n");
+
+            if (!Enum.IsDefined(scene.Profile)) scene.Profile = PowerProfile.Performance;
+            if (!Enum.IsDefined(scene.Fan) || scene.Fan == AppFanMode.Leave) scene.Fan = AppFanMode.Auto;
+
+            scene.CpuBoost = scene.CpuBoost < 0 ? -1 : scene.CpuBoost;
+            scene.CpuBoostName = (scene.CpuBoostName ?? "").Trim();
+            scene.CpuPl1 = Math.Clamp(scene.CpuPl1, 0, 500);
+            scene.CpuPl2 = Math.Clamp(scene.CpuPl2, 0, 500);
+
+            scene.GpuCore = Math.Clamp(scene.GpuCore, NvidiaGpuManager.MinCoreOffset, NvidiaGpuManager.MaxCoreOffset);
+            scene.GpuMemory = Math.Clamp(scene.GpuMemory, NvidiaGpuManager.MinMemoryOffset, NvidiaGpuManager.MaxMemoryOffset);
+            scene.GpuThermal = Math.Clamp(scene.GpuThermal, 0, 120);
+            scene.GpuClock = Math.Clamp(scene.GpuClock, 0, 4000);
+
+            scene.Audio = (scene.Audio ?? "").Trim();
+
+            clean.Add(scene);
+            if (clean.Count >= MaxScenes) break;
+        }
+
+        return clean;
+    }
+
+    /// <summary>The diagnostics bundle: the scenes and which one is active.</summary>
+    public static Dictionary<string, object?> GetDiagnosticsSnapshot()
+    {
+        var scenes = Load();
+        return new Dictionary<string, object?>
+        {
+            ["activeScene"] = ActiveId,
+            ["count"] = scenes.Count,
+            ["scenes"] = scenes.Select(scene => new
+            {
+                scene.Name,
+                scene.SetProfile,
+                profile = scene.SetProfile ? scene.Profile.ToString() : null,
+                scene.SetFan,
+                fan = scene.SetFan ? scene.Fan.ToString() : null,
+                scene.SetCoolBoost,
+                coolBoost = scene.SetCoolBoost ? scene.CoolBoostOn : (bool?)null,
+                scene.SetCpu,
+                cpuBoost = scene.SetCpu ? (int?)scene.CpuBoost : null,
+                cpuBoostName = scene.SetCpu ? scene.CpuBoostName : null,
+                cpuPl1 = scene.SetCpu ? (int?)scene.CpuPl1 : null,
+                cpuPl2 = scene.SetCpu ? (int?)scene.CpuPl2 : null,
+                scene.SetGpu,
+                gpuCore = scene.SetGpu ? (int?)scene.GpuCore : null,
+                gpuMemory = scene.SetGpu ? (int?)scene.GpuMemory : null,
+                gpuThermal = scene.SetGpu ? (int?)scene.GpuThermal : null,
+                gpuClock = scene.SetGpu ? (int?)scene.GpuClock : null,
+                scene.SetAudio,
+                audio = scene.SetAudio ? scene.Audio : null
+            }).ToList()
+        };
+    }
+}

@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in N-Helper
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Laptop Model
+      description: Exact Acer Nitro / Predator model (shown in N-Helper's title bar)
+      placeholder: "e.g. Nitro ANV16-41 / Nitro AN515-58 / Predator PHN16-72"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: N-Helper Version
+      placeholder: "e.g. v1.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear steps to reproduce and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics Bundle (.zip)
+      description: Open Extra -> System -> Diagnostics to export NHelper-Diagnostics-*.zip (serial numbers are automatically excluded) and drag-and-drop it here.

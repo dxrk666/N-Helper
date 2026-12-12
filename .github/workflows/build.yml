@@ -1,0 +1,45 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore NHelper.sln
+
+      - name: Build (Release)
+        run: dotnet build NHelper.sln -c Release --no-restore
+
+      - name: Run unit tests
+        run: dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release --no-build --verbosity normal
+
+      - name: Publish single-file artifact check
+        run: >
+          dotnet publish app/NHelper.csproj -c Release -r win-x64
+          --no-self-contained
+          -p:PublishSingleFile=true
+          -p:DebugType=None
+          -p:DebugSymbols=false
+          -o dist
+
+      - name: Upload CI build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NHelper-win-x64-ci
+          path: dist/NHelper.exe
+          retention-days: 7

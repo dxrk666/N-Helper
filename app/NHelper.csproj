@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>NHelper</AssemblyName>
+    <RootNamespace>NHelper</RootNamespace>
+    <Nullable>enable</Nullable>
+    <UseWPF>false</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <NoWarn>$(NoWarn);WFO0003;WFO1000</NoWarn>
+    <ApplicationIcon Condition="Exists('../assets/nhelper.ico')">../assets/nhelper.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <InformationalVersion>1.0.0</InformationalVersion>
+    <Product>N-Helper</Product>
+    <Company>N-Helper</Company>
+    <Authors>N-Helper Contributors</Authors>
+    <Copyright>© 2026 N-Helper Contributors (MIT)</Copyright>
+    <Description>Lightweight single-process WinForms hardware control utility for Acer Nitro and Predator laptops.</Description>
+    <DebugType Condition="'$(Configuration)' == 'Release'">embedded</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Management" Version="10.0.10" />
+    <PackageReference Include="NvAPIWrapper.Net" Version="0.8.1.101" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- PawnIO modules (LGPL-2.1, licence in assets/pawnio/COPYING). -->
+    <EmbeddedResource Include="..\assets\pawnio\IntelMSR.bin" Link="assets\pawnio\IntelMSR.bin"
+                      LogicalName="NHelper.assets.pawnio.IntelMSR.bin" />
+    <EmbeddedResource Include="..\assets\pawnio\IntelMCHBAR.bin" Link="assets\pawnio\IntelMCHBAR.bin"
+                      LogicalName="NHelper.assets.pawnio.IntelMCHBAR.bin" />
+    <EmbeddedResource Include="..\assets\pawnio\AMDFamily17.bin" Link="assets\pawnio\AMDFamily17.bin"
+                      LogicalName="NHelper.assets.pawnio.AMDFamily17.bin" />
+    <EmbeddedResource Include="..\assets\pawnio\RyzenSMU.bin" Link="assets\pawnio\RyzenSMU.bin"
+                      LogicalName="NHelper.assets.pawnio.RyzenSMU.bin" />
+    <EmbeddedResource Include="Localization\Strings.ru.xml" LogicalName="NHelper.Localization.Strings.ru.xml" WithCulture="false" />
+    <EmbeddedResource Include="Localization\Strings.en.xml" LogicalName="NHelper.Localization.Strings.en.xml" WithCulture="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="NHelper.Tests" />
+  </ItemGroup>
+</Project>

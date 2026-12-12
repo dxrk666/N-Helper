@@ -1,0 +1,1162 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Linq;
+using System.Windows.Forms;
+using NHelper.Engine;
+using NHelper.Enums;
+using NHelper.Helpers;
+using NHelper.Localization;
+using NHelper.Managers;
+using NHelper.Ui.Controls;
+
+namespace NHelper.Ui;
+
+/// <summary>
+/// Compact, zero-scroll, hardware-adaptive bottom-right tray popup for Acer Nitro &amp; Predator laptops.
+/// Dynamically adapts modes, GPU/MUX/Advanced Optimus, refresh rates, 4-Zone RGB vs Single-Color keyboard,
+/// CoolBoost, DTS Audio, and Battery Calibration to whatever hardware the host laptop actually supports.
+/// </summary>
+public sealed class MainPopupForm : NForm
+{
+    private readonly NHelperEngine _engine;
+    private readonly Action _openFansPower;
+    private readonly Action _openExtra;
+    private readonly Action _requestQuit;
+    private readonly Func<bool> _hasOwnedChildFocused;
+    private readonly Action? _onHidden;
+
+    private bool _pinned;
+    private bool _suppressUiEvents;
+    private DateTime _suppressAutoHideUntilUtc = DateTime.MinValue;
+    private readonly ToolTip _toolTip = new();
+
+    private IReadOnlyList<PowerProfile> _displayedModes = Array.Empty<PowerProfile>();
+    private int _lowRefreshHz = 60;
+    private int _highRefreshHz = 165;
+    private bool _hasMultiRefresh = true;
+
+    public DateTime LastHiddenUtc { get; private set; } = DateTime.MinValue;
+
+    public void HoldOpenBriefly(int milliseconds = 1500)
+    {
+        var target = DateTime.UtcNow.AddMilliseconds(milliseconds);
+        if (target > _suppressAutoHideUntilUtc)
+            _suppressAutoHideUntilUtc = target;
+    }
+
+    // Header
+    private Panel _headerPanel = null!;
+    private NTileButton _btnPin = null!;
+
+    // Section 1: Performance Mode
+    private Panel _secPerf = null!;
+    private NSectionHeader _hdrPerf = null!;
+    private TableLayoutPanel _tblModes = null!;
+    private NTileButton _btnEco = null!;
+    private NTileButton _btnQuiet = null!;
+    private NTileButton _btnBalanced = null!;
+    private NTileButton _btnPerf = null!;
+    private NTileButton _btnTurbo = null!;
+    private NTileButton _btnFansPower = null!;
+
+    // Section 2: GPU Mode (auto-hidden on iGPU-only laptops)
+    private Panel _secGpu = null!;
+    private NSectionHeader _hdrGpu = null!;
+    private TableLayoutPanel _tblGpu = null!;
+    private NTileButton _btnGpuHybrid = null!;
+    private NTileButton _btnGpuDiscrete = null!;
+    private NTileButton _btnGpuOptimus = null!;
+    private NTileButton _btnWhisper = null!;
+
+    // Section 3: Screen (auto-adapts Hz & Overdrive)
+    private Panel _secScreen = null!;
+    private NSectionHeader _hdrScreen = null!;
+    private TableLayoutPanel _tblScreen = null!;
+    private NTileButton _btnScreenAuto = null!;
+    private NTileButton _btnScreenLow = null!;
+    private NTileButton _btnScreenHigh = null!;
+    private NTileButton _btnOverdrive = null!;
+
+    // Section 4: Keyboard, CoolBoost & Audio
+    private Panel _secKbdAudio = null!;
+    private NSectionHeader _hdrKbdAudio = null!;
+    private Label _lblBacklight = null!;
+    private int[] _kbdLevels = { 0, 25, 50, 75, 100 };
+    private NTileButton[] _kbdSteps = Array.Empty<NTileButton>();
+    private NTileButton _btnAutoOff = null!;
+    private NComboBox? _cmbRgbEffect;
+    private NTileButton? _btnRgbColor;
+    private NTileButton? _btnRgbLevel;
+    private Label _lblDts = null!;
+    private NComboBox _cmbDts = null!;
+    private NTileButton _btnCoolBoost = null!;
+
+    // Section 5: Battery Care
+    private Panel _secBattery = null!;
+    private NSectionHeader _hdrBattery = null!;
+    private Panel _batteryCard = null!;
+    private Label _lblBatLimit = null!;
+    private NToggle _tglBat80 = null!;
+    private NTileButton _btnCalibrate = null!;
+
+    // Bottom Status + Quick Strip + Footer
+    private Panel _secFooter = null!;
+    private Panel _divider = null!;
+    private Label _lblStatus = null!;
+    private NTileButton _btnOsd = null!;
+    private NTileButton _btnWinLock = null!;
+    private CheckBox _chkStartup = null!;
+    private Label _lblVersion = null!;
+    private NTileButton _btnExtra = null!;
+    private NTileButton _btnQuit = null!;
+
+    private static readonly KeyboardEffect[] RgbEffects =
+    {
+        KeyboardEffect.Static,
+        KeyboardEffect.Breathing,
+        KeyboardEffect.Wave,
+        KeyboardEffect.Zoom,
+        KeyboardEffect.Neon,
+        KeyboardEffect.Shifting
+    };
+
+    public MainPopupForm(
+        NHelperEngine engine,
+        Action openFansPower,
+        Action openExtra,
+        Action requestQuit,
+        Func<bool> hasOwnedChildFocused,
+        Action? onHidden = null)
+    {
+        _engine = engine;
+        _openFansPower = openFansPower;
+        _openExtra = openExtra;
+        _requestQuit = requestQuit;
+        _hasOwnedChildFocused = hasOwnedChildFocused;
+        _onHidden = onHidden;
+
+        _pinned = SettingsManager.Get(NTheme.PinMainPopupKey, 0) == 1;
+        ShowInTaskbar = false;
+        Text = AppIdentity.ProductName;
+
+        BuildLayout();
+        ApplyLocalization();
+        ApplyTheme();
+        RefreshFromEngine();
+
+        _engine.TelemetryUpdated += OnEngineTelemetryUpdated;
+        _engine.StateChanged += OnEngineStateChanged;
+        AppEvents.AppearanceChanged += OnAppearanceOrLangChanged;
+        AppEvents.LanguageChanged += OnAppearanceOrLangChanged;
+    }
+
+    public bool Pinned
+    {
+        get => _pinned;
+        set
+        {
+            _pinned = value;
+            SettingsManager.Save(NTheme.PinMainPopupKey, value ? 1 : 0);
+            UpdatePinButton();
+        }
+    }
+
+    public void PositionNearTray()
+    {
+        var screen = Screen.FromPoint(Cursor.Position);
+        var wa = screen.WorkingArea;
+        int margin = S(10);
+        Location = new Point(
+            Math.Max(wa.Left + margin, wa.Right - Width - margin),
+            Math.Max(wa.Top + margin, wa.Bottom - Height - margin));
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible && !_engine.IsPreviewMode)
+        {
+            LastHiddenUtc = DateTime.UtcNow;
+            _onHidden?.Invoke();
+        }
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Escape)
+        {
+            Hide();
+            e.Handled = true;
+        }
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        bool autoHide = SettingsManager.Get(NTheme.AutoHidePopupKey, 1) == 1;
+        if (!autoHide || _pinned || _engine.IsPreviewMode) return;
+        if (DateTime.UtcNow < _suppressAutoHideUntilUtc) return;
+
+        BeginInvoke(new Action(() =>
+        {
+            if (IsDisposed || !Visible || _pinned) return;
+            if (DateTime.UtcNow < _suppressAutoHideUntilUtc) return;
+            if (ContainsFocus || _hasOwnedChildFocused()) return;
+            if (Bounds.Contains(Cursor.Position)) return;
+            Hide();
+        }));
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (e.CloseReason == CloseReason.UserClosing && !_engine.IsPreviewMode)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        base.OnFormClosing(e);
+    }
+
+    private void BuildLayout()
+    {
+        int w = S(448);
+        int pad = S(14);
+        int cw = w - pad * 2;
+
+        // --- Header Strip ---
+        _headerPanel = new Panel { Location = new Point(pad, S(10)), Size = new Size(cw, S(30)), BackColor = Color.Transparent };
+        _headerPanel.Paint += OnPaintHeader;
+        _btnPin = new NTileButton
+        {
+            Location = new Point(cw - S(30), S(1)),
+            Size = new Size(S(28), S(28)),
+            IconKind = _pinned ? NIconKind.PinFilled : NIconKind.Pin,
+            TileLayout = NTileLayout.IconLeft,
+            Text = "",
+            CornerRadius = 7,
+            Secondary = true,
+            ActiveColor = NTheme.PerformanceColor
+        };
+        _btnPin.Click += (_, _) => Pinned = !Pinned;
+        _headerPanel.Controls.Add(_btnPin);
+        Controls.Add(_headerPanel);
+
+        // --- Section 1: Performance Mode ---
+        _secPerf = MakeSectionPanel(pad, cw, S(94));
+        _hdrPerf = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Performance };
+        _secPerf.Controls.Add(_hdrPerf);
+
+        _tblModes = new TableLayoutPanel
+        {
+            Location = new Point(0, S(24)),
+            Size = new Size(cw, S(64)),
+            RowCount = 1,
+            ColumnCount = 5,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        _tblModes.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        _btnEco = MakeModeTile(NIconKind.Eco, NTheme.EcoColor, () => _ = _engine.SetPowerModeAsync(PowerProfile.Eco));
+        _btnQuiet = MakeModeTile(NIconKind.Quiet, NTheme.QuietColor, () => _ = _engine.SetPowerModeAsync(PowerProfile.Quiet));
+        _btnBalanced = MakeModeTile(NIconKind.Balanced, NTheme.BalancedColor, () => _ = _engine.SetPowerModeAsync(PowerProfile.Balanced));
+        _btnPerf = MakeModeTile(NIconKind.Performance, NTheme.PerformanceColor, () => _ = _engine.SetPowerModeAsync(PowerProfile.Performance));
+        _btnTurbo = MakeModeTile(NIconKind.Turbo, NTheme.TurboColor, () => _ = _engine.SetPowerModeAsync(PowerProfile.Turbo));
+        _btnFansPower = MakeModeTile(NIconKind.Fans, NTheme.PerformanceColor, () => _openFansPower());
+        _btnFansPower.Secondary = true;
+
+        _secPerf.Controls.Add(_tblModes);
+        Controls.Add(_secPerf);
+
+        // --- Section 2: GPU Mode ---
+        _secGpu = MakeSectionPanel(pad, cw, S(84));
+        _hdrGpu = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Gpu };
+        _secGpu.Controls.Add(_hdrGpu);
+
+        _tblGpu = new TableLayoutPanel
+        {
+            Location = new Point(0, S(24)),
+            Size = new Size(cw, S(54)),
+            RowCount = 1,
+            ColumnCount = 3,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        _tblGpu.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        _btnGpuHybrid = MakeTile(NIconKind.Eco, NTheme.BalancedColor, NTileLayout.IconTop, OnGpuHybridClick);
+        _btnGpuDiscrete = MakeTile(NIconKind.Gpu, NTheme.TurboColor, NTileLayout.IconTop, OnGpuDiscreteClick);
+        _btnGpuOptimus = MakeTile(NIconKind.Spark, NTheme.BalancedColor, NTileLayout.IconTop, () => NvidiaTools.Open());
+        _btnWhisper = MakeTile(NIconKind.Quiet, NTheme.PerformanceColor, NTileLayout.IconTop, () => _engine.SetWhisperMode(!_engine.WhisperModeEnabled));
+
+        _secGpu.Controls.Add(_tblGpu);
+        Controls.Add(_secGpu);
+
+        // --- Section 3: Laptop Screen ---
+        var distinctRates = _engine.SupportedRefreshRates.Where(r => r > 0).Distinct().OrderBy(r => r).ToList();
+        _lowRefreshHz = distinctRates.Count > 0 ? distinctRates[0] : 60;
+        _highRefreshHz = distinctRates.Count > 1 ? distinctRates[^1] : _lowRefreshHz;
+        _hasMultiRefresh = distinctRates.Count > 1 && _highRefreshHz > _lowRefreshHz;
+
+        _secScreen = MakeSectionPanel(pad, cw, S(68));
+        _hdrScreen = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Screen };
+        _secScreen.Controls.Add(_hdrScreen);
+
+        _tblScreen = new TableLayoutPanel
+        {
+            Location = new Point(0, S(24)),
+            Size = new Size(cw, S(38)),
+            RowCount = 1,
+            ColumnCount = 4,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        _tblScreen.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        _btnScreenAuto = MakeTile(NIconKind.None, NTheme.BalancedColor, NTileLayout.TextOnly, () => _engine.SetRefreshAuto());
+        _btnScreenLow = MakeTile(NIconKind.None, NTheme.EcoColor, NTileLayout.TextOnly, () => _engine.SetRefreshFixed(_lowRefreshHz));
+        _btnScreenHigh = MakeTile(NIconKind.None, NTheme.PerformanceColor, NTileLayout.TextOnly, () => _engine.SetRefreshFixed(_highRefreshHz));
+        _btnOverdrive = MakeTile(NIconKind.Spark, NTheme.PerformanceColor, NTileLayout.IconLeft, () => _engine.SetLcdOverdrive(!_engine.LcdOverdriveEnabled));
+
+        _secScreen.Controls.Add(_tblScreen);
+        Controls.Add(_secScreen);
+
+        // --- Section 4: Keyboard, CoolBoost & Audio ---
+        _secKbdAudio = MakeSectionPanel(pad, cw, S(94));
+        _hdrKbdAudio = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Keyboard };
+        _secKbdAudio.Controls.Add(_hdrKbdAudio);
+
+        int ky = S(25);
+        _lblBacklight = new Label
+        {
+            Location = new Point(0, ky + S(5)),
+            Size = new Size(S(78), S(20)),
+            Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point),
+            BackColor = Color.Transparent
+        };
+        _secKbdAudio.Controls.Add(_lblBacklight);
+
+        int bx = S(80);
+        int availW = cw - bx;
+        if (_engine.IsRgbKeyboard)
+        {
+            int effectW = S(162);
+            int colorW = S(86);
+            int gap = S(6);
+            int lvlW = Math.Max(S(64), availW - effectW - colorW - gap * 2);
+
+            _cmbRgbEffect = new NComboBox { Location = new Point(bx, ky), Size = new Size(effectW, S(28)) };
+            foreach (var eff in RgbEffects)
+                _cmbRgbEffect.Items.Add(eff == KeyboardEffect.Shifting ? "Ripple" : eff.ToString());
+            _cmbRgbEffect.SelectedIndexChanged += (_, _) =>
+            {
+                if (_suppressUiEvents || _cmbRgbEffect.SelectedIndex < 0) return;
+                HoldOpenBriefly(1200);
+                _engine.SetRgbKeyboard(RgbEffects[_cmbRgbEffect.SelectedIndex], _engine.CurrentRgbColor, _engine.RgbBrightness);
+            };
+            _secKbdAudio.Controls.Add(_cmbRgbEffect);
+
+            _btnRgbColor = new NTileButton
+            {
+                Location = new Point(bx + effectW + gap, ky),
+                Size = new Size(colorW, S(28)),
+                TileLayout = NTileLayout.TextOnly,
+                CornerRadius = 6,
+                Active = true,
+                ActiveColor = _engine.CurrentRgbColor
+            };
+            _btnRgbColor.Click += OnPickRgbColorClick;
+            _secKbdAudio.Controls.Add(_btnRgbColor);
+
+            _btnRgbLevel = new NTileButton
+            {
+                Location = new Point(bx + effectW + gap + colorW + gap, ky),
+                Size = new Size(lvlW, S(28)),
+                TileLayout = NTileLayout.TextOnly,
+                CornerRadius = 6,
+                Secondary = true,
+                ActiveColor = NTheme.PerformanceColor
+            };
+            _btnRgbLevel.Click += (_, _) =>
+            {
+                HoldOpenBriefly(1200);
+                int next = _engine.RgbBrightness switch { <= 0 => 50, <= 60 => 100, _ => 0 };
+                _engine.SetRgbKeyboard(_engine.CurrentRgbEffect, _engine.CurrentRgbColor, next);
+            };
+            _secKbdAudio.Controls.Add(_btnRgbLevel);
+        }
+        else
+        {
+            _kbdLevels = _engine.KeyboardBrightnessSteps.Count >= 2
+                ? _engine.KeyboardBrightnessSteps.ToArray()
+                : new[] { 0, 25, 50, 75, 100 };
+            _kbdSteps = new NTileButton[_kbdLevels.Length];
+
+            int autoW = S(86);
+            int gap = S(4);
+            int stepsTotalW = availW - autoW - S(6);
+            int stepW = Math.Max(S(34), (stepsTotalW - gap * (_kbdLevels.Length - 1)) / _kbdLevels.Length);
+
+            for (int i = 0; i < _kbdLevels.Length; i++)
+            {
+                int lvl = _kbdLevels[i];
+                var btn = new NTileButton
+                {
+                    Location = new Point(bx + i * (stepW + gap), ky),
+                    Size = new Size(stepW, S(28)),
+                    Text = lvl == 0 ? "0%" : $"{lvl}",
+                    TileLayout = NTileLayout.TextOnly,
+                    CornerRadius = 6,
+                    ActiveColor = NTheme.PerformanceColor
+                };
+                btn.Click += (_, _) => { HoldOpenBriefly(1200); _engine.SetKeyboardBrightness(lvl); };
+                _kbdSteps[i] = btn;
+                _secKbdAudio.Controls.Add(btn);
+            }
+
+            int autoX = bx + _kbdLevels.Length * (stepW + gap) + S(2);
+            _btnAutoOff = new NTileButton
+            {
+                Location = new Point(autoX, ky),
+                Size = new Size(cw - autoX, S(28)),
+                TileLayout = NTileLayout.TextOnly,
+                CornerRadius = 6,
+                Secondary = true,
+                ActiveColor = NTheme.PerformanceColor
+            };
+            _btnAutoOff.Click += (_, _) => { HoldOpenBriefly(1200); _engine.SetKeyboardAutoOff(!_engine.KeyboardAutoOff); };
+            _secKbdAudio.Controls.Add(_btnAutoOff);
+        }
+
+        ky += S(34);
+
+        // Row B: DTS Audio + optional CoolBoost pill
+        _lblDts = new Label
+        {
+            Location = new Point(0, ky + S(5)),
+            Size = new Size(S(78), S(20)),
+            Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point),
+            BackColor = Color.Transparent
+        };
+        _secKbdAudio.Controls.Add(_lblDts);
+
+        _cmbDts = new NComboBox
+        {
+            Location = new Point(S(80), ky),
+            Size = new Size(cw - S(80), S(28))
+        };
+        foreach (var preset in DtsTrueHarmony.Presets)
+            _cmbDts.Items.Add(preset.Label);
+        _cmbDts.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUiEvents || _cmbDts.SelectedIndex < 0 || _cmbDts.SelectedIndex >= DtsTrueHarmony.Presets.Length) return;
+            HoldOpenBriefly(1500);
+            _ = _engine.SetDtsPresetAsync(DtsTrueHarmony.Presets[_cmbDts.SelectedIndex].Key);
+        };
+        _secKbdAudio.Controls.Add(_cmbDts);
+
+        _btnCoolBoost = new NTileButton
+        {
+            Location = new Point(cw - S(106), ky),
+            Size = new Size(S(106), S(28)),
+            IconKind = NIconKind.Fans,
+            TileLayout = NTileLayout.IconLeft,
+            CornerRadius = 6,
+            Secondary = true,
+            ActiveColor = NTheme.BalancedColor,
+            Visible = false
+        };
+        _btnCoolBoost.Click += (_, _) =>
+        {
+            HoldOpenBriefly(1200);
+            _ = _engine.SetCoolBoostAsync(!_engine.CoolBoostEnabled);
+        };
+        _secKbdAudio.Controls.Add(_btnCoolBoost);
+        Controls.Add(_secKbdAudio);
+
+        // --- Section 5: Battery Care ---
+        _secBattery = MakeSectionPanel(pad, cw, S(70));
+        _hdrBattery = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Battery };
+        _secBattery.Controls.Add(_hdrBattery);
+
+        _batteryCard = new Panel
+        {
+            Location = new Point(0, S(24)),
+            Size = new Size(cw, S(42)),
+            Tag = "card"
+        };
+        _batteryCard.Paint += OnPaintCardBorder;
+
+        _lblBatLimit = new Label
+        {
+            Location = new Point(S(10), S(11)),
+            Size = new Size(S(195), S(20)),
+            Font = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point),
+            BackColor = Color.Transparent
+        };
+        _tglBat80 = new NToggle
+        {
+            Location = new Point(S(212), S(10)),
+            Size = new Size(S(40), S(22))
+        };
+        _tglBat80.CheckedChanged += (_, _) =>
+        {
+            if (_suppressUiEvents) return;
+            HoldOpenBriefly(1200);
+            _ = _engine.SetBatteryLimit80Async(_tglBat80.Checked);
+        };
+
+        _btnCalibrate = new NTileButton
+        {
+            Location = new Point(cw - S(136), S(6)),
+            Size = new Size(S(128), S(30)),
+            IconKind = NIconKind.Refresh,
+            TileLayout = NTileLayout.IconLeft,
+            CornerRadius = 6,
+            Secondary = true,
+            ActiveColor = NTheme.PerformanceColor
+        };
+        _btnCalibrate.Click += OnCalibrateClick;
+
+        _batteryCard.Controls.Add(_lblBatLimit);
+        _batteryCard.Controls.Add(_tglBat80);
+        _batteryCard.Controls.Add(_btnCalibrate);
+        _secBattery.Controls.Add(_batteryCard);
+        Controls.Add(_secBattery);
+
+        // --- Section 6: Divider + Status + Footer ---
+        _secFooter = MakeSectionPanel(pad, cw, S(86));
+        _divider = new Panel { Location = new Point(0, 0), Size = new Size(cw, 1) };
+        _secFooter.Controls.Add(_divider);
+
+        int fy = S(9);
+        _lblStatus = new Label
+        {
+            Location = new Point(0, fy + S(5)),
+            Size = new Size(cw - S(172), S(20)),
+            Font = new Font("Segoe UI", 8.2f, FontStyle.Regular, GraphicsUnit.Point),
+            BackColor = Color.Transparent,
+            AutoEllipsis = true,
+            Cursor = Cursors.Hand
+        };
+        _lblStatus.Click += (_, _) => _openFansPower();
+        _secFooter.Controls.Add(_lblStatus);
+
+        _btnOsd = new NTileButton
+        {
+            Location = new Point(cw - S(166), fy),
+            Size = new Size(S(72), S(28)),
+            IconKind = NIconKind.Overlay,
+            TileLayout = NTileLayout.IconLeft,
+            CornerRadius = 6,
+            Secondary = true,
+            ActiveColor = NTheme.PerformanceColor
+        };
+        _btnOsd.Click += (_, _) => { HoldOpenBriefly(1200); _engine.SetOverlayEnabled(!_engine.OverlayEnabled); };
+
+        _btnWinLock = new NTileButton
+        {
+            Location = new Point(cw - S(90), fy),
+            Size = new Size(S(90), S(28)),
+            IconKind = NIconKind.Lock,
+            TileLayout = NTileLayout.IconLeft,
+            CornerRadius = 6,
+            Secondary = true,
+            ActiveColor = NTheme.PerformanceColor
+        };
+        _btnWinLock.Click += (_, _) => { HoldOpenBriefly(1200); _engine.SetWinKeyLock(!_engine.WinKeyLocked); };
+
+        _secFooter.Controls.Add(_btnOsd);
+        _secFooter.Controls.Add(_btnWinLock);
+        fy += S(36);
+
+        _chkStartup = new CheckBox
+        {
+            Location = new Point(0, fy + S(6)),
+            Size = new Size(S(104), S(22)),
+            Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point),
+            AutoSize = false
+        };
+        _chkStartup.CheckedChanged += (_, _) =>
+        {
+            if (_suppressUiEvents || _engine.IsPreviewMode) return;
+            var exe = Environment.ProcessPath ?? Application.ExecutablePath;
+            StartupManager.ToggleStartupTask(_chkStartup.Checked, exe);
+        };
+
+        _lblVersion = new Label
+        {
+            Location = new Point(S(106), fy + S(8)),
+            Size = new Size(S(56), S(18)),
+            Font = new Font("Segoe UI", 7.8f, FontStyle.Underline, GraphicsUnit.Point),
+            Text = $"v{AppVersion.Display}",
+            BackColor = Color.Transparent,
+            Cursor = Cursors.Hand
+        };
+        _lblVersion.Click += (_, _) =>
+        {
+            HoldOpenBriefly(3000);
+            _ = UpdateManager.CheckForUpdatesInteractiveAsync(this);
+        };
+
+        _btnExtra = new NTileButton
+        {
+            Location = new Point(cw - S(230), fy),
+            Size = new Size(S(142), S(32)),
+            IconKind = NIconKind.Settings,
+            TileLayout = NTileLayout.IconLeft,
+            CornerRadius = 7,
+            Secondary = true,
+            ActiveColor = NTheme.PerformanceColor
+        };
+        _btnExtra.Click += (_, _) => _openExtra();
+
+        _btnQuit = new NTileButton
+        {
+            Location = new Point(cw - S(82), fy),
+            Size = new Size(S(82), S(32)),
+            IconKind = NIconKind.Power,
+            TileLayout = NTileLayout.IconLeft,
+            CornerRadius = 7,
+            Secondary = true,
+            ActiveColor = NTheme.TurboColor
+        };
+        _btnQuit.Click += (_, _) => _requestQuit();
+
+        _secFooter.Controls.Add(_chkStartup);
+        _secFooter.Controls.Add(_lblVersion);
+        _secFooter.Controls.Add(_btnExtra);
+        _secFooter.Controls.Add(_btnQuit);
+        Controls.Add(_secFooter);
+
+        RebuildModeGrid(_engine.IsAcPower);
+        RebuildDynamicSections();
+    }
+
+    private static Panel MakeSectionPanel(int x, int w, int h) => new()
+    {
+        Location = new Point(x, 0),
+        Size = new Size(w, h),
+        BackColor = Color.Transparent
+    };
+
+    private NTileButton MakeModeTile(NIconKind icon, Color activeColor, Action onClick) =>
+        MakeTile(icon, activeColor, NTileLayout.IconTop, onClick);
+
+    private NTileButton MakeTile(NIconKind icon, Color activeColor, NTileLayout layout, Action onClick)
+    {
+        var btn = new NTileButton
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(S(2), 0, S(2), 0),
+            IconKind = icon,
+            TileLayout = layout,
+            ActiveColor = activeColor,
+            CornerRadius = 8
+        };
+        btn.Click += (_, _) =>
+        {
+            HoldOpenBriefly(1500);
+            onClick();
+        };
+        return btn;
+    }
+
+    private static void SetGridRow(TableLayoutPanel tbl, params Control[] controls)
+    {
+        tbl.SuspendLayout();
+        tbl.Controls.Clear();
+        tbl.ColumnStyles.Clear();
+        tbl.ColumnCount = Math.Max(1, controls.Length);
+        float pct = 100f / tbl.ColumnCount;
+        for (int i = 0; i < controls.Length; i++)
+        {
+            tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, pct));
+            tbl.Controls.Add(controls[i], i, 0);
+        }
+        tbl.ResumeLayout();
+    }
+
+    private void RebuildModeGrid(bool isAc)
+    {
+        var allowed = _engine.GetAllowedModes(isAc);
+        _displayedModes = allowed;
+
+        var tiles = new List<NTileButton>(allowed.Count + 1);
+        foreach (var m in allowed)
+        {
+            tiles.Add(m switch
+            {
+                PowerProfile.Eco => _btnEco,
+                PowerProfile.Quiet => _btnQuiet,
+                PowerProfile.Balanced => _btnBalanced,
+                PowerProfile.Performance => _btnPerf,
+                PowerProfile.Turbo => _btnTurbo,
+                _ => _btnBalanced
+            });
+        }
+        tiles.Add(_btnFansPower);
+        SetGridRow(_tblModes, tiles.ToArray());
+    }
+
+    private void RebuildDynamicSections()
+    {
+        int w = S(448);
+        int pad = S(14);
+        int cw = w - pad * 2;
+
+        // GPU section visibility & tiles
+        bool showGpu = _engine.HasNvidiaGpu || _engine.GpuMuxSupported;
+        _secGpu.Visible = showGpu;
+        if (showGpu)
+        {
+            if (_engine.GpuMuxSupported)
+                SetGridRow(_tblGpu, _btnGpuHybrid, _btnGpuDiscrete, _btnWhisper);
+            else if (_engine.IsAdvancedOptimus)
+                SetGridRow(_tblGpu, _btnGpuOptimus, _btnWhisper);
+            else
+                SetGridRow(_tblGpu, _btnWhisper);
+        }
+
+        // Screen section visibility & tiles
+        bool showScreen = _hasMultiRefresh || _engine.LcdOverdriveSupported;
+        _secScreen.Visible = showScreen;
+        if (showScreen)
+        {
+            var screenTiles = new List<Control>();
+            if (_hasMultiRefresh)
+            {
+                screenTiles.Add(_btnScreenAuto);
+                screenTiles.Add(_btnScreenLow);
+                screenTiles.Add(_btnScreenHigh);
+            }
+            if (_engine.LcdOverdriveSupported)
+                screenTiles.Add(_btnOverdrive);
+            SetGridRow(_tblScreen, screenTiles.ToArray());
+        }
+
+        // Keyboard & Audio Row B (DTS + CoolBoost)
+        bool showDts = _engine.DtsAvailable;
+        bool showCb = _engine.CoolBoostSupported;
+        int rowBY = S(59);
+
+        _lblDts.Visible = showDts;
+        _cmbDts.Visible = showDts;
+        _btnCoolBoost.Visible = showCb;
+
+        if (showDts && showCb)
+        {
+            int cbW = S(104);
+            _cmbDts.Bounds = new Rectangle(S(80), rowBY, cw - S(80) - cbW - S(6), S(28));
+            _btnCoolBoost.Bounds = new Rectangle(cw - cbW, rowBY, cbW, S(28));
+            _secKbdAudio.Height = S(94);
+        }
+        else if (showDts)
+        {
+            _cmbDts.Bounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
+            _secKbdAudio.Height = S(94);
+        }
+        else if (showCb)
+        {
+            _btnCoolBoost.Bounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
+            _secKbdAudio.Height = S(94);
+        }
+        else
+        {
+            _secKbdAudio.Height = S(58);
+        }
+
+        // Battery card calibrate button visibility
+        _btnCalibrate.Visible = _engine.CalibrationSupported;
+        if (_engine.CalibrationSupported)
+        {
+            _lblBatLimit.Width = S(195);
+            _tglBat80.Left = S(212);
+        }
+        else
+        {
+            _lblBatLimit.Width = cw - S(70);
+            _tglBat80.Left = cw - S(52);
+        }
+
+        // Stack visible sections cleanly with zero gaps (use explicit booleans because Control.Visible is false before Form.Show())
+        int y = S(46);
+        (Panel Panel, bool Show)[] sections =
+        {
+            (_secPerf, true),
+            (_secGpu, showGpu),
+            (_secScreen, showScreen),
+            (_secKbdAudio, true),
+            (_secBattery, true),
+            (_secFooter, true)
+        };
+        foreach (var (sec, show) in sections)
+        {
+            if (!show) continue;
+            sec.Location = new Point(pad, y);
+            y += sec.Height + S(4);
+        }
+
+        ClientSize = new Size(w, y + S(4));
+    }
+
+    private void OnPaintHeader(object? sender, PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        var p = NTheme.Current;
+        float scale = DpiScale;
+
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+        float badgeSz = 24f * scale;
+        var badgeRect = new RectangleF(0f, (_headerPanel.Height - badgeSz) / 2f, badgeSz, badgeSz);
+        NLogoRenderer.DrawBadge(g, badgeRect, NTheme.BrandAccent);
+
+        using var titleFont = new Font("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Point);
+        using var modelFont = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+        using var titleBrush = new SolidBrush(p.TextPrimary);
+        using var modelBrush = new SolidBrush(p.TextSecondary);
+
+        float x = badgeRect.Right + 8f * scale;
+        var titleSz = g.MeasureString(AppIdentity.ProductName, titleFont);
+        g.DrawString(AppIdentity.ProductName, titleFont, titleBrush, x, (_headerPanel.Height - titleSz.Height) / 2f);
+
+        float modelX = x + titleSz.Width + 2f * scale;
+        float maxModelW = Math.Max(40f, _btnPin.Left - modelX - 6f * scale);
+        var modelRect = new RectangleF(modelX, 0f, maxModelW, _headerPanel.Height);
+        using var sf = new StringFormat
+        {
+            Alignment = StringAlignment.Near,
+            LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+        g.DrawString($"· {_engine.ModelName}", modelFont, modelBrush, modelRect, sf);
+    }
+
+    private void OnPaintCardBorder(object? sender, PaintEventArgs e)
+    {
+        if (sender is not Panel pnl) return;
+        var p = NTheme.Current;
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var bg = new SolidBrush(p.Surface);
+        g.FillRectangle(bg, pnl.ClientRectangle);
+        using var path = NTheme.CreateRoundedRect(new RectangleF(0.5f, 0.5f, pnl.Width - 1.5f, pnl.Height - 1.5f), 8f * DpiScale);
+        using var fill = new SolidBrush(p.Card);
+        using var pen = new Pen(p.BorderSubtle, 1f);
+        g.FillPath(fill, path);
+        g.DrawPath(pen, path);
+    }
+
+    public void ApplyLocalization()
+    {
+        _hdrPerf.Title = Loc.Get("NH_PerfSection");
+        _btnEco.Text = Loc.Get("NH_ModeEco");
+        _btnQuiet.Text = Loc.Get("NH_ModeQuiet");
+        _btnBalanced.Text = Loc.Get("NH_ModeBalanced");
+        _btnPerf.Text = Loc.Get("NH_ModePerformance");
+        _btnTurbo.Text = Loc.Get("NH_ModeTurbo");
+        _btnFansPower.Text = Loc.Get("NH_FansPowerBtn");
+        _btnFansPower.SubText = Loc.Get("NH_FansPowerSub");
+
+        _hdrGpu.Title = $"{Loc.Get("NH_GpuSection")} · {_engine.GpuName}";
+        _btnGpuHybrid.Text = Loc.Get("NH_GpuHybrid");
+        _btnGpuDiscrete.Text = Loc.Get("NH_GpuDiscrete");
+        _btnGpuOptimus.Text = Loc.Get("NH_GpuAdvancedOptimus");
+        _btnWhisper.Text = Loc.Get("NH_GpuWhisper");
+
+        _btnScreenAuto.Text = Loc.Get("NH_ScreenAuto");
+        _btnScreenLow.Text = $"{_lowRefreshHz} Hz";
+        _btnScreenHigh.Text = $"{_highRefreshHz} Hz";
+        _btnOverdrive.Text = Loc.Get("NH_ScreenOverdrive");
+
+        _hdrKbdAudio.Title = _engine.DtsAvailable
+            ? Loc.Get("NH_KeyboardAudioSection")
+            : Loc.Get("NH_BacklightLabel");
+        _lblBacklight.Text = Loc.Get("NH_BacklightLabel");
+        if (_btnAutoOff != null) _btnAutoOff.Text = Loc.Get("NH_BacklightAutoOff");
+        if (_btnRgbColor != null) _btnRgbColor.Text = Loc.Get("NH_RgbColor");
+        _lblDts.Text = Loc.Get("NH_AudioDtsLabel");
+        _btnCoolBoost.Text = Loc.Get("NH_CoolBoost");
+
+        _hdrBattery.Title = Loc.Get("NH_BatterySection");
+        _lblBatLimit.Text = Loc.Get("NH_BatteryLimit80");
+
+        _btnOsd.Text = Loc.Get("NH_BtnOsd");
+        _btnWinLock.Text = Loc.Get("NH_BtnWinLock");
+        _chkStartup.Text = Loc.Get("NH_RunOnStartup");
+        _btnExtra.Text = Loc.Get("NH_BtnExtra");
+        _btnQuit.Text = Loc.Get("NH_BtnQuit");
+        _toolTip.SetToolTip(_btnPin, Loc.Get("NH_PinTooltip"));
+        _toolTip.SetToolTip(_lblVersion, Loc.Get("NH_VersionCheckTooltip"));
+
+        RefreshFromEngine();
+    }
+
+    public override void ApplyTheme()
+    {
+        base.ApplyTheme();
+        var p = NTheme.Current;
+        if (_headerPanel != null) _headerPanel.BackColor = p.Surface;
+        if (_secPerf != null) _secPerf.BackColor = p.Surface;
+        if (_secGpu != null) _secGpu.BackColor = p.Surface;
+        if (_secScreen != null) _secScreen.BackColor = p.Surface;
+        if (_secKbdAudio != null) _secKbdAudio.BackColor = p.Surface;
+        if (_secBattery != null) _secBattery.BackColor = p.Surface;
+        if (_secFooter != null) _secFooter.BackColor = p.Surface;
+        if (_divider != null) _divider.BackColor = p.Divider;
+        if (_lblBacklight != null) _lblBacklight.ForeColor = p.TextSecondary;
+        if (_lblDts != null) _lblDts.ForeColor = p.TextSecondary;
+        if (_lblBatLimit != null) _lblBatLimit.ForeColor = p.TextPrimary;
+        if (_lblVersion != null) _lblVersion.ForeColor = p.TextMuted;
+        if (_lblStatus != null) _lblStatus.ForeColor = p.TextSecondary;
+        _headerPanel?.Invalidate();
+        _batteryCard?.Invalidate();
+    }
+
+    private void UpdatePinButton()
+    {
+        if (_btnPin == null) return;
+        _btnPin.Active = _pinned;
+        _btnPin.IconKind = _pinned ? NIconKind.PinFilled : NIconKind.Pin;
+    }
+
+    public void RefreshFromEngine()
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action(RefreshFromEngine)); } catch { }
+            return;
+        }
+
+        _suppressUiEvents = true;
+        try
+        {
+            UpdatePinButton();
+
+            var allowedNow = _engine.GetAllowedModes(_engine.IsAcPower);
+            if (!allowedNow.SequenceEqual(_displayedModes))
+                RebuildModeGrid(_engine.IsAcPower);
+
+            RebuildDynamicSections();
+
+            var mode = _engine.CurrentProfile;
+            _btnEco.Active = mode == PowerProfile.Eco;
+            _btnQuiet.Active = mode == PowerProfile.Quiet;
+            _btnBalanced.Active = mode == PowerProfile.Balanced;
+            _btnPerf.Active = mode == PowerProfile.Performance;
+            _btnTurbo.Active = mode == PowerProfile.Turbo;
+
+            bool customPower = _engine.CurrentFanMode != AppFanMode.Auto ||
+                               (_engine.IsAmdCpu && AmdRyzenSmuManager.HasSavedFor(mode, !_engine.IsAcPower)) ||
+                               (_engine.IsIntelCpu && CpuPowerCap.SavedFor(mode) is { Pl1: > 0 } or { Pl2: > 0 });
+            _btnFansPower.ShowDot = customPower;
+
+            // GPU MUX / Advanced Optimus + Whisper
+            _btnGpuHybrid.Enabled = _engine.GpuMuxSupported;
+            _btnGpuDiscrete.Enabled = _engine.GpuMuxSupported;
+            _btnGpuHybrid.Active = _engine.GpuMuxSupported && _engine.CurrentMuxMode == GpuMuxMode.Hybrid;
+            _btnGpuDiscrete.Active = _engine.GpuMuxSupported && _engine.CurrentMuxMode == GpuMuxMode.Discrete;
+            _btnGpuOptimus.Active = _engine.IsAdvancedOptimus;
+            _btnWhisper.Active = _engine.WhisperModeEnabled;
+
+            // Screen
+            _hdrScreen.Title = $"{Loc.Get("NH_ScreenSection")} · {_engine.CurrentRefreshHz} Hz";
+            _btnScreenAuto.Active = _engine.CurrentRefreshMode == RefreshMode.Auto;
+            _btnScreenLow.Active = _engine.CurrentRefreshMode == RefreshMode.Fixed && _engine.CurrentRefreshHz <= _lowRefreshHz + 5;
+            _btnScreenHigh.Active = _engine.CurrentRefreshMode == RefreshMode.Fixed && _engine.CurrentRefreshHz > _lowRefreshHz + 5;
+            _btnOverdrive.Enabled = _engine.LcdOverdriveSupported;
+            _btnOverdrive.Active = _engine.LcdOverdriveSupported && _engine.LcdOverdriveEnabled;
+
+            // Keyboard (RGB vs Single-Color)
+            if (_engine.IsRgbKeyboard)
+            {
+                if (_cmbRgbEffect != null)
+                {
+                    int idx = Array.IndexOf(RgbEffects, _engine.CurrentRgbEffect);
+                    _cmbRgbEffect.SelectedIndex = idx >= 0 ? idx : 0;
+                    _cmbRgbEffect.Enabled = _engine.RgbEffectsWritable;
+                }
+                if (_btnRgbColor != null)
+                {
+                    _btnRgbColor.ActiveColor = _engine.CurrentRgbColor;
+                    _btnRgbColor.Active = true;
+                }
+                if (_btnRgbLevel != null)
+                {
+                    _btnRgbLevel.Text = $"{_engine.RgbBrightness}%";
+                    _btnRgbLevel.Active = _engine.RgbBrightness > 0;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < _kbdLevels.Length && i < _kbdSteps.Length; i++)
+                    _kbdSteps[i].Active = _engine.KeyboardBrightness == _kbdLevels[i];
+                if (_btnAutoOff != null) _btnAutoOff.Active = _engine.KeyboardAutoOff;
+            }
+
+            // CoolBoost + DTS
+            _btnCoolBoost.Active = _engine.CoolBoostSupported && _engine.CoolBoostEnabled;
+            _cmbDts.Enabled = _engine.DtsAvailable;
+            int dtsIdx = Array.FindIndex(DtsTrueHarmony.Presets, p => string.Equals(p.Key, _engine.CurrentDtsPreset, StringComparison.OrdinalIgnoreCase));
+            if (dtsIdx >= 0 && dtsIdx < _cmbDts.Items.Count)
+                _cmbDts.SelectedIndex = dtsIdx;
+
+            // Battery
+            _tglBat80.Checked = _engine.BatteryLimit80Enabled;
+            _btnCalibrate.Active = _engine.Telemetry.CalibrationRunning;
+            _btnCalibrate.Text = _engine.Telemetry.CalibrationRunning
+                ? Loc.Get("NH_BatteryStopCal")
+                : Loc.Get("NH_BatteryCalibrate");
+
+            // Quick Strip + Startup
+            _btnOsd.Active = _engine.OverlayEnabled;
+            _btnWinLock.Active = _engine.WinKeyLocked;
+            _chkStartup.Checked = _engine.IsPreviewMode || StartupManager.CheckStartupTask();
+
+            UpdateTelemetryLabels(_engine.Telemetry);
+            _headerPanel.Invalidate();
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+    }
+
+    private void UpdateTelemetryLabels(NTelemetrySnapshot t)
+    {
+        var cpuStr = t.CpuTempC > 0 ? $"CPU: {t.CpuTempC}°C" : "CPU: --";
+        if (t.CpuWatts is > 0.1) cpuStr += $" · {t.CpuWatts.Value:0}W";
+        if (t.CpuRpm > 0) cpuStr += $" · {t.CpuRpm} RPM";
+        _hdrPerf.RightText = cpuStr;
+
+        if (_engine.HasNvidiaGpu || _engine.GpuMuxSupported)
+        {
+            string gpuStr;
+            if (t.GpuSleepingD3)
+            {
+                gpuStr = t.GpuTempC > 0
+                    ? $"GPU: {t.GpuTempC}°C · {Loc.Get("NH_GpuD3Sleep")}"
+                    : $"GPU: {Loc.Get("NH_GpuD3Sleep")}";
+            }
+            else
+            {
+                gpuStr = t.GpuTempC > 0 ? $"GPU: {t.GpuTempC}°C" : "GPU: --";
+                if (t.GpuWatts is > 0.5) gpuStr += $" · {t.GpuWatts.Value:0}W";
+                if (t.GpuRpm > 0) gpuStr += $" · {t.GpuRpm} RPM";
+            }
+            _hdrGpu.RightText = gpuStr;
+        }
+
+        string batState = t.IsAcPower
+            ? (t.IsCharging ? Loc.Get("NH_BatteryCharging") : Loc.Get("NH_BatteryPlugged"))
+            : Loc.Get("NH_BatteryDischarging");
+        string rateStr = t.BatteryRateW is > 0.2 ? $" ({t.BatteryRateW.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}W)" : "";
+        string healthStr = _engine.BatteryHealth is { Percent: > 0 } bh
+            ? (Loc.IsRussian ? $" · Зд. {bh.Percent}%" : $" · Health {bh.Percent}%")
+            : "";
+        _hdrBattery.RightText = $"{t.BatteryPct}% · {batState}{rateStr}{healthStr}";
+
+        string pawnText = t.PawnState switch
+        {
+            PawnIoDriverState.Running => Loc.Get("NH_StatusPawnOk"),
+            PawnIoDriverState.PausedForAntiCheat => Loc.Get("NH_StatusPawnPaused"),
+            _ => Loc.Get("NH_StatusPawnOff")
+        };
+        string profText = !string.IsNullOrWhiteSpace(t.ActiveAppProfileName)
+            ? $"App: {t.ActiveAppProfileName}"
+            : Loc.Get("NH_StatusProfileDefault");
+        _lblStatus.Text = $"● {pawnText}  |  {profText}";
+        _lblStatus.ForeColor = t.PawnState == PawnIoDriverState.PausedForAntiCheat
+            ? NTheme.Current.Warning
+            : NTheme.Current.TextSecondary;
+    }
+
+    private void OnPickRgbColorClick(object? sender, EventArgs e)
+    {
+        HoldOpenBriefly(30000);
+        using var dlg = new ColorDialog
+        {
+            Color = _engine.CurrentRgbColor,
+            FullOpen = true
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+            _engine.SetRgbKeyboard(_engine.CurrentRgbEffect, dlg.Color, Math.Max(_engine.RgbBrightness, 50));
+    }
+
+    private async void OnGpuHybridClick()
+    {
+        if (_engine.CurrentMuxMode == GpuMuxMode.Hybrid) return;
+        var res = await _engine.SetGpuMuxAsync(GpuMuxMode.Hybrid);
+        if (res.Ok)
+            MessageBox.Show(Loc.Get("NH_MuxRebootPrompt"), AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        else
+            MessageBox.Show(res.Message, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    private async void OnGpuDiscreteClick()
+    {
+        if (_engine.CurrentMuxMode == GpuMuxMode.Discrete) return;
+        var res = await _engine.SetGpuMuxAsync(GpuMuxMode.Discrete);
+        if (res.Ok)
+            MessageBox.Show(Loc.Get("NH_MuxRebootPrompt"), AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        else
+            MessageBox.Show(res.Message, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    private async void OnCalibrateClick(object? sender, EventArgs e)
+    {
+        HoldOpenBriefly(2000);
+        var (ok, msg) = await _engine.ToggleBatteryCalibrationAsync();
+        if (!ok && !string.IsNullOrWhiteSpace(msg))
+            MessageBox.Show(msg, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        RefreshFromEngine();
+    }
+
+    private void OnEngineTelemetryUpdated(NTelemetrySnapshot snapshot)
+    {
+        if (IsDisposed || !Visible) return;
+        try { BeginInvoke(new Action(() => UpdateTelemetryLabels(snapshot))); } catch { }
+    }
+
+    private void OnEngineStateChanged()
+    {
+        if (Visible) HoldOpenBriefly(800);
+        RefreshFromEngine();
+    }
+
+    private void OnAppearanceOrLangChanged()
+    {
+        if (IsDisposed) return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                ApplyLocalization();
+                ApplyTheme();
+            }));
+        }
+        catch { }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _engine.TelemetryUpdated -= OnEngineTelemetryUpdated;
+            _engine.StateChanged -= OnEngineStateChanged;
+            AppEvents.AppearanceChanged -= OnAppearanceOrLangChanged;
+            AppEvents.LanguageChanged -= OnAppearanceOrLangChanged;
+            _toolTip.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}

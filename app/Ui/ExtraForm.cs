@@ -1,0 +1,1495 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Windows.Forms;
+using NHelper.Diagnostics;
+using NHelper.Engine;
+using NHelper.Enums;
+using NHelper.Helpers;
+using NHelper.Localization;
+using NHelper.Managers;
+using NHelper.Ui.Controls;
+using NHelper.Ui.Dialogs;
+
+namespace NHelper.Ui;
+
+/// <summary>
+/// Clean 5-tab secondary settings window ("Extra") housing all power-user features:
+/// 1. Profiles & Scenes · 2. Hotkeys · 3. OSD Overlay · 4. System & Services · 5. Look & Backup.
+/// </summary>
+public sealed class ExtraForm : NForm
+{
+    private readonly NHelperEngine _engine;
+    private readonly Action _testOsdCallback;
+    private bool _suppressUi;
+
+    private NTabStrip _tabs = null!;
+    private readonly Panel[] _pages = new Panel[5];
+
+    // Tab 0: Profiles & Scenes
+    private NSectionHeader _hdrAppProfiles = null!;
+    private NToggle _tglAppProfiles = null!;
+    private ListBox _lstRules = null!;
+    private TextBox _txtRuleExe = null!;
+    private NTileButton _btnBrowseExe = null!;
+    private NTileButton _btnPickRunning = null!;
+    private ContextMenuStrip? _runningAppsMenu;
+    private NComboBox _cmbRuleProfile = null!;
+    private NComboBox _cmbRuleHz = null!;
+    private NComboBox _cmbRuleSmu = null!;
+    private CheckBox _chkRuleOverdrive = null!;
+    private CheckBox _chkRuleWinLock = null!;
+    private NTileButton _btnAddRule = null!;
+    private NTileButton _btnDelRule = null!;
+    private NSectionHeader _hdrScenes = null!;
+    private ListBox _lstScenes = null!;
+    private NTileButton _btnApplyScene = null!;
+    private NTileButton _btnEditScene = null!;
+    private NTileButton _btnAddScene = null!;
+    private NTileButton _btnDelScene = null!;
+    private Label _lblAutoAcScene = null!;
+    private NComboBox _cmbAutoAcScene = null!;
+    private Label _lblAutoDcScene = null!;
+    private NComboBox _cmbAutoDcScene = null!;
+    private List<AppProfileRule> _rules = new();
+    private List<Scene> _scenes = new();
+    private int[] _ruleHzOptions = { 0, 60, 165 };
+
+    // Tab 1: Hotkeys
+    private Label _lblNitroKey = null!;
+    private NComboBox _cmbNitroKey = null!;
+    private NSectionHeader _hdrHotkeys = null!;
+    private readonly (string RegKey, Label Label, NTileButton CaptureBtn, NTileButton ClearBtn)[] _hotkeyRows =
+        new (string, Label, NTileButton, NTileButton)[6];
+    private int _capturingRow = -1;
+
+    // Tab 2: Overlay & OSD
+    private Label _lblOverlayEnable = null!;
+    private NToggle _tglOverlay = null!;
+    private Label _lblOverlayCorner = null!;
+    private NComboBox _cmbCorner = null!;
+    private Label _lblOsdToasts = null!;
+    private NToggle _tglOsdToasts = null!;
+    private NTileButton _btnTestOsd = null!;
+    private Label _lblOverlayNote = null!;
+
+    // Tab 3: System & Services
+    private NSectionHeader _hdrAcerServices = null!;
+    private Label _lblAcerStatus = null!;
+    private NTileButton _btnAcerStop = null!;
+    private NTileButton _btnAcerStart = null!;
+    private Label _lblAcList = null!;
+    private TextBox _txtAcList = null!;
+    private NTileButton _btnSaveAcList = null!;
+    private Label _lblUsbCharge = null!;
+    private NToggle _tglUsbCharge = null!;
+    private NComboBox _cmbUsbFloor = null!;
+    private Label _lblKeepAwake = null!;
+    private NToggle _tglKeepAwake = null!;
+    private Label _lblMicPin = null!;
+    private NToggle _tglMicPin = null!;
+    private NComboBox _cmbMicLevel = null!;
+    private Label _lblBatteryHealth = null!;
+    private Label _lblSystemSummary = null!;
+    private NTileButton _btnBios = null!;
+    private NTileButton _btnBootLogo = null!;
+    private NTileButton _btnLogs = null!;
+    private NTileButton _btnDiag = null!;
+
+    // Tab 4: Look & Backup
+    private Label _lblTheme = null!;
+    private NComboBox _cmbTheme = null!;
+    private Label _lblAccent = null!;
+    private NComboBox _cmbAccent = null!;
+    private Label _lblLang = null!;
+    private NComboBox _cmbLang = null!;
+    private Label _lblTrayStyle = null!;
+    private NComboBox _cmbTrayStyle = null!;
+    private Label _lblAutoHide = null!;
+    private NToggle _tglAutoHide = null!;
+    private NSectionHeader _hdrBackup = null!;
+    private NTileButton _btnExportJson = null!;
+    private NTileButton _btnImportJson = null!;
+    private Label _lblBackupStatus = null!;
+    private NSectionHeader _hdrUpdates = null!;
+    private Label _lblUpdatesInfo = null!;
+    private NTileButton _btnCheckUpdates = null!;
+    private NTileButton _btnOpenGitHub = null!;
+
+    private static readonly string[] HotkeyKeys =
+    {
+        "Hotkey_Dashboard",
+        "Hotkey_Overlay",
+        "Hotkey_MuteMic",
+        "Hotkey_WinLock",
+        "Hotkey_CycleMode",
+        "Hotkey_NvidiaApp"
+    };
+
+    public ExtraForm(NHelperEngine engine, Action testOsdCallback)
+    {
+        _engine = engine;
+        _testOsdCallback = testOsdCallback;
+        ShowInTaskbar = false;
+        Text = Loc.Get("NH_ExtraWindowTitle");
+
+        BuildLayout();
+        ApplyLocalization();
+        ApplyTheme();
+        LoadAllData();
+
+        AppEvents.AppearanceChanged += OnAppearanceOrLangChanged;
+        AppEvents.LanguageChanged += OnAppearanceOrLangChanged;
+    }
+
+    public void SelectTab(int index) => _tabs.SelectedIndex = Math.Clamp(index, 0, _pages.Length - 1);
+
+    public void PositionNear(Form anchor)
+    {
+        var wa = Screen.FromControl(anchor).WorkingArea;
+        int x = anchor.Left - Width - S(8);
+        if (x < wa.Left + S(8)) x = wa.Left + (wa.Width - Width) / 2;
+        int y = Math.Clamp(anchor.Bottom - Height, wa.Top + S(8), Math.Max(wa.Top + S(8), wa.Bottom - Height - S(8)));
+        Location = new Point(x, y);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (_capturingRow >= 0 && _capturingRow < _hotkeyRows.Length)
+        {
+            e.SuppressKeyPress = true;
+            e.Handled = true;
+
+            if (e.KeyCode == Keys.Escape)
+            {
+                _capturingRow = -1;
+                RefreshHotkeyLabels();
+                return;
+            }
+
+            if (HotkeyBinding.IsModifierKey(e.KeyCode)) return;
+
+            uint mods = HotkeyBinding.ModifiersFromKeys(e.Modifiers);
+            uint vk = (uint)e.KeyCode;
+            var encoded = HotkeyBinding.Create(mods, vk);
+            SettingsManager.Save(_hotkeyRows[_capturingRow].RegKey, encoded);
+            _capturingRow = -1;
+            AppEvents.RaiseHotkeysChanged();
+            RefreshHotkeyLabels();
+            return;
+        }
+
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Escape)
+        {
+            Close();
+            e.Handled = true;
+        }
+    }
+
+    private void BuildLayout()
+    {
+        int w = S(640);
+        int h = S(596);
+        int pad = S(14);
+        int cw = w - pad * 2;
+        ClientSize = new Size(w, h);
+
+        _tabs = new NTabStrip { Location = new Point(pad, pad), Size = new Size(cw, S(34)) };
+        _tabs.SelectedIndexChanged += (_, _) => ShowTab(_tabs.SelectedIndex);
+        Controls.Add(_tabs);
+
+        var pageRect = new Rectangle(pad, pad + S(44), cw, h - pad * 2 - S(44));
+        for (int i = 0; i < _pages.Length; i++)
+        {
+            _pages[i] = new Panel { Bounds = pageRect, BackColor = Color.Transparent, Visible = i == 0 };
+            Controls.Add(_pages[i]);
+        }
+
+        BuildTabProfiles(cw);
+        BuildTabHotkeys(cw);
+        BuildTabOverlay(cw);
+        BuildTabSystem(cw);
+        BuildTabLookBackup(cw);
+    }
+
+    private void ShowTab(int index)
+    {
+        _capturingRow = -1;
+        for (int i = 0; i < _pages.Length; i++)
+            _pages[i].Visible = i == index;
+    }
+
+    private void BuildTabProfiles(int w)
+    {
+        var p = _pages[0];
+        int y = 0;
+
+        _hdrAppProfiles = new NSectionHeader { Location = new Point(0, y), Size = new Size(w - S(50), S(22)), IconKind = NIconKind.AppProfiles };
+        _tglAppProfiles = new NToggle { Location = new Point(w - S(42), y), Size = new Size(S(40), S(22)) };
+        _tglAppProfiles.CheckedChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            AppProfileStore.SetEnabled(_tglAppProfiles.Checked);
+            AppEvents.RaiseAppProfilesChanged();
+        };
+        p.Controls.Add(_hdrAppProfiles);
+        p.Controls.Add(_tglAppProfiles);
+        y += S(28);
+
+        _lstRules = new ListBox
+        {
+            Location = new Point(0, y),
+            Size = new Size(w, S(96)),
+            Font = new Font("Segoe UI", 8.8f),
+            IntegralHeight = false
+        };
+        p.Controls.Add(_lstRules);
+        y += S(102);
+
+        // Row 1: Pick game easily via Browse .exe or Running Apps menu
+        _btnBrowseExe = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(S(142), S(28)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 6
+        };
+        _btnBrowseExe.Click += OnBrowseGameExeClick;
+
+        _btnPickRunning = new NTileButton
+        {
+            Location = new Point(S(148), y),
+            Size = new Size(S(168), S(28)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 6
+        };
+        _btnPickRunning.Click += OnPickRunningAppClick;
+
+        _txtRuleExe = new TextBox
+        {
+            Location = new Point(S(322), y + S(2)),
+            Size = new Size(w - S(322), S(25)),
+            PlaceholderText = "cs2.exe"
+        };
+
+        p.Controls.Add(_btnBrowseExe);
+        p.Controls.Add(_btnPickRunning);
+        p.Controls.Add(_txtRuleExe);
+        y += S(34);
+
+        // Row 2: Mode + Hz + SMU + Overdrive + WinLock + Add / Delete
+        _cmbRuleProfile = new NComboBox { Location = new Point(0, y), Size = new Size(S(102), S(28)) };
+        _cmbRuleHz = new NComboBox { Location = new Point(S(106), y), Size = new Size(S(80), S(28)) };
+        var hzList = new List<int> { 0 };
+        hzList.AddRange(_engine.SupportedRefreshRates.Where(r => r > 0).Distinct().OrderBy(r => r));
+        _ruleHzOptions = hzList.ToArray();
+        _cmbRuleHz.Items.Add("Auto Hz");
+        foreach (var r in _ruleHzOptions.Skip(1))
+            _cmbRuleHz.Items.Add($"{r} Hz");
+        _cmbRuleHz.SelectedIndex = 0;
+
+        _cmbRuleSmu = new NComboBox { Location = new Point(S(190), y), Size = new Size(S(96), S(28)), Enabled = _engine.IsAmdCpu };
+        _cmbRuleSmu.Items.AddRange(new object[] { "SMU: —", "SMU: Cool", "SMU: Quiet", "SMU: Bal.", "SMU: Max" });
+        _cmbRuleSmu.SelectedIndex = 0;
+
+        _chkRuleOverdrive = new CheckBox { Location = new Point(S(292), y + S(4)), Size = new Size(S(46), S(20)), Text = "OD" };
+        _chkRuleWinLock = new CheckBox { Location = new Point(S(340), y + S(4)), Size = new Size(S(78), S(20)), Text = "WinLock" };
+
+        _btnAddRule = new NTileButton
+        {
+            Location = new Point(w - S(186), y),
+            Size = new Size(S(96), S(28)),
+            TileLayout = NTileLayout.TextOnly,
+            AccentFilled = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 6
+        };
+        _btnAddRule.Click += OnAddRuleClick;
+
+        _btnDelRule = new NTileButton
+        {
+            Location = new Point(w - S(84), y),
+            Size = new Size(S(84), S(28)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 6
+        };
+        _btnDelRule.Click += OnDeleteRuleClick;
+
+        p.Controls.Add(_cmbRuleProfile);
+        p.Controls.Add(_cmbRuleHz);
+        p.Controls.Add(_cmbRuleSmu);
+        p.Controls.Add(_chkRuleOverdrive);
+        p.Controls.Add(_chkRuleWinLock);
+        p.Controls.Add(_btnAddRule);
+        p.Controls.Add(_btnDelRule);
+        y += S(38);
+
+        // Scenes
+        _hdrScenes = new NSectionHeader { Location = new Point(0, y), Size = new Size(w, S(22)), IconKind = NIconKind.Spark };
+        p.Controls.Add(_hdrScenes);
+        y += S(26);
+
+        _lstScenes = new ListBox
+        {
+            Location = new Point(0, y),
+            Size = new Size(w, S(116)),
+            Font = new Font("Segoe UI", 8.8f),
+            IntegralHeight = false
+        };
+        p.Controls.Add(_lstScenes);
+        y += S(124);
+
+        _btnApplyScene = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(S(112), S(30)),
+            TileLayout = NTileLayout.TextOnly,
+            AccentFilled = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 7
+        };
+        _btnApplyScene.Click += async (_, _) =>
+        {
+            if (_lstScenes.SelectedIndex < 0 || _lstScenes.SelectedIndex >= _scenes.Count) return;
+            await _engine.ApplySceneAsync(_scenes[_lstScenes.SelectedIndex]);
+        };
+
+        _btnEditScene = new NTileButton
+        {
+            Location = new Point(S(118), y),
+            Size = new Size(S(116), S(30)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnEditScene.Click += OnEditSceneClick;
+
+        _btnAddScene = new NTileButton
+        {
+            Location = new Point(S(240), y),
+            Size = new Size(S(172), S(30)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnAddScene.Click += OnSaveCurrentAsSceneClick;
+
+        _btnDelScene = new NTileButton
+        {
+            Location = new Point(w - S(88), y),
+            Size = new Size(S(88), S(30)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnDelScene.Click += OnDeleteSceneClick;
+
+        p.Controls.Add(_btnApplyScene);
+        p.Controls.Add(_btnEditScene);
+        p.Controls.Add(_btnAddScene);
+        p.Controls.Add(_btnDelScene);
+        y += S(40);
+
+        // Auto-switch scene on AC / Battery
+        int halfScene = (w - S(12)) / 2;
+        _lblAutoAcScene = MakeLabel(0, y, halfScene, S(18));
+        _lblAutoDcScene = MakeLabel(halfScene + S(12), y, w - halfScene - S(12), S(18));
+        y += S(20);
+
+        _cmbAutoAcScene = new NComboBox { Location = new Point(0, y), Size = new Size(halfScene, S(28)) };
+        _cmbAutoAcScene.SelectedIndexChanged += (_, _) => SaveAutoSwitchScene(online: true, _cmbAutoAcScene.SelectedIndex);
+        _cmbAutoDcScene = new NComboBox { Location = new Point(halfScene + S(12), y), Size = new Size(w - halfScene - S(12), S(28)) };
+        _cmbAutoDcScene.SelectedIndexChanged += (_, _) => SaveAutoSwitchScene(online: false, _cmbAutoDcScene.SelectedIndex);
+
+        p.Controls.Add(_lblAutoAcScene);
+        p.Controls.Add(_lblAutoDcScene);
+        p.Controls.Add(_cmbAutoAcScene);
+        p.Controls.Add(_cmbAutoDcScene);
+    }
+
+    private void BuildTabHotkeys(int w)
+    {
+        var p = _pages[1];
+        int y = 0;
+
+        _lblNitroKey = MakeLabel(0, y + S(5), S(200), S(20), bold: true);
+        _cmbNitroKey = new NComboBox { Location = new Point(S(210), y), Size = new Size(w - S(210), S(28)) };
+        _cmbNitroKey.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            string[] actions = { "open", "cycle", "off" };
+            if (_cmbNitroKey.SelectedIndex >= 0 && _cmbNitroKey.SelectedIndex < actions.Length)
+            {
+                SettingsManager.Save(NHelperEngine.NitroKeyActionKey, actions[_cmbNitroKey.SelectedIndex]);
+                _engine.RefreshNitroKeyInterception();
+            }
+        };
+        p.Controls.Add(_lblNitroKey);
+        p.Controls.Add(_cmbNitroKey);
+        y += S(44);
+
+        _hdrHotkeys = new NSectionHeader { Location = new Point(0, y), Size = new Size(w, S(22)), IconKind = NIconKind.Keyboard };
+        p.Controls.Add(_hdrHotkeys);
+        y += S(32);
+
+        for (int i = 0; i < HotkeyKeys.Length; i++)
+        {
+            int rowIdx = i;
+            var lbl = MakeLabel(0, y + S(6), S(250), S(20));
+            var btnCap = new NTileButton
+            {
+                Location = new Point(S(256), y),
+                Size = new Size(w - S(348), S(32)),
+                TileLayout = NTileLayout.TextOnly,
+                CornerRadius = 6,
+                ActiveColor = NTheme.PerformanceColor
+            };
+            btnCap.Click += (_, _) =>
+            {
+                _capturingRow = rowIdx;
+                RefreshHotkeyLabels();
+                Focus();
+            };
+
+            var btnClr = new NTileButton
+            {
+                Location = new Point(w - S(84), y),
+                Size = new Size(S(84), S(32)),
+                TileLayout = NTileLayout.TextOnly,
+                Secondary = true,
+                CornerRadius = 6
+            };
+            btnClr.Click += (_, _) =>
+            {
+                SettingsManager.Delete(HotkeyKeys[rowIdx]);
+                AppEvents.RaiseHotkeysChanged();
+                RefreshHotkeyLabels();
+            };
+
+            _hotkeyRows[i] = (HotkeyKeys[i], lbl, btnCap, btnClr);
+            p.Controls.Add(lbl);
+            p.Controls.Add(btnCap);
+            p.Controls.Add(btnClr);
+            y += S(42);
+        }
+    }
+
+    private void BuildTabOverlay(int w)
+    {
+        var p = _pages[2];
+        int y = S(6);
+
+        _lblOverlayEnable = MakeLabel(0, y + S(3), w - S(56), S(22), bold: true);
+        _tglOverlay = new NToggle { Location = new Point(w - S(44), y), Size = new Size(S(40), S(22)) };
+        _tglOverlay.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressUi) _engine.SetOverlayEnabled(_tglOverlay.Checked);
+        };
+        p.Controls.Add(_lblOverlayEnable);
+        p.Controls.Add(_tglOverlay);
+        y += S(42);
+
+        _lblOverlayCorner = MakeLabel(0, y + S(5), S(210), S(20));
+        _cmbCorner = new NComboBox { Location = new Point(S(220), y), Size = new Size(w - S(220), S(28)) };
+        _cmbCorner.Items.AddRange(new object[] { "TopLeft", "TopRight", "BottomLeft", "BottomRight" });
+        _cmbCorner.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi || _cmbCorner.SelectedItem is not string c) return;
+            SettingsManager.Save(TelemetryOverlayForm.CornerSettingKey, c);
+            if (_engine.OverlayEnabled)
+            {
+                _engine.SetOverlayEnabled(false);
+                _engine.SetOverlayEnabled(true);
+            }
+        };
+        p.Controls.Add(_lblOverlayCorner);
+        p.Controls.Add(_cmbCorner);
+        y += S(48);
+
+        _lblOsdToasts = MakeLabel(0, y + S(3), w - S(56), S(22), bold: true);
+        _tglOsdToasts = new NToggle { Location = new Point(w - S(44), y), Size = new Size(S(40), S(22)) };
+        _tglOsdToasts.CheckedChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            SettingsManager.Save(NHelperEngine.OsdToastsEnabledKey, _tglOsdToasts.Checked ? 1 : 0);
+        };
+        p.Controls.Add(_lblOsdToasts);
+        p.Controls.Add(_tglOsdToasts);
+        y += S(44);
+
+        _btnTestOsd = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(S(160), S(34)),
+            IconKind = NIconKind.Overlay,
+            TileLayout = NTileLayout.IconLeft,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnTestOsd.Click += (_, _) => _testOsdCallback();
+        p.Controls.Add(_btnTestOsd);
+        y += S(50);
+
+        _lblOverlayNote = MakeLabel(0, y, w, S(64));
+        p.Controls.Add(_lblOverlayNote);
+    }
+
+    private void BuildTabSystem(int w)
+    {
+        var p = _pages[3];
+        int y = 0;
+
+        _hdrAcerServices = new NSectionHeader { Location = new Point(0, y), Size = new Size(w, S(22)), IconKind = NIconKind.Settings };
+        p.Controls.Add(_hdrAcerServices);
+        y += S(28);
+
+        _lblAcerStatus = MakeLabel(0, y, w, S(24));
+        p.Controls.Add(_lblAcerStatus);
+        y += S(28);
+
+        int half = (w - S(10)) / 2;
+        _btnAcerStop = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(half, S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            AccentFilled = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 7
+        };
+        _btnAcerStop.Click += async (_, _) =>
+        {
+            if (_engine.IsPreviewMode) return;
+            var res = await AcerServiceManager.DisableAllAsync();
+            _lblAcerStatus.Text = res.Message;
+        };
+
+        _btnAcerStart = new NTileButton
+        {
+            Location = new Point(half + S(10), y),
+            Size = new Size(w - half - S(10), S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnAcerStart.Click += async (_, _) =>
+        {
+            if (_engine.IsPreviewMode) return;
+            var res = await AcerServiceManager.RestoreAllAsync();
+            _lblAcerStatus.Text = res.Message;
+        };
+
+        p.Controls.Add(_btnAcerStop);
+        p.Controls.Add(_btnAcerStart);
+        y += S(50);
+
+        _lblAcList = MakeLabel(0, y, w, S(20), bold: true);
+        p.Controls.Add(_lblAcList);
+        y += S(24);
+
+        _txtAcList = new TextBox
+        {
+            Location = new Point(0, y),
+            Size = new Size(w - S(154), S(48)),
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            Font = new Font("Segoe UI", 8.4f)
+        };
+        _btnSaveAcList = new NTileButton
+        {
+            Location = new Point(w - S(146), y + S(9)),
+            Size = new Size(S(146), S(30)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 6
+        };
+        _btnSaveAcList.Click += (_, _) =>
+        {
+            AutoAntiCheatManager.ProcessList = _txtAcList.Text.Trim();
+        };
+        p.Controls.Add(_txtAcList);
+        p.Controls.Add(_btnSaveAcList);
+        y += S(60);
+
+        // Power-off USB Charging + Floor
+        _lblUsbCharge = MakeLabel(0, y + S(4), S(330), S(20), bold: true);
+        _cmbUsbFloor = new NComboBox { Location = new Point(w - S(136), y), Size = new Size(S(84), S(26)) };
+        _cmbUsbFloor.Items.AddRange(new object[] { "10%", "20%", "30%" });
+        _cmbUsbFloor.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            int[] floors = { 10, 20, 30 };
+            _engine.SetUsbCharging(_tglUsbCharge.Checked, floors[Math.Clamp(_cmbUsbFloor.SelectedIndex, 0, 2)]);
+        };
+        _tglUsbCharge = new NToggle { Location = new Point(w - S(42), y + S(2)), Size = new Size(S(40), S(22)) };
+        _tglUsbCharge.CheckedChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            int[] floors = { 10, 20, 30 };
+            _engine.SetUsbCharging(_tglUsbCharge.Checked, floors[Math.Clamp(_cmbUsbFloor.SelectedIndex, 0, 2)]);
+        };
+        p.Controls.Add(_lblUsbCharge);
+        p.Controls.Add(_cmbUsbFloor);
+        p.Controls.Add(_tglUsbCharge);
+        y += S(34);
+
+        // Keep Awake
+        _lblKeepAwake = MakeLabel(0, y + S(3), w - S(52), S(20), bold: true);
+        _tglKeepAwake = new NToggle { Location = new Point(w - S(42), y + S(1)), Size = new Size(S(40), S(22)) };
+        _tglKeepAwake.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressUi) _engine.SetKeepAwake(_tglKeepAwake.Checked);
+        };
+        p.Controls.Add(_lblKeepAwake);
+        p.Controls.Add(_tglKeepAwake);
+        y += S(34);
+
+        // Mic Level Pin (MicrophoneWatcher)
+        _lblMicPin = MakeLabel(0, y + S(4), S(330), S(20), bold: true);
+        _cmbMicLevel = new NComboBox { Location = new Point(w - S(136), y), Size = new Size(S(84), S(26)) };
+        _cmbMicLevel.Items.AddRange(new object[] { "75%", "85%", "95%", "100%" });
+        _cmbMicLevel.SelectedIndex = 3;
+        _cmbMicLevel.SelectedIndexChanged += (_, _) => ApplyMicPinFromUi();
+        _tglMicPin = new NToggle { Location = new Point(w - S(42), y + S(2)), Size = new Size(S(40), S(22)) };
+        _tglMicPin.CheckedChanged += (_, _) => ApplyMicPinFromUi();
+        p.Controls.Add(_lblMicPin);
+        p.Controls.Add(_cmbMicLevel);
+        p.Controls.Add(_tglMicPin);
+        y += S(36);
+
+        // Battery Health + System Summary
+        _lblBatteryHealth = MakeLabel(0, y, w, S(20));
+        p.Controls.Add(_lblBatteryHealth);
+        y += S(22);
+
+        _lblSystemSummary = MakeLabel(0, y, w, S(22));
+        p.Controls.Add(_lblSystemSummary);
+        y += S(30);
+
+        int quarter = (w - S(24)) / 4;
+        _btnBios = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(quarter, S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnBios.Click += OnOpenBiosClick;
+
+        _btnBootLogo = new NTileButton
+        {
+            Location = new Point(quarter + S(8), y),
+            Size = new Size(quarter, S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnBootLogo.Click += OnBootLogoClick;
+
+        _btnLogs = new NTileButton
+        {
+            Location = new Point((quarter + S(8)) * 2, y),
+            Size = new Size(quarter, S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnLogs.Click += (_, _) =>
+        {
+            try
+            {
+                var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppIdentity.DataFolderName, "logs");
+                Directory.CreateDirectory(dir);
+                Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
+            }
+            catch { }
+        };
+
+        _btnDiag = new NTileButton
+        {
+            Location = new Point((quarter + S(8)) * 3, y),
+            Size = new Size(w - (quarter + S(8)) * 3, S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnDiag.Click += OnExportDiagClick;
+
+        p.Controls.Add(_btnBios);
+        p.Controls.Add(_btnBootLogo);
+        p.Controls.Add(_btnLogs);
+        p.Controls.Add(_btnDiag);
+    }
+
+    private void BuildTabLookBackup(int w)
+    {
+        var p = _pages[4];
+        int y = S(4);
+
+        _lblTheme = MakeLabel(0, y + S(5), S(230), S(20));
+        _cmbTheme = new NComboBox { Location = new Point(S(240), y), Size = new Size(w - S(240), S(28)) };
+        _cmbTheme.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            NTheme.SetPreference((ThemePreference)Math.Clamp(_cmbTheme.SelectedIndex, 0, 2));
+        };
+        p.Controls.Add(_lblTheme);
+        p.Controls.Add(_cmbTheme);
+        y += S(36);
+
+        _lblAccent = MakeLabel(0, y + S(5), S(230), S(20));
+        _cmbAccent = new NComboBox { Location = new Point(S(240), y), Size = new Size(w - S(240), S(28)) };
+        _cmbAccent.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            NTheme.SetAccent((AccentPreset)Math.Clamp(_cmbAccent.SelectedIndex, 0, 3));
+        };
+        p.Controls.Add(_lblAccent);
+        p.Controls.Add(_cmbAccent);
+        y += S(36);
+
+        _lblLang = MakeLabel(0, y + S(5), S(230), S(20));
+        _cmbLang = new NComboBox { Location = new Point(S(240), y), Size = new Size(w - S(240), S(28)) };
+        _cmbLang.Items.AddRange(new object[] { "Русский (RU)", "English (EN)" });
+        _cmbLang.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            Loc.SetLanguage(_cmbLang.SelectedIndex == 1 ? Loc.English : Loc.Russian);
+        };
+        p.Controls.Add(_lblLang);
+        p.Controls.Add(_cmbLang);
+        y += S(36);
+
+        _lblTrayStyle = MakeLabel(0, y + S(5), S(230), S(20));
+        _cmbTrayStyle = new NComboBox { Location = new Point(S(240), y), Size = new Size(w - S(240), S(28)) };
+        _cmbTrayStyle.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            NTheme.SetTrayStyle((TrayIconStyle)Math.Clamp(_cmbTrayStyle.SelectedIndex, 0, 2));
+        };
+        p.Controls.Add(_lblTrayStyle);
+        p.Controls.Add(_cmbTrayStyle);
+        y += S(38);
+
+        _lblAutoHide = MakeLabel(0, y + S(2), w - S(56), S(22));
+        _tglAutoHide = new NToggle { Location = new Point(w - S(44), y), Size = new Size(S(40), S(22)) };
+        _tglAutoHide.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressUi) SettingsManager.Save(NTheme.AutoHidePopupKey, _tglAutoHide.Checked ? 1 : 0);
+        };
+        p.Controls.Add(_lblAutoHide);
+        p.Controls.Add(_tglAutoHide);
+        y += S(38);
+
+        _hdrBackup = new NSectionHeader { Location = new Point(0, y), Size = new Size(w, S(22)), IconKind = NIconKind.Backup };
+        p.Controls.Add(_hdrBackup);
+        y += S(28);
+
+        int half = (w - S(10)) / 2;
+        _btnExportJson = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(half, S(34)),
+            IconKind = NIconKind.Backup,
+            TileLayout = NTileLayout.IconLeft,
+            AccentFilled = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 7
+        };
+        _btnExportJson.Click += OnExportJsonClick;
+
+        _btnImportJson = new NTileButton
+        {
+            Location = new Point(half + S(10), y),
+            Size = new Size(w - half - S(10), S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnImportJson.Click += OnImportJsonClick;
+
+        p.Controls.Add(_btnExportJson);
+        p.Controls.Add(_btnImportJson);
+        y += S(40);
+
+        _lblBackupStatus = MakeLabel(0, y, w, S(24));
+        p.Controls.Add(_lblBackupStatus);
+        y += S(34);
+
+        // Updates & Project section (strictly manual opt-in)
+        _hdrUpdates = new NSectionHeader { Location = new Point(0, y), Size = new Size(w, S(22)), IconKind = NIconKind.Refresh };
+        p.Controls.Add(_hdrUpdates);
+        y += S(28);
+
+        _lblUpdatesInfo = MakeLabel(0, y, w, S(22));
+        p.Controls.Add(_lblUpdatesInfo);
+        y += S(26);
+
+        _btnCheckUpdates = new NTileButton
+        {
+            Location = new Point(0, y),
+            Size = new Size(half, S(34)),
+            IconKind = NIconKind.Refresh,
+            TileLayout = NTileLayout.IconLeft,
+            Secondary = true,
+            ActiveColor = NTheme.PerformanceColor,
+            CornerRadius = 7
+        };
+        _btnCheckUpdates.Click += async (_, _) =>
+        {
+            _btnCheckUpdates.Enabled = false;
+            try { await UpdateManager.CheckForUpdatesInteractiveAsync(this); }
+            finally { if (!IsDisposed) _btnCheckUpdates.Enabled = true; }
+        };
+
+        _btnOpenGitHub = new NTileButton
+        {
+            Location = new Point(half + S(10), y),
+            Size = new Size(w - half - S(10), S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnOpenGitHub.Click += (_, _) => UpdateManager.OpenUrlInBrowser(AppIdentity.GitHubRepoUrl);
+
+        p.Controls.Add(_btnCheckUpdates);
+        p.Controls.Add(_btnOpenGitHub);
+    }
+
+    private Label MakeLabel(int x, int y, int w, int h, bool bold = false) => new()
+    {
+        Location = new Point(x, y),
+        Size = new Size(w, h),
+        Font = new Font("Segoe UI", 8.6f, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point),
+        BackColor = Color.Transparent
+    };
+
+    public void ApplyLocalization()
+    {
+        Text = Loc.Get("NH_ExtraWindowTitle");
+        _tabs.SetTabs(
+            Loc.Get("NH_ExtraTabProfiles"),
+            Loc.Get("NH_ExtraTabKeys"),
+            Loc.Get("NH_ExtraTabOverlay"),
+            Loc.Get("NH_ExtraTabSystem"),
+            Loc.Get("NH_ExtraTabLook"));
+
+        _hdrAppProfiles.Title = Loc.Get("NH_AppProfilesHeader");
+        _btnBrowseExe.Text = Loc.IsRussian ? "Выбрать .exe..." : "Browse .exe...";
+        _btnPickRunning.Text = Loc.IsRussian ? "Из запущенных ▾" : "Running Apps ▾";
+        _btnAddRule.Text = Loc.Get("NH_AddRule");
+        _btnDelRule.Text = Loc.Get("NH_DeleteRule");
+        _hdrScenes.Title = Loc.Get("NH_ScenesHeader");
+        _btnApplyScene.Text = Loc.Get("NH_ApplyScene");
+        _btnEditScene.Text = Loc.IsRussian ? "Изменить..." : "Edit...";
+        _btnAddScene.Text = Loc.IsRussian ? "+ Новая сцена..." : "+ New Scene...";
+        _btnDelScene.Text = Loc.Get("NH_DeleteRule");
+        _lblAutoAcScene.Text = Loc.IsRussian ? "Авто-сцена от сети (AC):" : "Auto scene on AC:";
+        _lblAutoDcScene.Text = Loc.IsRussian ? "Авто-сцена от батареи (DC):" : "Auto scene on Battery:";
+
+        _suppressUi = true;
+        int prevRuleP = Math.Max(0, _cmbRuleProfile.SelectedIndex);
+        _cmbRuleProfile.Items.Clear();
+        _cmbRuleProfile.Items.AddRange(new object[]
+        {
+            Loc.Get("NH_ModeQuiet"),
+            Loc.Get("NH_ModeBalanced"),
+            Loc.Get("NH_ModePerformance"),
+            Loc.Get("NH_ModeTurbo")
+        });
+        _cmbRuleProfile.SelectedIndex = Math.Min(prevRuleP, _cmbRuleProfile.Items.Count - 1);
+
+        _lblNitroKey.Text = Loc.Get("NH_NitroKeyLabel");
+        int prevNk = Math.Max(0, _cmbNitroKey.SelectedIndex);
+        _cmbNitroKey.Items.Clear();
+        _cmbNitroKey.Items.AddRange(new object[]
+        {
+            Loc.Get("NH_NitroKeyOpen"),
+            Loc.Get("NH_NitroKeyCycle"),
+            Loc.Get("NH_NitroKeyOff")
+        });
+        _cmbNitroKey.SelectedIndex = Math.Min(prevNk, _cmbNitroKey.Items.Count - 1);
+
+        _hdrHotkeys.Title = Loc.Get("NH_HotkeysHeader");
+        string[] hkNames = Loc.IsRussian
+            ? new[] { "Открыть / скрыть N-Helper", "Оверлей телеметрии (OSD)", "Вкл/выкл микрофон", "Блокировка клавиши Win", "Цикл режимов питания", "Открыть NVIDIA App" }
+            : new[] { "Toggle N-Helper Window", "Telemetry Overlay (OSD)", "Global Mic Mute", "Toggle WinKey Lock", "Cycle Performance Mode", "Open NVIDIA App" };
+        for (int i = 0; i < _hotkeyRows.Length; i++)
+        {
+            _hotkeyRows[i].Label.Text = hkNames[i];
+            _hotkeyRows[i].ClearBtn.Text = Loc.Get("NH_HotkeyClear");
+        }
+
+        _lblOverlayEnable.Text = Loc.Get("NH_OverlayEnable");
+        _lblOverlayCorner.Text = Loc.Get("NH_OverlayCorner");
+        _lblOsdToasts.Text = Loc.Get("NH_OsdToasts");
+        _btnTestOsd.Text = Loc.IsRussian ? "Показать тест OSD" : "Preview OSD Toast";
+        _lblOverlayNote.Text = Loc.IsRussian
+            ? "Оверлей работает поверх Borderless / DX12 / FSO игр через UpdateLayeredWindow без внедрения DLL (100% безопасно для античитов) и не будит дискретную видеокарту (dGPU) из сна D3."
+            : "Overlay renders over Borderless / DX12 / FSO games via UpdateLayeredWindow with zero DLL injection (anti-cheat safe) and strictly respects discrete GPU (dGPU) D3 sleep.";
+
+        _hdrAcerServices.Title = Loc.Get("NH_AcerServicesHeader");
+        _btnAcerStop.Text = Loc.Get("NH_AcerStopServices");
+        _btnAcerStart.Text = Loc.Get("NH_AcerStartServices");
+        _lblAcList.Text = Loc.Get("NH_AntiCheatListLabel");
+        _btnSaveAcList.Text = Loc.Get("NH_SaveList");
+        _lblUsbCharge.Text = Loc.IsRussian ? "USB-зарядка при выключенном ноуте (порог)" : "Power-off USB Charging (battery floor)";
+        _lblKeepAwake.Text = Loc.IsRussian ? "Keep Awake (не давать ноуту и экрану спать)" : "Keep Awake (prevent sleep & screen off)";
+        _lblMicPin.Text = Loc.IsRussian ? "Фиксация уровня микрофона (Mic Pin)" : "Pin Microphone Input Level (Mic Pin)";
+        _btnBios.Text = Loc.IsRussian ? "BIOS (WMI)..." : "BIOS (WMI)...";
+        _btnBootLogo.Text = "Boot Logo...";
+        _btnLogs.Text = Loc.IsRussian ? "Логи" : "Logs";
+        _btnDiag.Text = Loc.IsRussian ? "Диагностика" : "Diagnostics";
+
+        _lblTheme.Text = Loc.Get("NH_ThemeLabel");
+        int prevTh = (int)NTheme.Preference;
+        _cmbTheme.Items.Clear();
+        _cmbTheme.Items.AddRange(new object[] { Loc.Get("NH_ThemeDark"), Loc.Get("NH_ThemeLight"), Loc.Get("NH_ThemeSystem") });
+        _cmbTheme.SelectedIndex = Math.Clamp(prevTh, 0, 2);
+
+        _lblAccent.Text = Loc.Get("NH_AccentLabel");
+        int prevAcc = (int)NTheme.Accent;
+        _cmbAccent.Items.Clear();
+        _cmbAccent.Items.AddRange(new object[]
+        {
+            Loc.Get("NH_AccentOrange"),
+            Loc.Get("NH_AccentRed"),
+            Loc.Get("NH_AccentPredator"),
+            Loc.Get("NH_AccentEmerald")
+        });
+        _cmbAccent.SelectedIndex = Math.Clamp(prevAcc, 0, 3);
+
+        _lblLang.Text = Loc.Get("NH_LanguageLabel");
+        _cmbLang.SelectedIndex = Loc.IsRussian ? 0 : 1;
+
+        _lblTrayStyle.Text = Loc.Get("NH_TrayStyleLabel");
+        int prevTr = (int)NTheme.TrayStyle;
+        _cmbTrayStyle.Items.Clear();
+        _cmbTrayStyle.Items.AddRange(new object[] { Loc.Get("NH_TrayLogo"), Loc.Get("NH_TrayTemp"), Loc.Get("NH_TrayLetter") });
+        _cmbTrayStyle.SelectedIndex = Math.Clamp(prevTr, 0, 2);
+
+        _lblAutoHide.Text = Loc.Get("NH_AutoHideLabel");
+        _hdrBackup.Title = Loc.Get("NH_BackupHeader");
+        _btnExportJson.Text = Loc.Get("NH_ExportJson");
+        _btnImportJson.Text = Loc.Get("NH_ImportJson");
+        _hdrUpdates.Title = Loc.Get("NH_UpdatesHeader");
+        _lblUpdatesInfo.Text = $"{AppIdentity.ProductName} v{AppVersion.Display} · {AppIdentity.GitHubOwner}/{AppIdentity.GitHubRepo} (MIT)";
+        _btnCheckUpdates.Text = Loc.Get("NH_CheckUpdates");
+        _btnOpenGitHub.Text = Loc.Get("NH_OpenGitHub");
+        _suppressUi = false;
+
+        RefreshHotkeyLabels();
+    }
+
+    public override void ApplyTheme()
+    {
+        base.ApplyTheme();
+        var p = NTheme.Current;
+        foreach (var page in _pages)
+        {
+            if (page == null) continue;
+            page.BackColor = p.Surface;
+            foreach (Control c in page.Controls)
+            {
+                if (c is Label lbl)
+                    lbl.ForeColor = lbl.Font.Bold ? p.TextPrimary : p.TextSecondary;
+            }
+        }
+    }
+
+    public void LoadAllData()
+    {
+        _suppressUi = true;
+        try
+        {
+            // Profiles & Scenes
+            _tglAppProfiles.Checked = AppProfileStore.Enabled;
+            _rules = _engine.IsPreviewMode
+                ? new List<AppProfileRule>
+                {
+                    new() { Executable = "cs2.exe", DisplayName = "CS2", Profile = PowerProfile.Performance, RefreshHz = 165, WinKeyLock = true },
+                    new() { Executable = "Cyberpunk2077.exe", DisplayName = "Cyberpunk 2077", Profile = PowerProfile.Turbo, RefreshHz = 165, WinKeyLock = true }
+                }
+                : AppProfileStore.Load();
+            RefreshRulesList();
+
+            _scenes = _engine.IsPreviewMode ? SceneStore.Defaults() : SceneStore.Load();
+            RefreshScenesList();
+            RefreshAutoSceneCombos();
+
+            // Nitro key
+            var nk = SettingsManager.Get(NHelperEngine.NitroKeyActionKey, "open").ToLowerInvariant();
+            _cmbNitroKey.SelectedIndex = nk switch { "cycle" => 1, "off" => 2, _ => 0 };
+            RefreshHotkeyLabels();
+
+            // Overlay
+            _tglOverlay.Checked = _engine.OverlayEnabled;
+            var corner = SettingsManager.Get(TelemetryOverlayForm.CornerSettingKey, "TopLeft");
+            int ci = _cmbCorner.Items.IndexOf(corner);
+            _cmbCorner.SelectedIndex = ci >= 0 ? ci : 0;
+            _tglOsdToasts.Checked = SettingsManager.Get(NHelperEngine.OsdToastsEnabledKey, 1) == 1;
+
+            // System
+            _txtAcList.Text = AutoAntiCheatManager.ProcessList;
+            _tglUsbCharge.Enabled = _engine.UsbChargingSupported;
+            _cmbUsbFloor.Enabled = _engine.UsbChargingSupported;
+            _tglUsbCharge.Checked = _engine.UsbChargingEnabled;
+            _cmbUsbFloor.SelectedIndex = _engine.UsbChargingFloor <= 15 ? 0 : _engine.UsbChargingFloor >= 25 ? 2 : 1;
+            _tglKeepAwake.Checked = _engine.KeepAwakeEnabled;
+
+            var pins = _engine.IsPreviewMode ? new List<MicrophoneManager.Pin>() : MicrophoneManager.Pins;
+            _tglMicPin.Checked = pins.Count > 0;
+            if (pins.Count > 0)
+            {
+                int pct = (int)Math.Round(pins[0].Level * 100);
+                _cmbMicLevel.SelectedIndex = pct <= 80 ? 0 : pct <= 90 ? 1 : pct <= 97 ? 2 : 3;
+            }
+
+            if (_engine.BatteryHealth is { } bh)
+            {
+                string cycles = bh.CycleCount.HasValue
+                    ? (Loc.IsRussian ? $" · циклов: {bh.CycleCount}" : $" · cycles: {bh.CycleCount}")
+                    : "";
+                _lblBatteryHealth.Text = Loc.IsRussian
+                    ? $"Здоровье батареи: {bh.Percent}% ({bh.FullChargeCapacityMwh} / {bh.DesignCapacityMwh} mWh{cycles})"
+                    : $"Battery health: {bh.Percent}% ({bh.FullChargeCapacityMwh} / {bh.DesignCapacityMwh} mWh{cycles})";
+            }
+            else
+            {
+                _lblBatteryHealth.Text = Loc.IsRussian ? "Здоровье батареи: н/д" : "Battery health: n/a";
+            }
+
+            if (_engine.IsPreviewMode)
+            {
+                _lblAcerStatus.Text = Loc.IsRussian
+                    ? "Службы Acer: 0 активных (отключены и не мешают N-Helper)"
+                    : "Acer services: 0 running (disabled)";
+                _lblSystemSummary.Text = $"{_engine.ModelName} · {_engine.CpuName} · {_engine.GpuName} · v{AppVersion.Display}";
+            }
+            else
+            {
+                var st = AcerServiceManager.GetState();
+                int running = st.Services.Count(s => s.NeedsStop);
+                _lblAcerStatus.Text = Loc.IsRussian
+                    ? $"Найдено служб Acer: {st.Services.Count}, запущено сейчас: {running}"
+                    : $"Acer services found: {st.Services.Count}, currently running: {running}";
+                _lblSystemSummary.Text = $"{_engine.ModelName} · {_engine.CpuName} · {_engine.GpuName} · v{AppVersion.Display}";
+            }
+
+            // Look & Backup
+            _cmbTheme.SelectedIndex = (int)NTheme.Preference;
+            _cmbAccent.SelectedIndex = (int)NTheme.Accent;
+            _cmbLang.SelectedIndex = Loc.IsRussian ? 0 : 1;
+            _cmbTrayStyle.SelectedIndex = (int)NTheme.TrayStyle;
+            _tglAutoHide.Checked = SettingsManager.Get(NTheme.AutoHidePopupKey, 1) == 1;
+
+            _lblBackupStatus.Text = Loc.IsRussian
+                ? "Настройки хранятся в HKCU\\Software\\NHelper."
+                : "Settings are stored in HKCU\\Software\\NHelper.";
+        }
+        finally
+        {
+            _suppressUi = false;
+        }
+    }
+
+    private void RefreshRulesList()
+    {
+        _lstRules.Items.Clear();
+        foreach (var r in _rules)
+        {
+            var hz = r.RefreshHz > 0 ? $" · {r.RefreshHz}Hz" : "";
+            var smu = !string.IsNullOrWhiteSpace(r.AmdSmuPreset) ? $" · SMU:{r.AmdSmuPreset}" : "";
+            var od = r.LcdOverdrive == true ? " · OD" : "";
+            var wl = r.WinKeyLock ? " · WinLock" : "";
+            _lstRules.Items.Add($"{r.Executable}  →  {r.Profile}{hz}{smu}{od}{wl}");
+        }
+    }
+
+    private void RefreshScenesList()
+    {
+        _lstScenes.Items.Clear();
+        foreach (var s in _scenes)
+            _lstScenes.Items.Add($"{s.Name}  —  {s.Summary}");
+    }
+
+    private void RefreshHotkeyLabels()
+    {
+        for (int i = 0; i < _hotkeyRows.Length; i++)
+        {
+            var row = _hotkeyRows[i];
+            if (i == _capturingRow)
+            {
+                row.CaptureBtn.Text = Loc.Get("NH_HotkeyPressPrompt");
+                row.CaptureBtn.Active = true;
+            }
+            else
+            {
+                var raw = SettingsManager.Get(row.RegKey, "");
+                row.CaptureBtn.Text = HotkeyBinding.Format(raw);
+                row.CaptureBtn.Active = false;
+            }
+        }
+    }
+
+    private void OnBrowseGameExeClick(object? sender, EventArgs e)
+    {
+        using var ofd = new OpenFileDialog
+        {
+            Title = Loc.IsRussian ? "Выберите игру или программу (.exe)" : "Select game or application (.exe)",
+            Filter = Loc.IsRussian ? "Программы (*.exe)|*.exe|Все файлы (*.*)|*.*" : "Applications (*.exe)|*.exe|All files (*.*)|*.*",
+            DereferenceLinks = true
+        };
+        if (ofd.ShowDialog(this) != DialogResult.OK) return;
+        _txtRuleExe.Text = Path.GetFileName(ofd.FileName);
+    }
+
+    private void OnPickRunningAppClick(object? sender, EventArgs e)
+    {
+        _runningAppsMenu?.Dispose();
+        _runningAppsMenu = new ContextMenuStrip
+        {
+            ShowImageMargin = false,
+            Font = Font,
+            BackColor = NTheme.Current.Card,
+            ForeColor = NTheme.Current.TextPrimary
+        };
+
+        var items = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (proc.Id == Environment.ProcessId) continue;
+                    if (proc.MainWindowHandle == IntPtr.Zero && string.IsNullOrWhiteSpace(proc.MainWindowTitle))
+                        continue;
+
+                    string exe = $"{proc.ProcessName}.exe";
+                    string title = string.IsNullOrWhiteSpace(proc.MainWindowTitle)
+                        ? exe
+                        : $"{exe}  —  {TrimTitle(proc.MainWindowTitle, 38)}";
+                    if (!items.ContainsKey(exe))
+                        items[exe] = title;
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+        }
+        catch { }
+
+        if (items.Count == 0)
+        {
+            var empty = new ToolStripMenuItem(Loc.IsRussian ? "Нет запущенных оконных приложений" : "No running apps found")
+            {
+                Enabled = false
+            };
+            _runningAppsMenu.Items.Add(empty);
+        }
+        else
+        {
+            foreach (var kv in items)
+            {
+                string exeName = kv.Key;
+                var mi = new ToolStripMenuItem(kv.Value)
+                {
+                    BackColor = NTheme.Current.Card,
+                    ForeColor = NTheme.Current.TextPrimary
+                };
+                mi.Click += (_, _) => _txtRuleExe.Text = exeName;
+                _runningAppsMenu.Items.Add(mi);
+            }
+        }
+
+        _runningAppsMenu.Show(_btnPickRunning, new Point(0, _btnPickRunning.Height + 2));
+    }
+
+    private static string TrimTitle(string title, int maxLen) =>
+        title.Length <= maxLen ? title : title[..(maxLen - 1)] + "…";
+
+    private void OnAddRuleClick(object? sender, EventArgs e)
+    {
+        var exe = _txtRuleExe.Text.Trim();
+        if (string.IsNullOrWhiteSpace(exe)) return;
+        if (!exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) exe += ".exe";
+
+        PowerProfile[] map = { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo };
+        var prof = map[Math.Clamp(_cmbRuleProfile.SelectedIndex, 0, map.Length - 1)];
+        int hz = _cmbRuleHz.SelectedIndex >= 0 && _cmbRuleHz.SelectedIndex < _ruleHzOptions.Length
+            ? _ruleHzOptions[_cmbRuleHz.SelectedIndex]
+            : 0;
+        string[] smuMap = { "", "Cool", "Quiet", "Balanced", "Max" };
+        var smuKey = _engine.IsAmdCpu ? smuMap[Math.Clamp(_cmbRuleSmu.SelectedIndex, 0, smuMap.Length - 1)] : "";
+
+        _rules.RemoveAll(r => string.Equals(r.Executable, exe, StringComparison.OrdinalIgnoreCase));
+        _rules.Add(new AppProfileRule
+        {
+            Executable = exe,
+            DisplayName = Path.GetFileNameWithoutExtension(exe),
+            Profile = prof,
+            RefreshHz = hz,
+            AmdSmuPreset = smuKey,
+            LcdOverdrive = _chkRuleOverdrive.Checked ? true : null,
+            WinKeyLock = _chkRuleWinLock.Checked,
+            Enabled = true
+        });
+        AppProfileStore.Save(_rules);
+        AppEvents.RaiseAppProfilesChanged();
+        _txtRuleExe.Clear();
+        RefreshRulesList();
+    }
+
+    private void OnDeleteRuleClick(object? sender, EventArgs e)
+    {
+        if (_lstRules.SelectedIndex < 0 || _lstRules.SelectedIndex >= _rules.Count) return;
+        _rules.RemoveAt(_lstRules.SelectedIndex);
+        AppProfileStore.Save(_rules);
+        AppEvents.RaiseAppProfilesChanged();
+        RefreshRulesList();
+    }
+
+    private void RefreshAutoSceneCombos()
+    {
+        bool prev = _suppressUi;
+        _suppressUi = true;
+        try
+        {
+            string noneLabel = Loc.IsRussian ? "— Не менять —" : "— None —";
+            _cmbAutoAcScene.Items.Clear();
+            _cmbAutoDcScene.Items.Clear();
+            _cmbAutoAcScene.Items.Add(noneLabel);
+            _cmbAutoDcScene.Items.Add(noneLabel);
+            foreach (var s in _scenes)
+            {
+                _cmbAutoAcScene.Items.Add(s.Name);
+                _cmbAutoDcScene.Items.Add(s.Name);
+            }
+
+            var acId = SceneStore.AutoSwitchId(online: true);
+            var dcId = SceneStore.AutoSwitchId(online: false);
+            int acIdx = _scenes.FindIndex(s => string.Equals(s.Id, acId, StringComparison.OrdinalIgnoreCase));
+            int dcIdx = _scenes.FindIndex(s => string.Equals(s.Id, dcId, StringComparison.OrdinalIgnoreCase));
+            _cmbAutoAcScene.SelectedIndex = acIdx >= 0 ? acIdx + 1 : 0;
+            _cmbAutoDcScene.SelectedIndex = dcIdx >= 0 ? dcIdx + 1 : 0;
+        }
+        finally
+        {
+            _suppressUi = prev;
+        }
+    }
+
+    private void SaveAutoSwitchScene(bool online, int comboIndex)
+    {
+        if (_suppressUi) return;
+        string id = comboIndex > 0 && comboIndex - 1 < _scenes.Count ? _scenes[comboIndex - 1].Id : "";
+        SettingsManager.Save(online ? SceneStore.AutoSwitchAcKey : SceneStore.AutoSwitchDcKey, id);
+    }
+
+    private void OnEditSceneClick(object? sender, EventArgs e)
+    {
+        if (_lstScenes.SelectedIndex < 0 || _lstScenes.SelectedIndex >= _scenes.Count) return;
+        using var dlg = new SceneEditorDialog(_scenes[_lstScenes.SelectedIndex], _engine.HasNvidiaGpu ? _engine.GpuName : null);
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        _scenes[_lstScenes.SelectedIndex] = dlg.ResultScene;
+        SceneStore.Save(_scenes);
+        RefreshScenesList();
+        RefreshAutoSceneCombos();
+    }
+
+    private void OnSaveCurrentAsSceneClick(object? sender, EventArgs e)
+    {
+        var draft = new Scene
+        {
+            Name = $"{_engine.CurrentProfile} ({DateTime.Now:HH:mm})",
+            SetProfile = true,
+            Profile = _engine.CurrentProfile,
+            SetFan = true,
+            Fan = _engine.CurrentFanMode,
+            SetAudio = _engine.DtsAvailable,
+            Audio = _engine.CurrentDtsPreset
+        };
+        using var dlg = new SceneEditorDialog(draft, _engine.HasNvidiaGpu ? _engine.GpuName : null);
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        _scenes.Add(dlg.ResultScene);
+        SceneStore.Save(_scenes);
+        RefreshScenesList();
+        RefreshAutoSceneCombos();
+    }
+
+    private void OnDeleteSceneClick(object? sender, EventArgs e)
+    {
+        if (_lstScenes.SelectedIndex < 0 || _lstScenes.SelectedIndex >= _scenes.Count) return;
+        _scenes.RemoveAt(_lstScenes.SelectedIndex);
+        SceneStore.Save(_scenes);
+        RefreshScenesList();
+        RefreshAutoSceneCombos();
+    }
+
+    private void ApplyMicPinFromUi()
+    {
+        if (_suppressUi || _engine.IsPreviewMode) return;
+        var devices = MicrophoneManager.Enumerate();
+        if (!_tglMicPin.Checked)
+        {
+            foreach (var pin in MicrophoneManager.Pins) MicrophoneManager.RemovePin(pin.Id);
+            _engine.RefreshMicWatcher();
+            return;
+        }
+
+        double[] levels = { 0.75, 0.85, 0.95, 1.00 };
+        double lvl = levels[Math.Clamp(_cmbMicLevel.SelectedIndex, 0, levels.Length - 1)];
+        foreach (var d in devices)
+        {
+            MicrophoneManager.SavePin(d.Id, lvl);
+            MicrophoneManager.SetLevel(d.Id, lvl);
+        }
+        _engine.RefreshMicWatcher();
+    }
+
+    private async void OnOpenBiosClick(object? sender, EventArgs e)
+    {
+        if (_engine.IsPreviewMode) return;
+        _btnBios.Enabled = false;
+        try
+        {
+            var snap = await AcerBiosManager.ReadSettingsAsync();
+            if (snap.Settings.Count == 0)
+            {
+                MessageBox.Show(snap.StatusMessage ?? "BIOS WMI settings unavailable.", Loc.Get("NH_BiosSettings"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            using var dlg = new BiosEditorDialog(snap);
+            dlg.ShowDialog(this);
+        }
+        finally
+        {
+            _btnBios.Enabled = true;
+        }
+    }
+
+    private void OnBootLogoClick(object? sender, EventArgs e)
+    {
+        if (_engine.IsPreviewMode) return;
+        var current = BootLogo.Read();
+        var prompt = current.HasValue
+            ? (Loc.IsRussian
+                ? $"Текущий кастомный логотип: {current.Value.Name}\n\nДа — выбрать новую картинку (JPG/PNG/GIF)\nНет — вернуть стандартный логотип Acer\nОтмена — закрыть"
+                : $"Active custom logo: {current.Value.Name}\n\nYes — choose new picture (JPG/PNG/GIF)\nNo — restore Acer default logo\nCancel — close")
+            : (Loc.IsRussian
+                ? "Установлен стандартный логотип Acer.\n\nДа — выбрать картинку загрузки (JPG/PNG/GIF)\nНет — восстановить настройки по умолчанию"
+                : "Default Acer boot logo is active.\n\nYes — choose custom boot image (JPG/PNG/GIF)\nNo — restore defaults");
+
+        var res = MessageBox.Show(prompt, "Boot Logo", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+        if (res == DialogResult.Cancel) return;
+
+        if (res == DialogResult.No)
+        {
+            bool ok = BootLogo.Restore(out var err);
+            MessageBox.Show(ok ? (Loc.IsRussian ? "Стандартный логотип Acer восстановлен." : "Acer default boot logo restored.") : err,
+                "Boot Logo", MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            return;
+        }
+
+        using var ofd = new OpenFileDialog
+        {
+            Title = Loc.IsRussian ? "Выберите картинку для Boot Logo" : "Select Boot Logo image",
+            Filter = "Images (*.jpg;*.jpeg;*.png;*.bmp;*.gif)|*.jpg;*.jpeg;*.png;*.bmp;*.gif"
+        };
+        if (ofd.ShowDialog(this) != DialogResult.OK) return;
+
+        bool applied = BootLogo.Apply(ofd.FileName, out var applyErr);
+        MessageBox.Show(
+            applied ? (Loc.IsRussian ? "Новый Boot Logo записан в EFI-раздел! Применится при следующей перезагрузке." : "Boot Logo written to EFI partition! It will appear on next reboot.") : applyErr,
+            "Boot Logo",
+            MessageBoxButtons.OK,
+            applied ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
+    private async void OnExportDiagClick(object? sender, EventArgs e)
+    {
+        if (_engine.IsPreviewMode) return;
+        _btnDiag.Enabled = false;
+        try
+        {
+            var res = await DiagnosticsCollector.ExportAsync(
+                ct => _engine.GpuManager != null
+                    ? _engine.GpuManager.GetDiagnosticsSnapshotAsync(ct)
+                    : System.Threading.Tasks.Task.FromResult(new Dictionary<string, object?>()),
+                progress: null,
+                CancellationToken.None);
+            MessageBox.Show(
+                Loc.IsRussian
+                    ? $"Диагностика сохранена:\n{res.ZipPath}\nОшибок сбора: {res.ErrorCount}"
+                    : $"Diagnostics saved:\n{res.ZipPath}\nCollection errors: {res.ErrorCount}",
+                AppIdentity.ProductName,
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        finally
+        {
+            _btnDiag.Enabled = true;
+        }
+    }
+
+    private void OnExportJsonClick(object? sender, EventArgs e)
+    {
+        if (_engine.IsPreviewMode) return;
+        using var sfd = new SaveFileDialog
+        {
+            Filter = "JSON (*.json)|*.json",
+            FileName = $"NHelper-Backup-{DateTime.Now:yyyyMMdd}.json"
+        };
+        if (sfd.ShowDialog(this) != DialogResult.OK) return;
+
+        var res = SettingsBackupManager.ExportToFile(sfd.FileName);
+        _lblBackupStatus.Text = res.Message;
+    }
+
+    private void OnImportJsonClick(object? sender, EventArgs e)
+    {
+        if (_engine.IsPreviewMode) return;
+        using var ofd = new OpenFileDialog { Filter = "JSON (*.json)|*.json" };
+        if (ofd.ShowDialog(this) != DialogResult.OK) return;
+
+        var res = SettingsBackupManager.ImportFromFile(ofd.FileName);
+        _lblBackupStatus.Text = res.Message;
+        LoadAllData();
+    }
+
+    private void OnAppearanceOrLangChanged()
+    {
+        if (IsDisposed) return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                ApplyLocalization();
+                ApplyTheme();
+            }));
+        }
+        catch { }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            AppEvents.AppearanceChanged -= OnAppearanceOrLangChanged;
+            AppEvents.LanguageChanged -= OnAppearanceOrLangChanged;
+            _runningAppsMenu?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}

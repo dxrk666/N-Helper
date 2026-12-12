@@ -1,0 +1,26 @@
+name: New Laptop Model Support
+description: Request support or report quirks for an Acer Nitro / Predator laptop model
+title: "[Model]: "
+labels: ["hardware-support"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Exact Model & Specs
+      placeholder: "e.g. Acer Nitro V 15 ANV15-51 · i5-13420H · RTX 4050"
+    validations:
+      required: true
+  - type: textarea
+    id: working
+    attributes:
+      label: What works and what doesn't?
+      description: Power modes, fan curves, keyboard backlight (single-color or 4-zone RGB), MUX / Advanced Optimus, battery 80% limit, Nitro/Mode keys, etc.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics Bundle (.zip)
+      description: Attach NHelper-Diagnostics-*.zip from Extra -> System -> Diagnostics so we can inspect your WMI/EC capabilities safely (no serial numbers included).
+    validations:
+      required: true
