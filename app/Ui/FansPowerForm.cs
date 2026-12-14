@@ -635,7 +635,7 @@ public sealed class FansPowerForm : NForm
             if (_suppressUi) return;
             string[] presets = { "Off", "Gentle", "Balanced", "Fast" };
             if (_cmbFanRamp.SelectedIndex >= 0 && _cmbFanRamp.SelectedIndex < presets.Length)
-                SettingsManager.Save(NHelperEngine.FanRampPresetKey, presets[_cmbFanRamp.SelectedIndex]);
+                _engine.SetFanRampPreset(presets[_cmbFanRamp.SelectedIndex]);
         };
         _pnlPawn.Controls.Add(_cmbFanRamp);
     }
