@@ -77,7 +77,7 @@ N-Helper автоматически определяет реальные воз
 
 ## Установка
 
-1. **Скачайте последний релиз:** `NHelper-v1.0.0-win-x64.zip` (~2.2 МБ) со страницы [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) и распакуйте `NHelper.exe` в постоянную папку (например, `C:\NHelper\NHelper.exe`).
+1. **Скачайте последний релиз:** `NHelper-v1.1.0-win-x64.zip` (~2.2 МБ) со страницы [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) и распакуйте `NHelper.exe` в постоянную папку (например, `C:\NHelper\NHelper.exe`).
 2. **Установите .NET 10 Desktop Runtime (x64):** нужен один раз — [скачать с официального сайта Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (*«.NET Desktop Runtime 10.x — Windows x64»*).
 3. *(Опционально)* **Установите драйвер PawnIO:** нужен только для телеметрии Ватт/Vcore процессора, лимитов AMD SMU или Intel PL1/PL2 — [скачать с pawnio.eu](https://pawnio.eu/). Без PawnIO утилита всё равно полностью работает через Acer EC/WMI.
 4. **Запустите `NHelper.exe`:** разрешите запуск от администратора (нужно для Acer WMI/EC и задачи автозапуска), включите **Автозапуск** и при желании нажмите **Дополнительно → Система → Остановить и отключить**, чтобы службы Acer не перехватывали управление.
@@ -102,12 +102,21 @@ N-Helper автоматически определяет реальные воз
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Прогон всех юнит-тестов (148 тестов)
+# Прогон всех юнит-тестов (333 теста)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Сборка лёгкого single-file exe (~2.2 МБ)
 dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o dist
 ```
+
+---
+
+## Отказ от ответственности
+
+- N-Helper — независимый open-source проект, не связанный с Acer Inc. и не поддерживаемый производителем.
+- Утилита напрямую взаимодействует с низкоуровневыми интерфейсами оборудования (Acer WMI/EC, AMD SMU, лимиты питания Intel, NVIDIA NVAPI/NVML, PawnIO, настройки BIOS и EFI boot logo).
+- Некорректные изменения лимитов питания, охлаждения, вентиляторов или параметров BIOS могут привести к нестабильной работе, сбоям оборудования или запросу ключа восстановления BitLocker.
+- ПО предоставляется «как есть» (as is), без каких-либо гарантий — используйте на свой страх и риск.
 
 ---
 

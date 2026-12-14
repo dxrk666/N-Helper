@@ -79,7 +79,7 @@ N-Helper is designed to work generically across Acer gaming laptops without per-
 
 ## Installation
 
-1. **Download the latest release:** Grab `NHelper-v1.0.0-win-x64.zip` (~2.2 MB) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`).
+1. **Download the latest release:** Grab `NHelper-v1.1.0-win-x64.zip` (~2.2 MB) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`).
 2. **Install .NET 10 Desktop Runtime (x64):** Required once on Windows — [Download from Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (*".NET Desktop Runtime 10.x — Windows x64"*).
 3. *(Optional)* **Install PawnIO Driver:** Needed only if you want direct CPU wattage/Vcore telemetry, AMD Ryzen SMU limits, or Intel PL1/PL2 caps — [Download signed driver from pawnio.eu](https://pawnio.eu/). N-Helper runs cleanly without it using Acer EC/WMI alone.
 4. **Run `NHelper.exe`:** Grant UAC administrator elevation (needed for Acer WMI/EC control and scheduled startup), enable **Run on Startup**, and optionally click **Extra → System → Stop & Disable** to stop stock Acer background services from conflicting with N-Helper.
@@ -104,12 +104,21 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) 
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Run full unit test suite (148 tests)
+# Run full unit test suite (333 tests)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Build lightweight single-file executable (~2.2 MB)
 dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o dist
 ```
+
+---
+
+## Disclaimer
+
+- N-Helper is an independent open-source project and is not affiliated with, endorsed by, or supported by Acer Inc.
+- This tool interacts directly with low-level hardware interfaces (Acer WMI/EC, AMD SMU, Intel power limits, NVIDIA NVAPI/NVML, PawnIO, BIOS settings, and EFI boot logo).
+- Incorrect power, thermal, fan, or BIOS changes can cause instability, hardware issues, or trigger BitLocker recovery.
+- Provided "as is", without warranty of any kind — use at your own risk.
 
 ---
 
