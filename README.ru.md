@@ -10,13 +10,21 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dxrk666/N-Helper/releases/latest"><img src="https://img.shields.io/github/v/release/dxrk666/N-Helper?color=FF6B00&label=Release" alt="Последний релиз" /></a>
-  <a href="https://github.com/dxrk666/N-Helper/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/dxrk666/N-Helper/build.yml?label=CI%20Build" alt="Статус сборки" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="Лицензия MIT" /></a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6" alt="Windows 10/11 x64" />
+  <a href="https://github.com/dxrk666/N-Helper/releases/latest"><img src="https://img.shields.io/github/v/release/dxrk666/N-Helper?style=flat-square&color=ff6b00&label=Release" alt="Последний релиз" /></a>
+  <a href="https://github.com/dxrk666/N-Helper/releases"><img src="https://img.shields.io/github/downloads/dxrk666/N-Helper/total?style=flat-square&label=Downloads&color=ff6b2b" alt="Всего загрузок" /></a>
+  <a href="https://github.com/dxrk666/N-Helper/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/dxrk666/N-Helper/build.yml?style=flat-square&label=CI%20Build" alt="Статус сборки" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="Лицензия MIT" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Windows 10/11 x64" />
 </p>
 
 <p align="center">
+  <a href="https://github.com/dxrk666/N-Helper/releases/latest"><b>Скачать релиз</b></a> ·
+  <a href="#зачем-нужен-n-helper">Сравнение</a> ·
+  <a href="#адаптивный-интерфейс-под-любой-ноутбук-acer">Адаптивный UI</a> ·
+  <a href="#возможности">Возможности</a> ·
+  <a href="#поддерживаемые-ноутбуки">Совместимость</a> ·
+  <a href="#безопасность-приватность-и-античиты">Безопасность</a>
+  <br/>
   <a href="README.md">English</a> · <b>Русский</b>
 </p>
 
@@ -28,21 +36,34 @@
 
 ## Зачем нужен N-Helper?
 
-Штатный Acer NitroSense / PredatorSense устанавливает тяжёлые службы и интерфейс, занимая 300–600+ МБ оперативной памяти и нагружая процессор в фоне. **N-Helper** — чистая однопроцессная утилита на WinForms с открытым исходным кодом (MIT), вдохновлённая компактностью G-Helper: мгновенное управление режимами питания, кривыми вентиляторов, лимитами CPU (AMD SMU и Intel PL1/PL2), видеокартой NVIDIA, частотой экрана, подсветкой клавиатуры, батареей и оверлеем всего за **~25 МБ ОЗУ**.
+Штатные Acer NitroSense и PredatorSense используют тяжёлый стек Electron/UWP и несколько постоянных фоновых служб. **N-Helper** — чистая однопроцессная утилита на WinForms (MIT), вдохновлённая G-Helper, для прямого управления железом с минимальными накладными расходами.
+
+| Параметр | NitroSense / PredatorSense | N-Helper |
+|---|---|---|
+| **Размер / стек** | ~300–500 МБ установщик + UWP/Electron | ~2.2 МБ один исполняемый файл |
+| **ОЗУ в фоне** | 300–600+ МБ | ~25 МБ |
+| **Фоновые службы** | Несколько постоянных служб Acer и телеметрии | Нет (один процесс в трее) |
+| **Телеметрия** | Аналитика OEM и фоновые службы обновлений | Ноль сетевых запросов (проверка релизов только вручную) |
+| **Управление железом** | Жёсткие пресеты под конкретную модель | Адаптивный WMI/EC, кривые кулеров, SMU/PL1-PL2, NVAPI, MUX, OSD |
 
 ---
 
 ## Адаптивный интерфейс под любой ноутбук Acer
 
-N-Helper автоматически определяет реальные возможности вашего ноутбука (Acer WMI, EC HID, CPU AMD/Intel, GPU/MUX/Advanced Optimus, частоты экрана, 4-Zone RGB или одноцветную клавиатуру, CoolBoost, DTS) и скрывает всё лишнее без пустых блоков:
+N-Helper определяет реальные интерфейсы ноутбука (Acer WMI, EC HID, CPU AMD/Intel, GPU/MUX/Advanced Optimus, частоты экрана, 4-Zone RGB или одноцветную клавиатуру, CoolBoost, DTS) и автоматически скрывает неподдерживаемые блоки:
 
-| Intel + 4-Zone RGB + CoolBoost (`Nitro Red`) | Predator + Advanced Optimus + 240 Гц (`Predator Blue`) |
+| Predator + Advanced Optimus + 240 Гц (`Predator Blue`) | Ноутбук без dGPU (`Light` + `Emerald`) |
 | :---: | :---: |
-| <img src="docs/screenshots/intel-nitro-red-rgb.png" alt="Intel RGB Nitro Red" width="460" /> | <img src="docs/screenshots/predator-blue.png" alt="Predator Blue Advanced Optimus" width="320" /> |
+| <img src="docs/screenshots/predator-blue.png" alt="Predator Blue Advanced Optimus" width="340" /> | <img src="docs/screenshots/light-igpu.png" alt="Светлая тема iGPU" width="340" /> |
 
-| Ноутбук без dGPU (`Light` + `Emerald`) | Акценты бренда, темы и ручные обновления |
+| Intel + 4-Zone RGB + CoolBoost (`Nitro Red`) | Акценты бренда, темы и ручные обновления |
 | :---: | :---: |
-| <img src="docs/screenshots/light-igpu.png" alt="Светлая тема iGPU" width="320" /> | <img src="docs/screenshots/extra-look.png" alt="Настройки вида и обновлений" width="420" /> |
+| <img src="docs/screenshots/intel-nitro-red-rgb.png" alt="Intel RGB Nitro Red" width="490" /> | <img src="docs/screenshots/extra-look.png" alt="Настройки вида и обновлений" width="351" /> |
+
+<p align="center">
+  <img src="docs/screenshots/telemetry-osd.png" alt="Полноэкранный оверлей телеметрии N-Helper без DLL-инъекций" width="760" /><br/>
+  <sub>Полноэкранный оверлей телеметрии без внедрения DLL (Win32 <code>UpdateLayeredWindow</code>)</sub>
+</p>
 
 ---
 
@@ -50,16 +71,16 @@ N-Helper автоматически определяет реальные воз
 
 | Раздел | Функции |
 |---|---|
-| **Режимы питания** | `Эко` / `Тихий` / `Баланс` / `Произв.` / `Турбо` (отображаются только реально поддерживаемые моделью и источником питания AC/DC) + перехват физических клавиш **Nitro** и **Mode** |
-| **Вентиляторы** | `Авто` / `Макс` / интерактивные 60 FPS **кривые кулеров CPU и GPU** для каждого профиля, плавность спада (Fan Ramp), **CoolBoost** (где поддерживается) и **Анти-троттлинг** |
-| **AMD Ryzen** | Живые `Vcore`, `PM STAPM / Slow / Fast`, `Radeon iGPU % / VRAM` и гибкие лимиты **Ryzen SMU** (5 пресетов: `Cool / Quiet / Balanced / Perf / Max`) через подписанный драйвер [PawnIO](https://pawnio.eu/) |
-| **Intel Core** | Безопасные понижающие лимиты **PL1 / PL2** (`MSR 0x610`, строго не выше потолка прошивки `MCHBAR 0x59A0`) + Windows EPP и CPU Boost через PawnIO |
-| **NVIDIA GPU и MUX** | Строгое уважение сна **D3** (не будит видеокарту от батареи), BIOS MUX (`Гибрид / Дискрет.`), автоопределение **Advanced Optimus (DDS)**, WhisperMode, разгон Core/Mem, лимит температуры и частоты |
-| **Экран** | Динамическая частота (`60–240 Гц`), режим **Авто (сеть/батарея)** и **LCD Overdrive** |
-| **Клавиатура и звук** | Автоопределение **4-Zone RGB** (ENEK HID / WMI эффекты + выбор цвета + яркость) или **одноцветной** подсветки (ступенчатая яркость модели + автовыключение 30с), пресеты **DTS:X / TrueHarmony** |
-| **Батарея и система** | **Лимит заряда 80%**, калибровка, здоровье батареи (`mWh` и циклы), USB-зарядка при выключенном ноуте, Keep Awake, фиксация микрофона (Mic Pin), остановка/восстановление служб Acer, просмотр BIOS (WMI), Boot Logo, бэкап JSON и диагностика ZIP |
-| **Игры и безопасность** | **Автопрофили приложений** (выбор `.exe` или из запущенных окон), **Сцены в 1 клик** (с автопереключением AC/DC), полноэкранный **оверлей телеметрии** без внедрения DLL, **Авто-Античит** (автопауза и выгрузка PawnIO для Vanguard/FACEIT/EAC/BattlEye) и **CrashGuard** |
-| **Оформление** | Тёмная / Светлая / Системная темы, **4 акцента бренда** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`) для UI и логотипа `N`, автоопределение языка (**RU / EN**) и строго **ручная** проверка обновлений |
+| **Режимы питания** | `Эко` / `Тихий` / `Баланс` / `Произв.` / `Турбо` (по возможностям модели и AC/DC) + перехват клавиш **Nitro** / **Mode** |
+| **Вентиляторы** | `Авто` / `Макс` / 60 FPS **кривые CPU и GPU** по профилям, плавность спада (Fan Ramp), **CoolBoost** и **Анти-троттлинг** |
+| **AMD Ryzen** | Живые `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM` и лимиты **Ryzen SMU** (5 пресетов) через [PawnIO](https://pawnio.eu/) |
+| **Intel Core** | Понижающие лимиты **PL1 / PL2** (`MSR 0x610`, не выше потолка `MCHBAR 0x59A0`), Windows EPP и CPU Boost через PawnIO |
+| **NVIDIA GPU и MUX** | Строгий сон **D3**, BIOS MUX (`Гибрид / Дискрет.`), **Advanced Optimus (DDS)**, WhisperMode, разгон, лимит температуры и частоты |
+| **Экран** | Частота обновления (`60–240 Гц`), автопереключение **Сеть / Батарея** и **LCD Overdrive** |
+| **Клавиатура и звук** | Авто **4-Zone RGB** (ENEK HID / WMI эффекты, цвет, яркость) или **одноцветная** яркость + автовыключение 30с; **DTS:X / TrueHarmony** |
+| **Батарея и система** | **Лимит заряда 80%**, калибровка, здоровье (`mWh` и циклы), USB-зарядка, Keep Awake, Mic Pin, службы Acer, BIOS WMI, Boot Logo, бэкап JSON, обезличенный ZIP диагностики |
+| **Игры и безопасность** | **Автопрофили приложений**, **Сцены** (AC/DC), **оверлей телеметрии** без DLL, push-режим **Авто-Античит** и **CrashGuard** |
+| **Оформление** | Тёмная / Светлая / Системная темы, **4 акцента** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), **RU / EN**, ручная проверка обновлений |
 
 ---
 
@@ -71,7 +92,7 @@ N-Helper автоматически определяет реальные воз
 - **Acer Predator Helios / Neo / Triton** (`PH315-*`, `PH16-*`, `PHN16-*`, `PT*`)
 - **Процессоры:** AMD Ryzen Mobile (4000–8000 / Ryzen AI) и Intel Core Mobile (10–14 Gen / Core Ultra)
 
-> Если на вашей модели какая-то функция работает иначе — создайте [Model Support Issue](https://github.com/dxrk666/N-Helper/issues/new?template=model_support.yml) и приложите `NHelper-Diagnostics-*.zip` из **Дополнительно → Система → Диагностика** (серийные номера и UUID автоматически вырезаются).
+> Если на вашей модели какая-то функция работает иначе — создайте [Model Support Issue](https://github.com/dxrk666/N-Helper/issues/new?template=model_support.yml) и приложите `NHelper-Diagnostics-*.zip` из **Дополнительно → Система → Диагностика** (серийные номера, имена пользователей и UUID автоматически вырезаются).
 
 ---
 
@@ -86,11 +107,12 @@ N-Helper автоматически определяет реальные воз
 
 ## Безопасность, приватность и античиты
 
-- **Ноль фонового трафика:** утилита ничего не отправляет в сеть и ничего не скачивает сама. Проверка обновлений выполняется **только по вашему клику** (кнопка в «Вид и Бэкап» или клик по версии) и просто открывает страницу GitHub Releases в браузере.
+- **Ноль фонового трафика:** утилита не отправляет аналитику и не скачивает файлы сама. Проверка обновлений запускается только по клику пользователя и открывает страницу GitHub Releases в браузере.
 - **Безопасно для античитов:**
-  - Полноэкранный оверлей работает через Win32 `UpdateLayeredWindow` без внедрения DLL в игры.
-  - **Авто-Античит** автоматически закрывает все дескрипторы и выгружает `PawnIO.sys` при запуске Vanguard / FACEIT / EAC / BattlEye.
-- **Безопасные настройки по умолчанию:** разгон GPU, лимиты CPU и ограничения батареи по умолчанию выключены до явного включения пользователем.
+  - Полноэкранный оверлей работает через Win32 `UpdateLayeredWindow` **без внедрения DLL**.
+  - **Авто-Античит** отслеживает процессы Vanguard / FACEIT / EAC / BattlEye, закрывает дескрипторы и выгружает `PawnIO.sys` до закрытия игры.
+- **Безопасные настройки по умолчанию:** разгон GPU, лимиты CPU, ограничения батареи, прямой опрос EC, опасные параметры BIOS и запись Boot Logo выключены до явного подтверждения пользователя; **CrashGuard** откатывает тюнинг после неожиданного сбоя.
+- **Неподписанный open-source бинарник:** релизные сборки компилируются открыто в GitHub Actions без платного сертификата подписи кода, поэтому SmartScreen или эвристика отдельных антивирусов могут выдавать ложное срабатывание. Сверить бинарник можно по файлу `SHA256SUMS.txt` в релизе или собрав проект из исходников самостоятельно.
 
 ---
 
@@ -113,10 +135,11 @@ dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:P
 
 ## Отказ от ответственности
 
-- N-Helper — независимый open-source проект, не связанный с Acer Inc. и не поддерживаемый производителем.
-- Утилита напрямую взаимодействует с низкоуровневыми интерфейсами оборудования (Acer WMI/EC, AMD SMU, лимиты питания Intel, NVIDIA NVAPI/NVML, PawnIO, настройки BIOS и EFI boot logo).
-- Некорректные изменения лимитов питания, охлаждения, вентиляторов или параметров BIOS могут привести к нестабильной работе, сбоям оборудования или запросу ключа восстановления BitLocker.
-- ПО предоставляется «как есть» (as is), без каких-либо гарантий — используйте на свой страх и риск.
+> [!WARNING]
+> - **Без связи с Acer Inc.:** N-Helper — независимый open-source проект, не связанный с Acer и не поддерживаемый производителем.
+> - **Прямой доступ к оборудованию:** утилита напрямую взаимодействует с Acer WMI/EC, AMD SMU, лимитами питания Intel, NVIDIA NVAPI/NVML, PawnIO, настройками BIOS и EFI boot logo.
+> - **Риски стабильности и BitLocker:** некорректные изменения лимитов питания, охлаждения, вентиляторов или параметров BIOS могут вызвать сбои оборудования или запрос ключа восстановления BitLocker.
+> - **Без гарантий:** ПО предоставляется «как есть» (as is), без каких-либо гарантий — используйте на свой страх и риск.
 
 ---
 

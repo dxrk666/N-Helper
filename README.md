@@ -10,13 +10,21 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dxrk666/N-Helper/releases/latest"><img src="https://img.shields.io/github/v/release/dxrk666/N-Helper?color=FF6B00&label=Release" alt="Latest Release" /></a>
-  <a href="https://github.com/dxrk666/N-Helper/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/dxrk666/N-Helper/build.yml?label=CI%20Build" alt="Build Status" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6" alt="Windows 10/11 x64" />
+  <a href="https://github.com/dxrk666/N-Helper/releases/latest"><img src="https://img.shields.io/github/v/release/dxrk666/N-Helper?style=flat-square&color=ff6b00&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/dxrk666/N-Helper/releases"><img src="https://img.shields.io/github/downloads/dxrk666/N-Helper/total?style=flat-square&label=Downloads&color=ff6b2b" alt="Total Downloads" /></a>
+  <a href="https://github.com/dxrk666/N-Helper/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/dxrk666/N-Helper/build.yml?style=flat-square&label=CI%20Build" alt="Build Status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Windows 10/11 x64" />
 </p>
 
 <p align="center">
+  <a href="https://github.com/dxrk666/N-Helper/releases/latest"><b>Download Latest</b></a> ·
+  <a href="#why-n-helper">Comparison</a> ·
+  <a href="#adaptive-ui-across-every-acer-laptop">Adaptive UI</a> ·
+  <a href="#feature-matrix">Features</a> ·
+  <a href="#supported-hardware">Supported Hardware</a> ·
+  <a href="#safety-privacy--anti-cheat">Safety</a>
+  <br/>
   <b>English</b> · <a href="README.ru.md">Русский</a>
 </p>
 
@@ -28,21 +36,34 @@
 
 ## Why N-Helper?
 
-Official Acer NitroSense / PredatorSense installs heavy Electron/UWP services consuming 300–600+ MB of RAM and background CPU cycles. **N-Helper** is a clean-room, single-process WinForms utility inspired by the simplicity of G-Helper — giving you instant control over performance modes, fan curves, CPU power limits (AMD SMU & Intel PL1/PL2), NVIDIA GPU tuning, display refresh rates, RGB/single-color keyboard lighting, battery care, and anti-cheat-safe telemetry in **~25 MB of RAM**.
+Official Acer NitroSense and PredatorSense rely on heavy Electron/UWP stacks and multiple background services. **N-Helper** is a clean-room, single-process WinForms replacement inspired by G-Helper for direct hardware control with minimal overhead.
+
+| Metric | NitroSense / PredatorSense | N-Helper |
+|---|---|---|
+| **Footprint / Size** | ~300–500 MB installer + UWP/Electron stack | ~2.2 MB single executable |
+| **Idle RAM** | 300–600+ MB | ~25 MB |
+| **Background Services** | Multiple persistent Acer & telemetry services | None (single tray process) |
+| **Telemetry** | OEM analytics & background update daemons | Zero network calls (manual update check only) |
+| **Hardware Control** | Fixed OEM presets, model-locked | Adaptive WMI/EC, custom fan curves, SMU/PL1-PL2, NVAPI, MUX, OSD |
 
 ---
 
 ## Adaptive UI Across Every Acer Laptop
 
-N-Helper automatically probes your laptop's real hardware capabilities (Acer WMI, EC HID, CPU vendor, GPU/MUX/Advanced Optimus, panel refresh rates, RGB vs single-color keyboard, CoolBoost, DTS) and adapts its layout with zero clutter:
+N-Helper probes your laptop's real hardware interfaces (Acer WMI, EC HID, CPU vendor, GPU/MUX/Advanced Optimus, panel refresh rates, RGB vs single-color keyboard, CoolBoost, DTS) and hides unsupported controls automatically:
 
-| Intel + 4-Zone RGB + CoolBoost (`Nitro Red`) | Predator + Advanced Optimus + 240 Hz (`Predator Blue`) |
+| Predator + Advanced Optimus + 240 Hz (`Predator Blue`) | iGPU-Only Compact Mode (`Light` + `Emerald`) |
 | :---: | :---: |
-| <img src="docs/screenshots/intel-nitro-red-rgb.png" alt="Intel RGB Nitro Red" width="460" /> | <img src="docs/screenshots/predator-blue.png" alt="Predator Blue Advanced Optimus" width="320" /> |
+| <img src="docs/screenshots/predator-blue.png" alt="Predator Blue Advanced Optimus" width="340" /> | <img src="docs/screenshots/light-igpu.png" alt="Light Mode iGPU" width="340" /> |
 
-| iGPU-Only Compact Mode (`Light` + `Emerald`) | Brand Accents, Themes &amp; Manual Updates |
+| Intel + 4-Zone RGB + CoolBoost (`Nitro Red`) | Brand Accents, Themes &amp; Manual Updates |
 | :---: | :---: |
-| <img src="docs/screenshots/light-igpu.png" alt="Light Mode iGPU" width="320" /> | <img src="docs/screenshots/extra-look.png" alt="Extra Look and Backup" width="420" /> |
+| <img src="docs/screenshots/intel-nitro-red-rgb.png" alt="Intel RGB Nitro Red" width="490" /> | <img src="docs/screenshots/extra-look.png" alt="Extra Look and Backup" width="351" /> |
+
+<p align="center">
+  <img src="docs/screenshots/telemetry-osd.png" alt="N-Helper Non-Injected Fullscreen Telemetry OSD" width="760" /><br/>
+  <sub>Non-injected Fullscreen Telemetry OSD (Win32 <code>UpdateLayeredWindow</code>)</sub>
+</p>
 
 ---
 
@@ -50,22 +71,22 @@ N-Helper automatically probes your laptop's real hardware capabilities (Acer WMI
 
 | Category | Capabilities |
 |---|---|
-| **Performance Modes** | `Eco` / `Quiet` / `Balanced` / `Performance` / `Turbo` (dynamically filtered to what your model & AC/DC source actually support) + physical **Nitro** & **Mode** key interception |
-| **Fan Control** | `Auto` / `Max` / interactive 60 FPS **Custom CPU & GPU Fan Curves** per profile, Fan Ramp Smoothing, CoolBoost toggle (where supported), and automatic **Anti-Throttle** thermal safety boost |
-| **AMD Ryzen CPU** | Live `Vcore`, `PM STAPM / Slow / Fast`, `Radeon iGPU % / VRAM`, and customizable **Ryzen SMU** wattage & temperature limits (`Cool / Quiet / Balanced / Perf / Max` presets) via [PawnIO](https://pawnio.eu/) |
-| **Intel Core CPU** | Lower-only safe **PL1 / PL2 Power Caps** (`MSR 0x610`, bounded by `MCHBAR 0x59A0` firmware ceiling) per profile + Windows EPP & CPU Boost modes via PawnIO |
-| **NVIDIA GPU & MUX** | Strict **D3 sleep respect** (never wakes dGPU on battery), BIOS MUX (`Hybrid / Discrete`), automatic **Advanced Optimus (DDS)** detection, WhisperMode, Core/Mem OC, Thermal Target, and Clock Cap |
-| **Display** | Dynamic refresh rate control (`60–240 Hz`), **Auto AC / Battery** switching, and **LCD Overdrive** |
-| **Keyboard & Audio** | Auto-detects **4-Zone RGB** (ENEK HID / WMI effects + color picker + brightness) vs **Single-Color** stepped brightness + 30s Auto-Off, plus **DTS:X / TrueHarmony** presets |
-| **Battery & System** | **80% Charge Limit**, Battery Calibration, Battery Health (`mWh` & cycles), Power-off USB Charging, Keep Awake, Microphone Level Pin, one-click **Stop/Restore Acer Services**, WMI BIOS Viewer, Boot Logo tool, JSON Backup, and privacy-safe Diagnostics ZIP |
-| **Gaming & Safety** | **Per-App Auto Profiles** (`.exe` picker + running apps menu), **One-Click Scenes** (with AC/DC auto-switch), **UpdateLayeredWindow** fullscreen telemetry overlay (zero DLL injection), **Auto Anti-Cheat Pause** (unloads PawnIO automatically when Vanguard/FACEIT/EAC/BattlEye runs), and **CrashGuard** boot recovery |
-| **Personalization** | Dark / Light / System themes, **4 Brand Accents** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`) re-theming UI & `N` logo, Bilingual UI (**English / Russian**, auto-detected from Windows), and **100% manual** GitHub update check |
+| **Performance Modes** | `Eco` / `Quiet` / `Balanced` / `Performance` / `Turbo` (filtered by model & AC/DC) + physical **Nitro** / **Mode** key hooks |
+| **Fan Control** | `Auto` / `Max` / 60 FPS **CPU & GPU curves** per profile, Fan Ramp Smoothing, **CoolBoost**, and **Anti-Throttle** boost |
+| **AMD Ryzen CPU** | Live `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM`, and **Ryzen SMU** wattage/temp limits (5 presets) via [PawnIO](https://pawnio.eu/) |
+| **Intel Core CPU** | Lower-only **PL1 / PL2** power caps (`MSR 0x610`, bounded by `MCHBAR 0x59A0`), Windows EPP, and CPU Boost via PawnIO |
+| **NVIDIA GPU & MUX** | Strict **D3 sleep** respect, BIOS MUX (`Hybrid / Discrete`), **Advanced Optimus (DDS)** detection, WhisperMode, OC, Thermal Target, Clock Cap |
+| **Display** | Refresh rate control (`60–240 Hz`), **Auto AC / Battery** switching, and **LCD Overdrive** |
+| **Keyboard & Audio** | Auto **4-Zone RGB** (ENEK HID / WMI effects, color, brightness) or **Single-Color** stepped brightness + 30s Auto-Off; **DTS:X / TrueHarmony** presets |
+| **Battery & System** | **80% Charge Limit**, Calibration, Health (`mWh` & cycles), USB Charging, Keep Awake, Mic Pin, Acer Services toggle, BIOS WMI viewer, Boot Logo, JSON Backup, redacted Diagnostics ZIP |
+| **Gaming & Safety** | **Per-App Profiles**, **Scenes** (AC/DC auto-switch), non-injected **Telemetry OSD**, push-based **Auto Anti-Cheat Pause**, and **CrashGuard** recovery |
+| **Personalization** | Dark / Light / System themes, **4 Brand Accents** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), **EN / RU** UI, manual GitHub update check |
 
 ---
 
 ## Supported Hardware
 
-N-Helper is designed to work generically across Acer gaming laptops without per-model hardcoding:
+N-Helper works generically across Acer gaming laptops without per-model hardcoding:
 
 - **Acer Nitro 5** (`AN515-*`, `AN517-*`)
 - **Acer Nitro 16 / 17** (`AN16-*`, `AN17-*`)
@@ -73,7 +94,7 @@ N-Helper is designed to work generically across Acer gaming laptops without per-
 - **Acer Predator Helios / Neo / Triton** (`PH315-*`, `PH16-*`, `PHN16-*`, `PT*`)
 - **CPUs:** AMD Ryzen Mobile (4000–8000 / Ryzen AI) & Intel Core Mobile (10th–14th Gen / Core Ultra)
 
-> Not seeing a feature on your specific model? Open a [Model Support Issue](https://github.com/dxrk666/N-Helper/issues/new?template=model_support.yml) and attach `NHelper-Diagnostics-*.zip` from **Extra → System → Diagnostics** (serial numbers and hardware UUIDs are automatically stripped).
+> Not seeing a feature on your model? Open a [Model Support Issue](https://github.com/dxrk666/N-Helper/issues/new?template=model_support.yml) and attach `NHelper-Diagnostics-*.zip` from **Extra → System → Diagnostics** (serial numbers, usernames, and hardware UUIDs are automatically redacted).
 
 ---
 
@@ -81,18 +102,19 @@ N-Helper is designed to work generically across Acer gaming laptops without per-
 
 1. **Download the latest release:** Grab `NHelper-v1.1.0-win-x64.zip` (~2.2 MB) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`).
 2. **Install .NET 10 Desktop Runtime (x64):** Required once on Windows — [Download from Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (*".NET Desktop Runtime 10.x — Windows x64"*).
-3. *(Optional)* **Install PawnIO Driver:** Needed only if you want direct CPU wattage/Vcore telemetry, AMD Ryzen SMU limits, or Intel PL1/PL2 caps — [Download signed driver from pawnio.eu](https://pawnio.eu/). N-Helper runs cleanly without it using Acer EC/WMI alone.
+3. *(Optional)* **Install PawnIO Driver:** Needed only for direct CPU wattage/Vcore telemetry, AMD Ryzen SMU limits, or Intel PL1/PL2 caps — [Download signed driver from pawnio.eu](https://pawnio.eu/). N-Helper runs cleanly without it using Acer EC/WMI alone.
 4. **Run `NHelper.exe`:** Grant UAC administrator elevation (needed for Acer WMI/EC control and scheduled startup), enable **Run on Startup**, and optionally click **Extra → System → Stop & Disable** to stop stock Acer background services from conflicting with N-Helper.
 
 ---
 
 ## Safety, Privacy & Anti-Cheat
 
-- **Zero background network traffic:** N-Helper never phones home, sends analytics, or auto-downloads binaries. Update checks run **only** when you click the version number or **Check for Updates** and simply open GitHub Releases in your browser.
+- **Zero Background Network Traffic:** N-Helper sends no analytics and never auto-downloads binaries. Update checks run only on explicit click and open GitHub Releases in your browser.
 - **Anti-Cheat Friendly:**
   - The fullscreen telemetry bar uses Win32 `UpdateLayeredWindow` with **zero DLL injection**.
-  - **Auto Anti-Cheat Pause** detects running anti-cheat processes (Vanguard, FACEIT, EAC, BattlEye, etc.), cleanly closes every handle, and stops/unloads `PawnIO.sys` until the game closes.
-- **Safe First-Run Defaults:** CPU power tuning, GPU overclocking, and battery charge limits stay untouched at stock until you explicitly opt in. Intel caps are lower-only (never above firmware ceilings), and **CrashGuard** reverts custom tuning automatically if the system crashes unexpectedly.
+  - **Auto Anti-Cheat Pause** watches anti-cheat processes (Vanguard, FACEIT, EAC, BattlEye, etc.), closes every handle, and stops/unloads `PawnIO.sys` until the game exits.
+- **Safe First-Run Defaults:** CPU power tuning, GPU overclocking, battery charge limits, direct EC probing, dangerous BIOS edits, and Boot Logo writes stay untouched until explicitly opted in. Intel caps are lower-only, and **CrashGuard** reverts custom tuning after an unexpected crash.
+- **Unsigned Open-Source Binary:** Release binaries are built publicly in GitHub Actions without a paid code-signing certificate, so Windows SmartScreen or heuristic antivirus engines may report a false positive. Verify downloads against `SHA256SUMS.txt` on the release page or build from source yourself.
 
 ---
 
@@ -115,15 +137,16 @@ dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:P
 
 ## Disclaimer
 
-- N-Helper is an independent open-source project and is not affiliated with, endorsed by, or supported by Acer Inc.
-- This tool interacts directly with low-level hardware interfaces (Acer WMI/EC, AMD SMU, Intel power limits, NVIDIA NVAPI/NVML, PawnIO, BIOS settings, and EFI boot logo).
-- Incorrect power, thermal, fan, or BIOS changes can cause instability, hardware issues, or trigger BitLocker recovery.
-- Provided "as is", without warranty of any kind — use at your own risk.
+> [!WARNING]
+> - **Not affiliated with Acer Inc.:** N-Helper is an independent open-source project and is not endorsed or supported by Acer.
+> - **Low-level hardware access:** This tool interacts directly with Acer WMI/EC, AMD SMU, Intel power limits, NVIDIA NVAPI/NVML, PawnIO, BIOS settings, and EFI boot logo.
+> - **Stability & BitLocker risk:** Incorrect power, thermal, fan, or BIOS changes can cause instability, hardware issues, or trigger BitLocker recovery.
+> - **No warranty:** Provided "as is", without warranty of any kind — use at your own risk.
 
 ---
 
 ## Credits & License
 
-- **License:** [MIT License](LICENSE) — completely free and open-source.
-- **Inspired by:** The minimalist tray-first UX philosophy of [G-Helper](https://github.com/seerge/g-helper) (clean-room MIT implementation; zero GPL code or assets used).
+- **License:** [MIT License](LICENSE) — free and open-source.
+- **Inspired by:** The minimalist tray-first UX of [G-Helper](https://github.com/seerge/g-helper) (clean-room MIT implementation; zero GPL code or assets used).
 - **Hardware Telemetry Modules:** Unmodified LGPL-2.1 PawnIO modules from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) (license bundled in `assets/pawnio/COPYING`).
