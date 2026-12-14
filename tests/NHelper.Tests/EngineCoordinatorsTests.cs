@@ -1,0 +1,1096 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using NHelper.Engine;
+using NHelper.Enums;
+using NHelper.Helpers;
+using NHelper.Managers;
+using NHelper.Ui;
+using Xunit;
+
+namespace NHelper.Tests;
+
+[CollectionDefinition("AppEventsStatic", DisableParallelization = true)]
+public sealed class AppEventsStaticCollection { }
+
+[Collection("AppEventsStatic")]
+public class EngineCoordinatorsTests
+{
+    // -------------------------------------------------------------------------
+    // AntiCheatCoordinator
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void AntiCheat_FormatWatchExecutables_NormalizesDeduplicatesAndIntegratesWithProcessEventWatcher()
+    {
+        Assert.Empty(AntiCheatCoordinator.FormatWatchExecutables(null));
+        Assert.Empty(AntiCheatCoordinator.FormatWatchExecutables(""));
+        Assert.Empty(AntiCheatCoordinator.FormatWatchExecutables("  , ; \r\n\t "));
+
+        var formatted = AntiCheatCoordinator.FormatWatchExecutables(
+            "vgc, vgtray.exe, VGC, VALORANT-Win64-Shipping, faceitclient.EXE");
+
+        Assert.Equal(
+            new[] { "vgc.exe", "vgtray.exe", "VALORANT-Win64-Shipping.exe", "faceitclient.exe" },
+            formatted);
+
+        var semicolonAndNewline = AntiCheatCoordinator.FormatWatchExecutables(
+            " ; vgc.EXE ;\r\n vgtray , \n VGTRAY.exe ");
+        Assert.Equal(new[] { "vgc.exe", "vgtray.exe" }, semicolonAndNewline);
+
+        var wql = ProcessEventWatcher.BuildWqlQuery("Win32_ProcessStartTrace", formatted.ToList());
+        Assert.StartsWith("SELECT * FROM Win32_ProcessStartTrace WHERE ", wql, StringComparison.Ordinal);
+        Assert.Contains("ProcessName = 'vgc.exe'", wql, StringComparison.Ordinal);
+        Assert.Contains("ProcessName = 'VALORANT-Win64-Shipping.exe'", wql, StringComparison.Ordinal);
+        Assert.Contains("ProcessName = 'VALORANT-Win64'", wql, StringComparison.Ordinal);
+        Assert.Contains("ProcessName = 'VALORANT-Win64-'", wql, StringComparison.Ordinal);
+
+        Assert.Equal("VALORANT-Win64-Shipping", ProcessEventWatcher.ResolveWatchedName("VALORANT-Win64", formatted));
+        Assert.Equal("VALORANT-Win64-Shipping", ProcessEventWatcher.ResolveWatchedName("VALORANT-Win64-", formatted));
+        Assert.Equal("VALORANT-Win64-Shipping", ProcessEventWatcher.ResolveWatchedName("VALORANT-Win64-Shipping.exe", formatted));
+        Assert.Equal("vgc", ProcessEventWatcher.ResolveWatchedName("vgc.exe", formatted));
+    }
+
+    [Fact]
+    public async Task AntiCheat_EvaluateRunningProcesses_PausesAndResumesOnlyOnceAcrossTransitions()
+    {
+        bool isPawnPaused = false;
+        int pauseCalls = 0;
+        int resumeCalls = 0;
+        int stateChanges = 0;
+
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new AntiCheatCoordinator(
+            cts.Token,
+            onStateChanged: () => stateChanges++,
+            isEnabled: () => true,
+            getProcessList: () => "vgc, vgtray",
+            isPawnPaused: () => isPawnPaused,
+            pausePawnAsync: () =>
+            {
+                pauseCalls++;
+                isPawnPaused = true;
+                return Task.CompletedTask;
+            },
+            resumePawnAsync: () =>
+            {
+                resumeCalls++;
+                isPawnPaused = false;
+                return Task.CompletedTask;
+            });
+
+        Assert.False(coordinator.PausedByUs);
+
+        await coordinator.EvaluateRunningProcessesAsync(new[] { "notepad", "vgc" });
+        Assert.Equal(1, pauseCalls);
+        Assert.Equal(0, resumeCalls);
+        Assert.True(coordinator.PausedByUs);
+        Assert.True(isPawnPaused);
+        Assert.Equal(1, stateChanges);
+
+        // Subsequent evaluation while active does not pause again.
+        await coordinator.EvaluateRunningProcessesAsync(new[] { "vgc", "vgtray" });
+        Assert.Equal(1, pauseCalls);
+        Assert.Equal(0, resumeCalls);
+        Assert.True(coordinator.PausedByUs);
+        Assert.Equal(1, stateChanges);
+
+        // Exiting anti-cheat resumes PawnIO once.
+        await coordinator.EvaluateRunningProcessesAsync(new[] { "notepad" });
+        Assert.Equal(1, pauseCalls);
+        Assert.Equal(1, resumeCalls);
+        Assert.False(coordinator.PausedByUs);
+        Assert.False(isPawnPaused);
+        Assert.Equal(2, stateChanges);
+
+        // Subsequent clean evaluation does not resume again.
+        await coordinator.EvaluateRunningProcessesAsync(new[] { "explorer" });
+        Assert.Equal(1, pauseCalls);
+        Assert.Equal(1, resumeCalls);
+        Assert.False(coordinator.PausedByUs);
+        Assert.Equal(2, stateChanges);
+    }
+
+    [Fact]
+    public async Task AntiCheat_EvaluateRunningProcesses_DoesNotPauseOrFalselyResumeWhenUserManuallyPausedBeforeLaunch()
+    {
+        bool isPawnPaused = true;
+        int pauseCalls = 0;
+        int resumeCalls = 0;
+        int stateChanges = 0;
+
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new AntiCheatCoordinator(
+            cts.Token,
+            onStateChanged: () => stateChanges++,
+            isEnabled: () => true,
+            getProcessList: () => "vgc",
+            isPawnPaused: () => isPawnPaused,
+            pausePawnAsync: () =>
+            {
+                pauseCalls++;
+                return Task.CompletedTask;
+            },
+            resumePawnAsync: () =>
+            {
+                resumeCalls++;
+                isPawnPaused = false;
+                return Task.CompletedTask;
+            });
+
+        await coordinator.EvaluateRunningProcessesAsync(new[] { "vgc" });
+        Assert.Equal(0, pauseCalls);
+        Assert.Equal(0, resumeCalls);
+        Assert.False(coordinator.PausedByUs);
+        Assert.True(isPawnPaused);
+        Assert.Equal(0, stateChanges);
+
+        await coordinator.EvaluateRunningProcessesAsync(new[] { "notepad" });
+        Assert.Equal(0, pauseCalls);
+        Assert.Equal(0, resumeCalls);
+        Assert.False(coordinator.PausedByUs);
+        Assert.True(isPawnPaused);
+        Assert.Equal(0, stateChanges);
+    }
+
+    [Fact]
+    public async Task AntiCheat_EvaluateRunningProcesses_ClearsPausedByUsWithoutResumingWhenUserManuallyResumed()
+    {
+        bool isPawnPaused = false;
+        int pauseCalls = 0;
+        int resumeCalls = 0;
+        int stateChanges = 0;
+
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new AntiCheatCoordinator(
+            cts.Token,
+            onStateChanged: () => stateChanges++,
+            isEnabled: () => true,
+            getProcessList: () => "vgc",
+            isPawnPaused: () => isPawnPaused,
+            pausePawnAsync: () =>
+            {
+                pauseCalls++;
+                isPawnPaused = true;
+                return Task.CompletedTask;
+            },
+            resumePawnAsync: () =>
+            {
+                resumeCalls++;
+                isPawnPaused = false;
+                return Task.CompletedTask;
+            });
+
+        await coordinator.EvaluateRunningProcessesAsync(new[] { "vgc" });
+        Assert.Equal(1, pauseCalls);
+        Assert.True(coordinator.PausedByUs);
+        Assert.Equal(1, stateChanges);
+
+        // Simulate user manually resuming PawnIO while anti-cheat is still running.
+        isPawnPaused = false;
+
+        await coordinator.EvaluateRunningProcessesAsync(new[] { "notepad" });
+        Assert.False(coordinator.PausedByUs);
+        Assert.Equal(0, resumeCalls);
+        Assert.Equal(1, stateChanges);
+    }
+
+    [Fact]
+    public async Task AntiCheat_PushWatcherLifecycle_HandlesEventsAndActivatesFallbackOnRestartFailed()
+    {
+        var watcher = new FakeAntiCheatProcessWatcher(startResult: true);
+        bool isPawnPaused = false;
+        int pauseCalls = 0;
+        int resumeCalls = 0;
+        TaskCompletionSource? stateSignal = null;
+
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new AntiCheatCoordinator(
+            cts.Token,
+            onStateChanged: () => stateSignal?.TrySetResult(),
+            isEnabled: () => true,
+            getProcessList: () => "vgc, VALORANT-Win64-Shipping",
+            isPawnPaused: () => isPawnPaused,
+            pausePawnAsync: () =>
+            {
+                Interlocked.Increment(ref pauseCalls);
+                isPawnPaused = true;
+                return Task.CompletedTask;
+            },
+            resumePawnAsync: () =>
+            {
+                Interlocked.Increment(ref resumeCalls);
+                isPawnPaused = false;
+                return Task.CompletedTask;
+            },
+            watcherFactory: () => watcher,
+            snapshotProcesses: Array.Empty<string>,
+            fallbackInitialDelayMs: 60_000,
+            fallbackIntervalMs: 60_000);
+
+        coordinator.Start();
+
+        Assert.False(coordinator.IsFallbackPollingActive);
+        Assert.False(watcher.Disposed);
+        Assert.Equal(new[] { "vgc.exe", "VALORANT-Win64-Shipping.exe" }, watcher.StartedExecutables);
+
+        // Drain the initial startup evaluation before mutating RunningNames.
+        await watcher.WaitForRunningNamesReadAsync(1);
+        await coordinator.EvaluateRunningProcessesAsync(Array.Empty<string>());
+
+        stateSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.SetRunningNames("vgc");
+        watcher.RaiseProcessChanged("vgc", started: true, pid: 4242);
+        await stateSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(coordinator.PausedByUs);
+        Assert.Equal(1, Volatile.Read(ref pauseCalls));
+        Assert.Equal(0, Volatile.Read(ref resumeCalls));
+
+        stateSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.SetRunningNames();
+        watcher.RaiseResynced();
+        await stateSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(coordinator.PausedByUs);
+        Assert.Equal(1, Volatile.Read(ref resumeCalls));
+        Assert.False(coordinator.IsFallbackPollingActive);
+
+        watcher.RaiseRestartFailed();
+        Assert.True(watcher.Disposed);
+        Assert.True(coordinator.IsFallbackPollingActive);
+    }
+
+    [Fact]
+    public void AntiCheat_WhenWatcherStartFails_ActivatesFallbackAndStopsCleanlyWhenDisabledViaAppEvents()
+    {
+        bool enabled = true;
+        int factoryCalls = 0;
+        FakeAntiCheatProcessWatcher? lastWatcher = null;
+
+        using var cts = new CancellationTokenSource();
+        var coordinator = new AntiCheatCoordinator(
+            cts.Token,
+            isEnabled: () => enabled,
+            getProcessList: () => "vgc",
+            isPawnPaused: () => false,
+            pausePawnAsync: () => Task.CompletedTask,
+            resumePawnAsync: () => Task.CompletedTask,
+            watcherFactory: () =>
+            {
+                factoryCalls++;
+                lastWatcher = new FakeAntiCheatProcessWatcher(startResult: false);
+                return lastWatcher;
+            },
+            snapshotProcesses: Array.Empty<string>,
+            fallbackInitialDelayMs: 60_000,
+            fallbackIntervalMs: 60_000);
+
+        try
+        {
+            coordinator.Start();
+
+            Assert.Equal(1, factoryCalls);
+            Assert.NotNull(lastWatcher);
+            Assert.True(lastWatcher!.Disposed);
+            Assert.True(coordinator.IsFallbackPollingActive);
+
+            var firstWatcher = lastWatcher;
+            AppEvents.RaiseSettingsImported();
+
+            Assert.Equal(2, factoryCalls);
+            Assert.NotSame(firstWatcher, lastWatcher);
+            Assert.True(firstWatcher!.Disposed);
+            Assert.True(lastWatcher!.Disposed);
+            Assert.True(coordinator.IsFallbackPollingActive);
+
+            enabled = false;
+            AppEvents.RaiseAutoAntiCheatChanged();
+
+            Assert.False(coordinator.IsFallbackPollingActive);
+            Assert.Equal(2, factoryCalls);
+        }
+        finally
+        {
+            coordinator.Dispose();
+        }
+
+        // Verify Dispose unsubscribed from global AppEvents.
+        enabled = true;
+        AppEvents.RaiseAutoAntiCheatChanged();
+        AppEvents.RaiseSettingsImported();
+        Assert.Equal(2, factoryCalls);
+    }
+
+    [Fact]
+    public async Task AntiCheat_Dispose_IsIdempotentAndLeavesGateIntactAfterCancel()
+    {
+        using var cts = new CancellationTokenSource();
+        var coordinator = new AntiCheatCoordinator(cts.Token, isEnabled: () => false);
+        coordinator.Start();
+
+        cts.Cancel();
+        coordinator.Dispose();
+        coordinator.Dispose();
+
+        Assert.True(coordinator.TryAcquireAndReleaseGateAfterDispose());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            coordinator.EvaluateRunningProcessesAsync(new[] { "vgc" }));
+
+        using var activeCts = new CancellationTokenSource();
+        int pauseCalls = 0;
+        var disposedOnly = new AntiCheatCoordinator(
+            activeCts.Token,
+            isEnabled: () => true,
+            getProcessList: () => "vgc",
+            isPawnPaused: () => false,
+            pausePawnAsync: () =>
+            {
+                pauseCalls++;
+                return Task.CompletedTask;
+            });
+
+        disposedOnly.Dispose();
+        await disposedOnly.EvaluateRunningProcessesAsync(new[] { "vgc" });
+        Assert.Equal(0, pauseCalls);
+    }
+
+    // -------------------------------------------------------------------------
+    // PreviewStateFactory
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void PreviewStateFactory_Create_AmdNitroOrange_ProducesExpectedHardwareAndAmdTelemetry()
+    {
+        var state = PreviewStateFactory.Create(PreviewHardwareProfile.AmdNitroOrange);
+
+        Assert.Equal("Nitro ANV16-41", state.ModelName);
+        Assert.Equal("Ryzen 7 8845HS", state.CpuName);
+        Assert.Equal("RTX 4050", state.GpuName);
+        Assert.Equal("Radeon 780M", state.IgpuName);
+        Assert.True(state.HasNvidiaGpu);
+        Assert.False(state.IsAdvancedOptimus);
+        Assert.True(state.IsAmdCpu);
+        Assert.False(state.IsIntelCpu);
+        Assert.False(state.IsPredator);
+        Assert.True(state.IsAcPower);
+        Assert.Equal(PowerProfile.Performance, state.CurrentProfile);
+        Assert.Equal(new[] { 60, 165 }, state.SupportedRefreshRates);
+        Assert.Equal(165, state.CurrentRefreshHz);
+        Assert.Equal(new[] { 0, 25, 50, 75, 100 }, state.KeyboardBrightnessSteps);
+        Assert.Equal(75, state.KeyboardBrightness);
+        Assert.False(state.IsRgbKeyboard);
+        Assert.False(state.RgbEffectsWritable);
+        Assert.False(state.CoolBoostSupported);
+        Assert.False(state.CoolBoostEnabled);
+        Assert.True(state.CalibrationSupported);
+        Assert.True(state.GpuMuxSupported);
+        Assert.Equal(GpuMuxMode.Hybrid, state.CurrentMuxMode);
+        Assert.True(state.LcdOverdriveSupported);
+        Assert.True(state.LcdOverdriveEnabled);
+        Assert.True(state.DtsAvailable);
+        Assert.Equal("APO4-Game3", state.CurrentDtsPreset);
+
+        Assert.Equal(PawnIoDriverState.Running, state.Telemetry.PawnState);
+        Assert.True(state.Telemetry.GpuSleepingD3);
+        Assert.Null(state.Telemetry.GpuWatts);
+        Assert.Equal(8, state.Telemetry.IgpuLoadPct);
+        Assert.Equal(420, state.Telemetry.IgpuVramUsedMb);
+        Assert.Equal(1.11, state.Telemetry.CpuVcoreV);
+        Assert.Equal(45.0, state.Telemetry.PmStapmW);
+        Assert.Equal(50.0, state.Telemetry.PmSlowW);
+        Assert.Equal(58.0, state.Telemetry.PmFastW);
+        Assert.Null(state.Telemetry.IntelPl1W);
+        Assert.Null(state.Telemetry.IntelPl2W);
+        Assert.Null(state.Telemetry.ActiveAppProfileName);
+    }
+
+    [Fact]
+    public void PreviewStateFactory_Create_IntelNitroRgbRed_ProducesExpectedHardwareAndIntelTelemetry()
+    {
+        var state = PreviewStateFactory.Create(PreviewHardwareProfile.IntelNitroRgbRed);
+
+        Assert.Equal("Nitro AN515-58", state.ModelName);
+        Assert.Equal("Core i7-12700H", state.CpuName);
+        Assert.Equal("RTX 3070 Ti", state.GpuName);
+        Assert.Equal("Iris Xe", state.IgpuName);
+        Assert.True(state.HasNvidiaGpu);
+        Assert.False(state.IsAdvancedOptimus);
+        Assert.False(state.IsAmdCpu);
+        Assert.True(state.IsIntelCpu);
+        Assert.False(state.IsPredator);
+        Assert.True(state.IsAcPower);
+        Assert.Equal(PowerProfile.Performance, state.CurrentProfile);
+        Assert.Equal(new[] { 60, 144 }, state.SupportedRefreshRates);
+        Assert.Equal(144, state.CurrentRefreshHz);
+        Assert.Equal(new[] { 0, 25, 50, 75, 100 }, state.KeyboardBrightnessSteps);
+        Assert.Equal(75, state.KeyboardBrightness);
+        Assert.True(state.IsRgbKeyboard);
+        Assert.True(state.RgbEffectsWritable);
+        Assert.Equal(KeyboardEffect.Breathing, state.CurrentRgbEffect);
+        Assert.Equal(NTheme.NitroRedAccent, state.CurrentRgbColor);
+        Assert.Equal(100, state.RgbBrightness);
+        Assert.True(state.CoolBoostSupported);
+        Assert.True(state.CoolBoostEnabled);
+        Assert.True(state.CalibrationSupported);
+        Assert.True(state.GpuMuxSupported);
+        Assert.Equal(GpuMuxMode.Hybrid, state.CurrentMuxMode);
+        Assert.True(state.LcdOverdriveSupported);
+        Assert.True(state.LcdOverdriveEnabled);
+        Assert.True(state.DtsAvailable);
+        Assert.Equal("APO4-Automatic", state.CurrentDtsPreset);
+
+        Assert.Equal(PawnIoDriverState.Running, state.Telemetry.PawnState);
+        Assert.False(state.Telemetry.GpuSleepingD3);
+        Assert.Equal(42.0, state.Telemetry.GpuWatts);
+        Assert.Equal(38, state.Telemetry.GpuLoadPct);
+        Assert.Equal(1620, state.Telemetry.GpuClockMhz);
+        Assert.Equal(45, state.Telemetry.IntelPl1W);
+        Assert.Equal(80, state.Telemetry.IntelPl2W);
+        Assert.Equal(65, state.Telemetry.IntelAskPl1W);
+        Assert.Equal(115, state.Telemetry.IntelAskPl2W);
+        Assert.Null(state.Telemetry.CpuVcoreV);
+        Assert.Null(state.Telemetry.PmStapmW);
+        Assert.Null(state.Telemetry.ActiveAppProfileName);
+    }
+
+    [Fact]
+    public void PreviewStateFactory_Create_PredatorBlue_ProducesExpectedHardwareAndActiveAppTelemetry()
+    {
+        var state = PreviewStateFactory.Create(PreviewHardwareProfile.PredatorBlue);
+
+        Assert.Equal("Predator PHN16-72", state.ModelName);
+        Assert.Equal("Core i9-14900HX", state.CpuName);
+        Assert.Equal("RTX 4070", state.GpuName);
+        Assert.Equal("Intel UHD", state.IgpuName);
+        Assert.True(state.HasNvidiaGpu);
+        Assert.True(state.IsAdvancedOptimus);
+        Assert.False(state.IsAmdCpu);
+        Assert.True(state.IsIntelCpu);
+        Assert.True(state.IsPredator);
+        Assert.True(state.IsAcPower);
+        Assert.Equal(PowerProfile.Turbo, state.CurrentProfile);
+        Assert.Equal(new[] { 60, 240 }, state.SupportedRefreshRates);
+        Assert.Equal(240, state.CurrentRefreshHz);
+        Assert.Equal(new[] { 0, 25, 50, 75, 100 }, state.KeyboardBrightnessSteps);
+        Assert.Equal(75, state.KeyboardBrightness);
+        Assert.True(state.IsRgbKeyboard);
+        Assert.True(state.RgbEffectsWritable);
+        Assert.Equal(KeyboardEffect.Wave, state.CurrentRgbEffect);
+        Assert.Equal(NTheme.PredatorBlueAccent, state.CurrentRgbColor);
+        Assert.Equal(100, state.RgbBrightness);
+        Assert.False(state.CoolBoostSupported);
+        Assert.False(state.CoolBoostEnabled);
+        Assert.True(state.CalibrationSupported);
+        Assert.False(state.GpuMuxSupported);
+        Assert.True(state.LcdOverdriveSupported);
+        Assert.True(state.LcdOverdriveEnabled);
+        Assert.True(state.DtsAvailable);
+        Assert.Equal("APO4-Game3", state.CurrentDtsPreset);
+
+        Assert.Equal(PawnIoDriverState.Running, state.Telemetry.PawnState);
+        Assert.False(state.Telemetry.GpuSleepingD3);
+        Assert.Equal(88.0, state.Telemetry.GpuWatts);
+        Assert.Equal(76, state.Telemetry.GpuLoadPct);
+        Assert.Equal(2340, state.Telemetry.GpuClockMhz);
+        Assert.Equal("Cyberpunk2077.exe", state.Telemetry.ActiveAppProfileName);
+        Assert.Equal(55, state.Telemetry.IntelPl1W);
+        Assert.Equal(110, state.Telemetry.IntelPl2W);
+        Assert.Equal(90, state.Telemetry.IntelAskPl1W);
+        Assert.Equal(157, state.Telemetry.IntelAskPl2W);
+        Assert.Null(state.Telemetry.CpuVcoreV);
+    }
+
+    [Fact]
+    public void PreviewStateFactory_Create_IgpuOnly_ProducesDcStateFallbackBrightnessAndNotInstalledPawn()
+    {
+        var state = PreviewStateFactory.Create(PreviewHardwareProfile.IgpuOnly);
+
+        Assert.Equal("Nitro V 15 (iGPU)", state.ModelName);
+        Assert.Equal("Ryzen 5 7535HS", state.CpuName);
+        Assert.Equal("Radeon 660M", state.GpuName);
+        Assert.Equal("Radeon 660M", state.IgpuName);
+        Assert.False(state.HasNvidiaGpu);
+        Assert.False(state.IsAdvancedOptimus);
+        Assert.True(state.IsAmdCpu);
+        Assert.False(state.IsIntelCpu);
+        Assert.False(state.IsPredator);
+        Assert.False(state.IsAcPower);
+        Assert.Equal(PowerProfile.Balanced, state.CurrentProfile);
+        Assert.Equal(new[] { 60 }, state.SupportedRefreshRates);
+        Assert.Equal(60, state.CurrentRefreshHz);
+        Assert.Equal(new[] { 0, 50, 100 }, state.KeyboardBrightnessSteps);
+        Assert.Equal(100, state.KeyboardBrightness);
+        Assert.False(state.IsRgbKeyboard);
+        Assert.False(state.RgbEffectsWritable);
+        Assert.False(state.CoolBoostSupported);
+        Assert.False(state.CalibrationSupported);
+        Assert.False(state.GpuMuxSupported);
+        Assert.False(state.LcdOverdriveSupported);
+        Assert.False(state.LcdOverdriveEnabled);
+        Assert.False(state.DtsAvailable);
+
+        Assert.Equal(PawnIoDriverState.NotInstalled, state.Telemetry.PawnState);
+        Assert.False(state.Telemetry.IsAcPower);
+        Assert.Equal(76, state.Telemetry.BatteryPct);
+        Assert.Equal(11.4, state.Telemetry.BatteryRateW);
+        Assert.True(state.Telemetry.GpuSleepingD3);
+        Assert.Null(state.Telemetry.GpuWatts);
+        Assert.Equal(12, state.Telemetry.IgpuLoadPct);
+        Assert.Null(state.Telemetry.CpuVcoreV);
+        Assert.Null(state.Telemetry.IntelPl1W);
+        Assert.Null(state.Telemetry.ActiveAppProfileName);
+    }
+
+    [Theory]
+    [InlineData(PreviewHardwareProfile.AmdNitroOrange, true, new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo })]
+    [InlineData(PreviewHardwareProfile.AmdNitroOrange, false, new[] { PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced })]
+    [InlineData(PreviewHardwareProfile.IntelNitroRgbRed, true, new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance })]
+    [InlineData(PreviewHardwareProfile.IntelNitroRgbRed, false, new[] { PowerProfile.Quiet, PowerProfile.Balanced })]
+    [InlineData(PreviewHardwareProfile.PredatorBlue, true, new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo })]
+    [InlineData(PreviewHardwareProfile.PredatorBlue, false, new[] { PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced })]
+    [InlineData(PreviewHardwareProfile.IgpuOnly, true, new[] { PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance })]
+    [InlineData(PreviewHardwareProfile.IgpuOnly, false, new[] { PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced })]
+    public void PreviewStateFactory_GetAllowedModes_MatchesEnginePreviewModeForAllProfilesAndPowerSources(
+        PreviewHardwareProfile profile,
+        bool isAc,
+        PowerProfile[] expected)
+    {
+        var factoryModes = PreviewStateFactory.GetAllowedModes(profile, isAc);
+        Assert.Equal(expected, factoryModes);
+
+        using var engine = new NHelperEngine(previewMode: true, profile);
+        Assert.Equal(expected, engine.GetAllowedModes(isAc));
+    }
+
+    // -------------------------------------------------------------------------
+    // AppProfileCoordinator / AppPreRuleSnapshot
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(RefreshMode.Auto, 165)]
+    [InlineData(RefreshMode.Fixed, 144)]
+    public async Task AppProfileCoordinator_ActivateAndExit_CapturesSnapshotAppliesOverridesAndRollsBackSymmetrically(
+        RefreshMode initialRefreshMode,
+        int initialRefreshHz)
+    {
+        var host = new FakeAppProfileHost
+        {
+            IsPreviewMode = false,
+            IsAmdCpu = true,
+            LcdOverdriveSupported = true,
+            DtsAvailable = true,
+            CurrentProfile = PowerProfile.Quiet,
+            CurrentFanMode = AppFanMode.Custom,
+            WinKeyLocked = false,
+            LcdOverdriveEnabled = true,
+            CurrentDtsPreset = "APO4-Automatic",
+            CurrentRefreshMode = initialRefreshMode,
+            CurrentRefreshHz = initialRefreshHz
+        };
+
+        var scene = new Scene
+        {
+            Id = "gaming-scene",
+            Name = "Gaming",
+            SetProfile = true,
+            Profile = PowerProfile.Turbo,
+            SetFan = true,
+            Fan = AppFanMode.Max,
+            SetAudio = true,
+            Audio = "APO4-Game3"
+        };
+
+        var rules = new List<AppProfileRule>
+        {
+            new()
+            {
+                Executable = "Cyberpunk2077.exe",
+                DisplayName = "Cyberpunk 2077",
+                SceneId = "gaming-scene",
+                RefreshHz = 60,
+                LcdOverdrive = false,
+                WinKeyLock = true,
+                AmdSmuPreset = "Max",
+                Enabled = true
+            }
+        };
+
+        var persisted = new List<string?>();
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new AppProfileCoordinator(
+            host,
+            cts.Token,
+            isEnabled: () => true,
+            loadRules: () => rules,
+            findScene: id => id == scene.Id ? scene : null,
+            persistActiveRule: name => persisted.Add(name));
+
+        await coordinator.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Cyberpunk2077" });
+
+        var expectedSnapshot = new AppPreRuleSnapshot(
+            Profile: PowerProfile.Quiet,
+            FanMode: AppFanMode.Custom,
+            WinKeyLocked: false,
+            LcdOverdriveEnabled: true,
+            CurrentDtsPreset: "APO4-Automatic",
+            RefreshMode: initialRefreshMode,
+            RefreshHz: initialRefreshHz);
+
+        Assert.Equal(expectedSnapshot, coordinator.PreRuleSnapshot);
+        Assert.Equal("Cyberpunk2077.exe", coordinator.ActiveAppRuleExe);
+        Assert.Equal(new string?[] { "Cyberpunk 2077" }, persisted);
+
+        Assert.Equal(PowerProfile.Turbo, host.CurrentProfile);
+        Assert.Equal(AppFanMode.Max, host.CurrentFanMode);
+        Assert.Equal("APO4-Game3", host.CurrentDtsPreset);
+        Assert.Equal(60, host.CurrentRefreshHz);
+        Assert.False(host.LcdOverdriveEnabled);
+        Assert.True(host.WinKeyLocked);
+        Assert.Equal(new[] { ("Max", "app:Cyberpunk2077") }, host.TryApplySmuCalls);
+        Assert.Equal(1, host.NotifyStateChangedCalls);
+
+        // Process exits -> symmetric rollback.
+        await coordinator.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+        Assert.Null(coordinator.ActiveAppRuleExe);
+        Assert.Null(coordinator.PreRuleSnapshot);
+        Assert.Equal(new string?[] { "Cyberpunk 2077", null }, persisted);
+
+        Assert.Equal(PowerProfile.Quiet, host.CurrentProfile);
+        Assert.Equal(AppFanMode.Custom, host.CurrentFanMode);
+        Assert.False(host.WinKeyLocked);
+        Assert.True(host.LcdOverdriveEnabled);
+        Assert.Equal("APO4-Automatic", host.CurrentDtsPreset);
+        Assert.Equal(initialRefreshMode, host.CurrentRefreshMode);
+        Assert.Equal(initialRefreshHz, host.CurrentRefreshHz);
+        Assert.Equal(new[] { PowerProfile.Quiet }, host.RestoreDefaultSmuCalls);
+
+        if (initialRefreshMode == RefreshMode.Fixed)
+        {
+            Assert.Equal(new[] { initialRefreshHz }, host.SetRefreshFixedCalls);
+            Assert.Empty(host.RestoreRefreshCalls);
+        }
+        else
+        {
+            Assert.Empty(host.SetRefreshFixedCalls);
+            Assert.Equal(new[] { (RefreshMode.Auto, initialRefreshHz) }, host.RestoreRefreshCalls);
+        }
+
+        Assert.Equal(2, host.NotifyStateChangedCalls);
+    }
+
+    [Fact]
+    public async Task AppProfileCoordinator_DirectSwitchFromRuleAToRuleB_PreservesOriginalSnapshotAndRollsBackOnExit()
+    {
+        var host = new FakeAppProfileHost
+        {
+            IsPreviewMode = false,
+            IsAmdCpu = true,
+            LcdOverdriveSupported = true,
+            DtsAvailable = true,
+            CurrentProfile = PowerProfile.Balanced,
+            CurrentFanMode = AppFanMode.Auto,
+            WinKeyLocked = false,
+            LcdOverdriveEnabled = false,
+            CurrentDtsPreset = "APO4-Automatic",
+            CurrentRefreshMode = RefreshMode.Auto,
+            CurrentRefreshHz = 165
+        };
+
+        var rules = new List<AppProfileRule>
+        {
+            new()
+            {
+                Executable = "gameA.exe",
+                DisplayName = "Game A",
+                Profile = PowerProfile.Performance,
+                RefreshHz = 60,
+                LcdOverdrive = true,
+                WinKeyLock = true,
+                AmdSmuPreset = "Balanced",
+                Enabled = true
+            },
+            new()
+            {
+                Executable = "gameB.exe",
+                DisplayName = "Game B",
+                Profile = PowerProfile.Turbo,
+                RefreshHz = 0,
+                LcdOverdrive = false,
+                WinKeyLock = false,
+                AmdSmuPreset = "",
+                Enabled = true
+            }
+        };
+
+        var persisted = new List<string?>();
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new AppProfileCoordinator(
+            host,
+            cts.Token,
+            isEnabled: () => true,
+            loadRules: () => rules,
+            findScene: _ => null,
+            persistActiveRule: name => persisted.Add(name));
+
+        var expectedOriginal = new AppPreRuleSnapshot(
+            PowerProfile.Balanced,
+            AppFanMode.Auto,
+            WinKeyLocked: false,
+            LcdOverdriveEnabled: false,
+            "APO4-Automatic",
+            RefreshMode.Auto,
+            165);
+
+        // Activate Rule A.
+        await coordinator.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "gameA" });
+
+        Assert.Equal("gameA.exe", coordinator.ActiveAppRuleExe);
+        Assert.Equal(expectedOriginal, coordinator.PreRuleSnapshot);
+        Assert.Equal(PowerProfile.Performance, host.CurrentProfile);
+        Assert.Equal(60, host.CurrentRefreshHz);
+        Assert.True(host.LcdOverdriveEnabled);
+        Assert.True(host.WinKeyLocked);
+
+        // Re-evaluating same active rule is a no-op.
+        await coordinator.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "gameA" });
+        Assert.Equal(1, host.NotifyStateChangedCalls);
+        Assert.Single(host.SetPowerModeCalls);
+
+        // Switch directly from Rule A to Rule B without exiting to idle first.
+        await coordinator.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "gameB" });
+
+        Assert.Equal("gameB.exe", coordinator.ActiveAppRuleExe);
+        Assert.Equal(expectedOriginal, coordinator.PreRuleSnapshot);
+        Assert.Equal(PowerProfile.Turbo, host.CurrentProfile);
+        Assert.False(host.LcdOverdriveEnabled);
+        Assert.Equal(new string?[] { "Game A", "Game B" }, persisted);
+
+        // Exit Rule B -> rolls back to pre-Rule-A original snapshot, including refresh & SMU touched by Rule A.
+        await coordinator.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+        Assert.Null(coordinator.ActiveAppRuleExe);
+        Assert.Null(coordinator.PreRuleSnapshot);
+        Assert.Equal(new string?[] { "Game A", "Game B", null }, persisted);
+        Assert.Equal(PowerProfile.Balanced, host.CurrentProfile);
+        Assert.Equal(AppFanMode.Auto, host.CurrentFanMode);
+        Assert.False(host.WinKeyLocked);
+        Assert.False(host.LcdOverdriveEnabled);
+        Assert.Equal("APO4-Automatic", host.CurrentDtsPreset);
+        Assert.Equal(RefreshMode.Auto, host.CurrentRefreshMode);
+        Assert.Equal(165, host.CurrentRefreshHz);
+        Assert.Equal(new[] { (RefreshMode.Auto, 165) }, host.RestoreRefreshCalls);
+        Assert.Equal(new[] { PowerProfile.Balanced }, host.RestoreDefaultSmuCalls);
+    }
+
+    [Fact]
+    public async Task AppProfileCoordinator_RuleWithoutRefreshOrSmu_SkipsRefreshAndSmuRestoreOnExit()
+    {
+        var host = new FakeAppProfileHost
+        {
+            IsPreviewMode = false,
+            IsAmdCpu = true,
+            LcdOverdriveSupported = true,
+            DtsAvailable = true,
+            CurrentProfile = PowerProfile.Balanced,
+            CurrentFanMode = AppFanMode.Auto,
+            WinKeyLocked = false,
+            LcdOverdriveEnabled = false,
+            CurrentDtsPreset = "APO4-Automatic",
+            CurrentRefreshMode = RefreshMode.Auto,
+            CurrentRefreshHz = 165
+        };
+
+        var rules = new List<AppProfileRule>
+        {
+            new()
+            {
+                Executable = "editor.exe",
+                DisplayName = "Editor",
+                Profile = PowerProfile.Performance,
+                RefreshHz = 0,
+                LcdOverdrive = true,
+                WinKeyLock = true,
+                AmdSmuPreset = "",
+                Enabled = true
+            }
+        };
+
+        var persisted = new List<string?>();
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new AppProfileCoordinator(
+            host,
+            cts.Token,
+            isEnabled: () => true,
+            loadRules: () => rules,
+            findScene: _ => null,
+            persistActiveRule: name => persisted.Add(name));
+
+        await coordinator.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "editor" });
+
+        Assert.Equal("editor.exe", coordinator.ActiveAppRuleExe);
+        Assert.Empty(host.ApplyTemporaryRefreshCalls);
+        Assert.Empty(host.TryApplySmuCalls);
+        Assert.Equal(PowerProfile.Performance, host.CurrentProfile);
+        Assert.True(host.LcdOverdriveEnabled);
+        Assert.True(host.WinKeyLocked);
+
+        await coordinator.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+        Assert.Null(coordinator.ActiveAppRuleExe);
+        Assert.Null(coordinator.PreRuleSnapshot);
+        Assert.Equal(new string?[] { "Editor", null }, persisted);
+        Assert.Empty(host.SetRefreshFixedCalls);
+        Assert.Empty(host.RestoreRefreshCalls);
+        Assert.Empty(host.RestoreDefaultSmuCalls);
+        Assert.Equal(PowerProfile.Balanced, host.CurrentProfile);
+        Assert.False(host.LcdOverdriveEnabled);
+        Assert.False(host.WinKeyLocked);
+    }
+
+    [Fact]
+    public async Task AppProfileCoordinator_DisposeAndCancel_LeavesGateIntactAndCancelsEvaluations()
+    {
+        var host = new FakeAppProfileHost();
+        var rules = new List<AppProfileRule>
+        {
+            new() { Executable = "app.exe", DisplayName = "App", Enabled = true }
+        };
+
+        using var cts = new CancellationTokenSource();
+        var coordinator = new AppProfileCoordinator(
+            host,
+            cts.Token,
+            isEnabled: () => true,
+            loadRules: () => rules,
+            findScene: _ => null,
+            persistActiveRule: _ => { });
+
+        coordinator.Dispose();
+        coordinator.Dispose();
+        cts.Cancel();
+
+        coordinator.Gate.Wait();
+        coordinator.Gate.Release();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            coordinator.EvaluateRunningProcessesAsync(
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "app" }));
+
+        using var activeCts = new CancellationTokenSource();
+        var disposedOnly = new AppProfileCoordinator(
+            host,
+            activeCts.Token,
+            isEnabled: () => true,
+            loadRules: () => rules,
+            findScene: _ => null,
+            persistActiveRule: _ => { });
+
+        disposedOnly.Dispose();
+        await disposedOnly.EvaluateRunningProcessesAsync(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "app" });
+        Assert.Null(disposedOnly.ActiveAppRuleExe);
+        Assert.Empty(host.SetPowerModeCalls);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Doubles
+    // -------------------------------------------------------------------------
+
+    private sealed class FakeAntiCheatProcessWatcher : IAntiCheatProcessWatcher
+    {
+        private readonly bool _startResult;
+        private readonly object _gate = new();
+        private HashSet<string> _running = new(StringComparer.OrdinalIgnoreCase);
+        private int _runningNamesReads;
+        private (int Target, TaskCompletionSource Tcs)? _readWaiter;
+
+        public FakeAntiCheatProcessWatcher(bool startResult)
+        {
+            _startResult = startResult;
+        }
+
+        public bool Disposed { get; private set; }
+        public IReadOnlyList<string> StartedExecutables { get; private set; } = Array.Empty<string>();
+
+        public event Action<string, bool, int>? ProcessChanged;
+        public event Action? Resynced;
+        public event Action? RestartFailed;
+
+        public bool Start(IReadOnlyCollection<string> executables)
+        {
+            StartedExecutables = executables.ToArray();
+            return _startResult;
+        }
+
+        public void SetRunningNames(params string[] names)
+        {
+            lock (_gate)
+            {
+                _running = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        public HashSet<string> RunningNames()
+        {
+            HashSet<string> snapshot;
+            TaskCompletionSource? waiterToSignal = null;
+
+            lock (_gate)
+            {
+                snapshot = new HashSet<string>(_running, StringComparer.OrdinalIgnoreCase);
+                _runningNamesReads++;
+                if (_readWaiter is { } w && _runningNamesReads >= w.Target)
+                {
+                    waiterToSignal = w.Tcs;
+                    _readWaiter = null;
+                }
+            }
+
+            waiterToSignal?.TrySetResult();
+            return snapshot;
+        }
+
+        public Task WaitForRunningNamesReadAsync(int targetReads)
+        {
+            lock (_gate)
+            {
+                if (_runningNamesReads >= targetReads)
+                    return Task.CompletedTask;
+
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _readWaiter = (targetReads, tcs);
+                return tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        public void RaiseProcessChanged(string name, bool started, int pid) =>
+            ProcessChanged?.Invoke(name, started, pid);
+
+        public void RaiseResynced() => Resynced?.Invoke();
+
+        public void RaiseRestartFailed() => RestartFailed?.Invoke();
+
+        public void Dispose() => Disposed = true;
+    }
+
+    private sealed class FakeAppProfileHost : IAppProfileHost
+    {
+        public bool IsPreviewMode { get; set; }
+        public bool IsAmdCpu { get; set; } = true;
+        public bool IsAcPower { get; set; } = true;
+        public bool LcdOverdriveSupported { get; set; } = true;
+        public bool DtsAvailable { get; set; } = true;
+
+        public PowerProfile CurrentProfile { get; set; } = PowerProfile.Balanced;
+        public AppFanMode CurrentFanMode { get; set; } = AppFanMode.Auto;
+        public bool WinKeyLocked { get; set; }
+        public bool LcdOverdriveEnabled { get; set; }
+        public string CurrentDtsPreset { get; set; } = "APO4-Automatic";
+        public RefreshMode CurrentRefreshMode { get; set; } = RefreshMode.Auto;
+        public int CurrentRefreshHz { get; set; } = 165;
+
+        public bool SmuPresetShouldSucceed { get; set; } = true;
+
+        public List<(PowerProfile Profile, bool ShowOsd, string Trigger)> SetPowerModeCalls { get; } = new();
+        public List<AppFanMode> SetFanModeCalls { get; } = new();
+        public List<Scene> ApplySceneCalls { get; } = new();
+        public List<string> SetDtsPresetCalls { get; } = new();
+        public List<bool> SetLcdOverdriveCalls { get; } = new();
+        public List<(bool Locked, bool ShowOsd)> SetWinKeyLockCalls { get; } = new();
+        public List<int> SetRefreshFixedCalls { get; } = new();
+        public List<int> ApplyTemporaryRefreshCalls { get; } = new();
+        public List<(RefreshMode Mode, int Hz)> RestoreRefreshCalls { get; } = new();
+        public List<(string PresetKey, string Trigger)> TryApplySmuCalls { get; } = new();
+        public List<PowerProfile> RestoreDefaultSmuCalls { get; } = new();
+        public int NotifyStateChangedCalls { get; private set; }
+
+        public Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger)
+        {
+            SetPowerModeCalls.Add((requested, showOsd, trigger));
+            CurrentProfile = requested;
+            return Task.CompletedTask;
+        }
+
+        public Task SetFanModeAsync(AppFanMode mode)
+        {
+            SetFanModeCalls.Add(mode);
+            CurrentFanMode = mode;
+            return Task.CompletedTask;
+        }
+
+        public Task ApplySceneAsync(Scene scene)
+        {
+            ApplySceneCalls.Add(scene);
+            if (scene.SetProfile) CurrentProfile = scene.Profile;
+            if (scene.SetFan) CurrentFanMode = scene.Fan;
+            if (scene.SetAudio && !string.IsNullOrWhiteSpace(scene.Audio))
+                CurrentDtsPreset = scene.Audio;
+            return Task.CompletedTask;
+        }
+
+        public Task SetDtsPresetAsync(string presetKey)
+        {
+            SetDtsPresetCalls.Add(presetKey);
+            CurrentDtsPreset = presetKey;
+            return Task.CompletedTask;
+        }
+
+        public void SetLcdOverdrive(bool enable)
+        {
+            SetLcdOverdriveCalls.Add(enable);
+            LcdOverdriveEnabled = enable;
+        }
+
+        public void SetWinKeyLock(bool locked, bool showOsd)
+        {
+            SetWinKeyLockCalls.Add((locked, showOsd));
+            WinKeyLocked = locked;
+        }
+
+        public void SetRefreshFixed(int hz)
+        {
+            SetRefreshFixedCalls.Add(hz);
+            CurrentRefreshMode = RefreshMode.Fixed;
+            CurrentRefreshHz = hz;
+        }
+
+        public void ApplyTemporaryRefreshRate(int hz)
+        {
+            ApplyTemporaryRefreshCalls.Add(hz);
+            CurrentRefreshHz = hz;
+        }
+
+        public void RestoreRefreshRate(RefreshMode mode, int hz)
+        {
+            RestoreRefreshCalls.Add((mode, hz));
+            CurrentRefreshMode = mode;
+            CurrentRefreshHz = hz;
+        }
+
+        public Task<bool> TryApplyAmdSmuPresetAsync(string presetKey, string trigger)
+        {
+            TryApplySmuCalls.Add((presetKey, trigger));
+            return Task.FromResult(SmuPresetShouldSucceed);
+        }
+
+        public Task RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile profile)
+        {
+            RestoreDefaultSmuCalls.Add(profile);
+            return Task.CompletedTask;
+        }
+
+        public void NotifyStateChanged() => NotifyStateChangedCalls++;
+    }
+}

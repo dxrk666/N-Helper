@@ -14,6 +14,7 @@ using Xunit;
 
 namespace NHelper.Tests;
 
+[Collection("AppEventsStatic")]
 public class PreReleaseBugFixTests
 {
     [Theory]
