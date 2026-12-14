@@ -46,15 +46,6 @@ public sealed record NTelemetrySnapshot(
     int? IntelAskPl1W = null,
     int? IntelAskPl2W = null);
 
-internal sealed record AppPreRuleSnapshot(
-    PowerProfile Profile,
-    AppFanMode FanMode,
-    bool WinKeyLocked,
-    bool LcdOverdriveEnabled,
-    string CurrentDtsPreset,
-    RefreshMode RefreshMode,
-    int RefreshHz);
-
 /// <summary>
 /// Unified single-process engine coordinating Acer WMI/EC HID, AMD Ryzen SMU &amp; Intel MSR/MCHBAR
 /// via PawnIO, NVIDIA dGPU (with strict D3 sleep respect), Display/MUX/Advanced Optimus,
@@ -62,7 +53,7 @@ internal sealed record AppPreRuleSnapshot(
 /// Per-App Profiles, Scenes, Auto Anti-Cheat, and CrashGuard across Acer Nitro &amp; Predator laptops.
 /// Lock ordering invariant: always acquire _appProfileGate BEFORE _powerGate.
 /// </summary>
-public sealed class NHelperEngine : IDisposable
+public sealed class NHelperEngine : IAppProfileHost, IDisposable
 {
     public const string NitroKeyActionKey = "NitroKeyAction"; // "open" | "cycle" | "off"
     public const string OsdToastsEnabledKey = "OsdToastsEnabled";
@@ -89,7 +80,6 @@ public sealed class NHelperEngine : IDisposable
 
     private readonly bool _previewMode;
     private readonly PreviewHardwareProfile _previewProfile;
-    private readonly SemaphoreSlim _appProfileGate = new(1, 1);
     private readonly SemaphoreSlim _powerGate = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
     private readonly CancellationToken _stopToken;
@@ -118,21 +108,18 @@ public sealed class NHelperEngine : IDisposable
 
     private NitroKeyHook? _nitroHook;
     private GlobalHotkeyManager? _hotkeyManager;
-    private ProcessEventWatcher? _processWatcher;
+    private readonly AppProfileCoordinator _appProfiles;
     private readonly AntiCheatCoordinator _antiCheat;
     private MicrophoneWatcher? _micWatcher;
     private NvidiaGpuManager? _gpuManager;
     private bool _lastAcOnline = true;
-    private string? _activeAppRuleExe;
-    private AppPreRuleSnapshot? _preAppSnapshot;
-    private bool _appRuleTouchedRefresh;
-    private bool _appRuleAppliedSmu;
 
     public NHelperEngine(bool previewMode = false, PreviewHardwareProfile previewProfile = PreviewHardwareProfile.AmdNitroOrange)
     {
         _stopToken = _cts.Token;
         _previewMode = previewMode;
         _previewProfile = previewProfile;
+        _appProfiles = new AppProfileCoordinator(this, _stopToken);
         _antiCheat = new AntiCheatCoordinator(_stopToken, () => StateChanged?.Invoke());
         AppEvents.SettingsImported += OnSettingsImported;
 
@@ -248,7 +235,7 @@ public sealed class NHelperEngine : IDisposable
     internal bool TryAcquireAndReleaseGatesAfterDispose()
     {
         bool cancelled = _cts.Token.IsCancellationRequested;
-        _appProfileGate.Wait();
+        _appProfiles.Gate.Wait();
         try
         {
             _powerGate.Wait();
@@ -256,7 +243,7 @@ public sealed class NHelperEngine : IDisposable
         }
         finally
         {
-            _appProfileGate.Release();
+            _appProfiles.Gate.Release();
         }
         return cancelled;
     }
@@ -341,12 +328,9 @@ public sealed class NHelperEngine : IDisposable
         // Listen for AC/Battery transitions
         SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
 
-        // Subscribe to single-process events
+        // Subscribe to single-process events and start per-app process watcher
         AppEvents.HotkeysChanged += RegisterHotkeys;
-        AppEvents.AppProfilesChanged += RestartAppProfileWatcher;
-
-        // Start per-app process watcher
-        RestartAppProfileWatcher();
+        _appProfiles.Start();
 
         // Start push-based Auto Anti-Cheat coordinator
         _antiCheat.Start();
@@ -1447,7 +1431,7 @@ public sealed class NHelperEngine : IDisposable
             IsCharging: charging,
             BatteryRateW: batRateW,
             PawnState: pawnState,
-            ActiveAppProfileName: _activeAppRuleExe,
+            ActiveAppProfileName: _appProfiles.ActiveAppRuleExe,
             CalibrationRunning: calRunning,
             CalibrationStatusText: calText,
             CpuVcoreV: vcoreV,
@@ -1521,179 +1505,53 @@ public sealed class NHelperEngine : IDisposable
         TelemetryUpdated?.Invoke(Telemetry);
     }
 
-    private void RestartAppProfileWatcher()
+    internal AppPreRuleSnapshot CapturePreRuleSnapshot() => _appProfiles.CapturePreRuleSnapshot();
+
+    internal Task RestorePreRuleSnapshotAsync(AppPreRuleSnapshot snap, bool restoreRefresh, bool restoreSmu) =>
+        _appProfiles.RestorePreRuleSnapshotAsync(snap, restoreRefresh, restoreSmu);
+
+    void IAppProfileHost.ApplyTemporaryRefreshRate(int hz)
     {
-        if (_previewMode) return;
-        try
+        if (_previewMode)
         {
-            _processWatcher?.Dispose();
-            _processWatcher = null;
-
-            if (!AppProfileStore.Enabled) return;
-            var rules = AppProfileStore.Load().Where(r => r.Enabled && !string.IsNullOrWhiteSpace(r.Executable)).ToList();
-            if (rules.Count == 0) return;
-
-            _processWatcher = new ProcessEventWatcher();
-            _processWatcher.ProcessChanged += (_, _, _) => OnWatchedProcessesChanged();
-            _processWatcher.Resynced += OnWatchedProcessesChanged;
-            _processWatcher.Start(rules.Select(r => r.Executable).ToList());
-            OnWatchedProcessesChanged();
+            CurrentRefreshHz = hz;
+            return;
         }
-        catch (Exception ex)
+
+        DisplayManager.ApplyTemporaryRefreshRate(hz);
+        CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
+    }
+
+    void IAppProfileHost.RestoreRefreshRate(RefreshMode mode, int hz)
+    {
+        CurrentRefreshMode = mode;
+        if (_previewMode)
         {
-            Logger.Warn("AppProfiles: watcher restart failed.", ex);
+            CurrentRefreshHz = hz;
+        }
+        else
+        {
+            DisplayManager.Apply(IsAcPower);
+            CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
         }
     }
 
-    internal AppPreRuleSnapshot CapturePreRuleSnapshot() => new(
-        Profile: CurrentProfile,
-        FanMode: CurrentFanMode,
-        WinKeyLocked: WinKeyLocked,
-        LcdOverdriveEnabled: LcdOverdriveEnabled,
-        CurrentDtsPreset: CurrentDtsPreset,
-        RefreshMode: CurrentRefreshMode,
-        RefreshHz: CurrentRefreshHz);
-
-    internal async Task RestorePreRuleSnapshotAsync(AppPreRuleSnapshot snap, bool restoreRefresh, bool restoreSmu)
+    async Task<bool> IAppProfileHost.TryApplyAmdSmuPresetAsync(string presetKey, string trigger)
     {
-        await SetPowerModeAsync(snap.Profile, showOsd: true, trigger: "app:restore").ConfigureAwait(false);
+        if (_previewMode || !AmdRyzenSmuManager.TryGetPreset(presetKey, out var smu))
+            return false;
 
-        if (restoreSmu && !_previewMode && IsAmdCpu && SettingsManager.Get("ManageAmdSmu", 0) != 1)
-            await AmdRyzenSmuManager.ApplyAsync(snap.Profile, !IsAcPower, AmdRyzenSmuManager.GetDefaultLimits(snap.Profile, !IsAcPower), "app:restore").ConfigureAwait(false);
-
-        if (CurrentFanMode != snap.FanMode)
-            await SetFanModeAsync(snap.FanMode).ConfigureAwait(false);
-
-        if (restoreRefresh)
-        {
-            if (snap.RefreshMode == RefreshMode.Fixed && snap.RefreshHz > 0)
-            {
-                SetRefreshFixed(snap.RefreshHz);
-            }
-            else if (_previewMode)
-            {
-                CurrentRefreshMode = snap.RefreshMode;
-                CurrentRefreshHz = snap.RefreshHz;
-            }
-            else
-            {
-                CurrentRefreshMode = snap.RefreshMode;
-                DisplayManager.Apply(IsAcPower);
-                CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
-            }
-        }
-
-        if (LcdOverdriveSupported && LcdOverdriveEnabled != snap.LcdOverdriveEnabled)
-            SetLcdOverdrive(snap.LcdOverdriveEnabled);
-
-        if (DtsAvailable && !string.Equals(CurrentDtsPreset, snap.CurrentDtsPreset, StringComparison.OrdinalIgnoreCase))
-            await SetDtsPresetAsync(snap.CurrentDtsPreset).ConfigureAwait(false);
-
-        if (WinKeyLocked != snap.WinKeyLocked)
-            SetWinKeyLock(snap.WinKeyLocked, showOsd: false);
+        var res = await AmdRyzenSmuManager.ApplyAsync(CurrentProfile, !IsAcPower, smu, trigger).ConfigureAwait(false);
+        return res.Ok;
     }
 
-    private void OnWatchedProcessesChanged()
+    async Task IAppProfileHost.RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile profile)
     {
-        if (IsDisposed || _cts.IsCancellationRequested) return;
-
-        _ = Task.Run(async () =>
-        {
-            // Strict lock ordering: ALWAYS _appProfileGate -> _powerGate
-            try
-            {
-                await _appProfileGate.WaitAsync(_stopToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-
-            try
-            {
-                var watcher = _processWatcher;
-                if (watcher == null || !AppProfileStore.Enabled) return;
-
-                var running = watcher.RunningNames();
-                var rules = AppProfileStore.Load().Where(r => r.Enabled).ToList();
-                var matched = rules.FirstOrDefault(r => running.Contains(r.MatchName));
-
-                if (matched != null)
-                {
-                    if (string.Equals(_activeAppRuleExe, matched.Executable, StringComparison.OrdinalIgnoreCase))
-                        return;
-
-                    if (_activeAppRuleExe == null)
-                    {
-                        _preAppSnapshot = CapturePreRuleSnapshot();
-                        _appRuleTouchedRefresh = false;
-                        _appRuleAppliedSmu = false;
-                    }
-
-                    _activeAppRuleExe = matched.Executable;
-                    SettingsManager.Save(AppProfileStore.ActiveKey, matched.DisplayName);
-                    Logger.Info($"AppProfiles: activating rule '{matched.DisplayName}' ({matched.Executable}).");
-
-                    if (!string.IsNullOrWhiteSpace(matched.SceneId))
-                    {
-                        var scene = SceneStore.Load().FirstOrDefault(s => s.Id == matched.SceneId);
-                        if (scene != null)
-                            await ApplySceneAsync(scene).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await SetPowerModeAsync(matched.Profile, showOsd: true, trigger: $"app:{matched.MatchName}").ConfigureAwait(false);
-                    }
-
-                    if (matched.RefreshHz > 0)
-                    {
-                        _appRuleTouchedRefresh = true;
-                        DisplayManager.ApplyTemporaryRefreshRate(matched.RefreshHz);
-                        CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
-                    }
-                    if (matched.LcdOverdrive.HasValue)
-                        SetLcdOverdrive(matched.LcdOverdrive.Value);
-                    if (matched.WinKeyLock)
-                        SetWinKeyLock(true, showOsd: false);
-                    if (!string.IsNullOrWhiteSpace(matched.AmdSmuPreset) && AmdRyzenSmuManager.TryGetPreset(matched.AmdSmuPreset, out var smu))
-                    {
-                        var smuRes = await AmdRyzenSmuManager.ApplyAsync(CurrentProfile, !IsAcPower, smu, $"app:{matched.MatchName}").ConfigureAwait(false);
-                        if (smuRes.Ok)
-                            _appRuleAppliedSmu = true;
-                    }
-
-                    StateChanged?.Invoke();
-                }
-                else if (_activeAppRuleExe != null)
-                {
-                    Logger.Info($"AppProfiles: restoring previous state after '{_activeAppRuleExe}' exited.");
-                    _activeAppRuleExe = null;
-                    SettingsManager.Delete(AppProfileStore.ActiveKey);
-
-                    var snap = _preAppSnapshot;
-                    _preAppSnapshot = null;
-                    bool restoreRefresh = _appRuleTouchedRefresh;
-                    _appRuleTouchedRefresh = false;
-                    bool restoreSmu = _appRuleAppliedSmu;
-                    _appRuleAppliedSmu = false;
-
-                    if (snap != null)
-                        await RestorePreRuleSnapshotAsync(snap, restoreRefresh, restoreSmu).ConfigureAwait(false);
-
-                    StateChanged?.Invoke();
-                }
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                Logger.Warn("AppProfiles: evaluation error.", ex);
-            }
-            finally
-            {
-                _appProfileGate.Release();
-            }
-        });
+        if (!_previewMode && IsAmdCpu && SettingsManager.Get("ManageAmdSmu", 0) != 1)
+            await AmdRyzenSmuManager.ApplyAsync(profile, !IsAcPower, AmdRyzenSmuManager.GetDefaultLimits(profile, !IsAcPower), "app:restore").ConfigureAwait(false);
     }
+
+    void IAppProfileHost.NotifyStateChanged() => StateChanged?.Invoke();
 
     private void OnSystemPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
@@ -1970,7 +1828,7 @@ public sealed class NHelperEngine : IDisposable
         }
         LoadSavedPreferences();
         RegisterHotkeys();
-        RestartAppProfileWatcher();
+        _appProfiles.RestartWatcher();
         StateChanged?.Invoke();
     }
 
@@ -2024,8 +1882,8 @@ public sealed class NHelperEngine : IDisposable
             FirmwareEvents.Stop();
             SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
             AppEvents.HotkeysChanged -= RegisterHotkeys;
-            AppEvents.AppProfilesChanged -= RestartAppProfileWatcher;
         }
+        _appProfiles.UnhookEvents();
         _antiCheat.Dispose();
 
         // 4. Restore Auto fans cleanly under _powerGate
@@ -2057,7 +1915,7 @@ public sealed class NHelperEngine : IDisposable
             try { CrashGuard.MarkCleanOnManualTrayExit(); } catch { }
         }
 
-        _processWatcher?.Dispose();
+        _appProfiles.Dispose();
         _micWatcher?.Dispose();
         _hotkeyManager?.Dispose();
         _nitroHook?.Dispose();
