@@ -197,6 +197,7 @@ public static class SettingsBackupManager
             AppEvents.RaiseAppProfilesChanged();
             AppEvents.RaiseAppearanceChanged();
             AppEvents.RaiseLanguageChanged();
+            AppEvents.RaiseSettingsImported();
 
             Logger.Info($"Settings backup: imported {applied} keys from '{path}'.");
             return new SettingsBackupResult(true, applied,

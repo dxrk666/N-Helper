@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Security;
 using System.Threading.Tasks;
 using Microsoft.Win32;
@@ -68,15 +69,19 @@ public class PreReleaseBugFixTests
         var disposedEngine = new NHelperEngine(previewMode: true);
         disposedEngine.Dispose();
         disposedEngine.Dispose();
+        Assert.True(disposedEngine.TryAcquireAndReleaseGatesAfterDispose());
         await disposedEngine.SetPowerModeAsync(PowerProfile.Balanced, showOsd: false);
         await disposedEngine.SetFanModeAsync(AppFanMode.Auto);
+        Assert.True(disposedEngine.TryAcquireAndReleaseGatesAfterDispose());
 
         var racingEngine = new NHelperEngine(previewMode: true);
         await Task.WhenAll(
             Task.Run(() => racingEngine.SetPowerModeAsync(PowerProfile.Quiet, showOsd: false)),
             Task.Run(() => racingEngine.SetFanModeAsync(AppFanMode.Auto)),
             Task.Run(() => racingEngine.Dispose()),
-            Task.Run(() => racingEngine.Dispose()));
+            Task.Run(() => racingEngine.Dispose()),
+            Task.Run(() => { _ = racingEngine.TryAcquireAndReleaseGatesAfterDispose(); }));
+        Assert.True(racingEngine.TryAcquireAndReleaseGatesAfterDispose());
     }
 
     [Theory]
@@ -129,26 +134,61 @@ public class PreReleaseBugFixTests
         Assert.Equal(expected, engine.FanRampPreset);
     }
 
-    [Fact]
-    public void AppPreRuleSnapshot_PreservesAllSevenFieldsWithRecordValueEquality()
+    [Theory]
+    [InlineData(RefreshMode.Auto, 165)]
+    [InlineData(RefreshMode.Fixed, 60)]
+    public async Task AppPreRuleSnapshot_CaptureAndRestore_RestoresAllSevenEngineFields(RefreshMode preRuleRefreshMode, int preRuleRefreshHz)
     {
-        var a = new AppPreRuleSnapshot(PowerProfile.Performance, AppFanMode.Custom, true, true, "APO4-Game3", RefreshMode.Fixed, 165);
-        var b = new AppPreRuleSnapshot(PowerProfile.Performance, AppFanMode.Custom, true, true, "APO4-Game3", RefreshMode.Fixed, 165);
+        using var regGuard = new RegistryValueGuard(NHelperEngine.FanModeKey);
+        using var engine = new NHelperEngine(previewMode: true);
 
-        Assert.Equal(PowerProfile.Performance, a.Profile);
-        Assert.Equal(AppFanMode.Custom, a.FanMode);
-        Assert.True(a.WinKeyLocked);
-        Assert.True(a.LcdOverdriveEnabled);
-        Assert.Equal("APO4-Game3", a.CurrentDtsPreset);
-        Assert.Equal(RefreshMode.Fixed, a.RefreshMode);
-        Assert.Equal(165, a.RefreshHz);
-        Assert.Equal(a, b);
-        foreach (var modified in new[]
-        {
-            a with { Profile = PowerProfile.Quiet }, a with { FanMode = AppFanMode.Auto },
-            a with { WinKeyLocked = false }, a with { LcdOverdriveEnabled = false },
-            a with { CurrentDtsPreset = "APO4-Automatic" }, a with { RefreshMode = RefreshMode.Auto }, a with { RefreshHz = 60 }
-        }) Assert.NotEqual(a, modified);
+        await engine.SetPowerModeAsync(PowerProfile.Performance, showOsd: false);
+        await engine.SetFanModeAsync(AppFanMode.Custom);
+        engine.SetWinKeyLock(true, showOsd: false);
+        engine.SetLcdOverdrive(true);
+        await engine.SetDtsPresetAsync("APO4-Game3");
+        if (preRuleRefreshMode == RefreshMode.Fixed)
+            engine.SetRefreshFixed(preRuleRefreshHz);
+        else
+            engine.SetRefreshAuto();
+
+        var snap = engine.CapturePreRuleSnapshot();
+        Assert.Equal(PowerProfile.Performance, snap.Profile);
+        Assert.Equal(AppFanMode.Custom, snap.FanMode);
+        Assert.True(snap.WinKeyLocked);
+        Assert.True(snap.LcdOverdriveEnabled);
+        Assert.Equal("APO4-Game3", snap.CurrentDtsPreset);
+        Assert.Equal(preRuleRefreshMode, snap.RefreshMode);
+        Assert.Equal(preRuleRefreshHz, snap.RefreshHz);
+
+        // Mutate every tracked field (simulating an active per-app rule)
+        await engine.SetPowerModeAsync(PowerProfile.Quiet, showOsd: false);
+        await engine.SetFanModeAsync(AppFanMode.Auto);
+        engine.SetWinKeyLock(false, showOsd: false);
+        engine.SetLcdOverdrive(false);
+        await engine.SetDtsPresetAsync("APO4-Automatic");
+        if (preRuleRefreshMode == RefreshMode.Fixed)
+            engine.SetRefreshAuto();
+        else
+            engine.SetRefreshFixed(60);
+
+        Assert.Equal(PowerProfile.Quiet, engine.CurrentProfile);
+        Assert.Equal(AppFanMode.Auto, engine.CurrentFanMode);
+        Assert.False(engine.WinKeyLocked);
+        Assert.False(engine.LcdOverdriveEnabled);
+        Assert.Equal("APO4-Automatic", engine.CurrentDtsPreset);
+        Assert.NotEqual(preRuleRefreshMode, engine.CurrentRefreshMode);
+        Assert.NotEqual(preRuleRefreshHz, engine.CurrentRefreshHz);
+
+        await engine.RestorePreRuleSnapshotAsync(snap, restoreRefresh: true, restoreSmu: false);
+
+        Assert.Equal(PowerProfile.Performance, engine.CurrentProfile);
+        Assert.Equal(AppFanMode.Custom, engine.CurrentFanMode);
+        Assert.True(engine.WinKeyLocked);
+        Assert.True(engine.LcdOverdriveEnabled);
+        Assert.Equal("APO4-Game3", engine.CurrentDtsPreset);
+        Assert.Equal(preRuleRefreshMode, engine.CurrentRefreshMode);
+        Assert.Equal(preRuleRefreshHz, engine.CurrentRefreshHz);
     }
 
     [Theory]
@@ -196,17 +236,69 @@ public class PreReleaseBugFixTests
     [Fact]
     public void PawnIo_AntiCheatPausedCache_OverridesWithoutWritingRegistryAndResetsCleanly()
     {
+        PawnIo.ReloadAntiCheatPausedCache();
+        bool baseline = PawnIo.IsAntiCheatPaused;
+        int regBefore = SettingsManager.Get(PawnIo.AntiCheatPausedKey, -999);
         try
         {
-            PawnIo.SetAntiCheatPausedCache(true);
-            Assert.True(PawnIo.IsAntiCheatPaused);
-            PawnIo.SetAntiCheatPausedCache(false);
-            Assert.False(PawnIo.IsAntiCheatPaused);
-            PawnIo.SetAntiCheatPausedCache(null);
-            PawnIo.SetAntiCheatPausedCache(true);
-            Assert.True(PawnIo.IsAntiCheatPaused);
+            PawnIo.SetAntiCheatPausedCache(!baseline);
+            Assert.Equal(!baseline, PawnIo.IsAntiCheatPaused);
+            Assert.Equal(regBefore, SettingsManager.Get(PawnIo.AntiCheatPausedKey, -999));
+
+            AppEvents.RaiseSettingsImported();
+            Assert.Equal(baseline, PawnIo.IsAntiCheatPaused);
+            Assert.Equal(regBefore, SettingsManager.Get(PawnIo.AntiCheatPausedKey, -999));
         }
         finally { PawnIo.ReloadAntiCheatPausedCache(); }
+    }
+
+    [Fact]
+    public async Task SettingsImported_InvalidatesEngineFanCurveCache()
+    {
+        const string key = "CpuCurve_Balanced";
+        const string gpuKey = "GpuCurve_Balanced";
+        using var regGuard = new RegistryValueGuard(key, gpuKey);
+        using var engine = new NHelperEngine(previewMode: true);
+
+        var customCurve = new List<FanPoint> { new(30, 99), new(100, 99) };
+        await engine.SaveAndApplyCurvesAsync(PowerProfile.Balanced, customCurve, customCurve, activateCustom: false);
+        Assert.Equal(customCurve, engine.GetCpuCurve(PowerProfile.Balanced));
+
+        var importedCurve = new List<FanPoint> { new(30, 35), new(60, 65), new(100, 100) };
+        bool registryWritable = SettingsManager.TrySave(key, FanCurveHelper.SerializeCurve(importedCurve));
+        var expectedAfterReload = registryWritable
+            ? importedCurve
+            : FanCurveHelper.LoadCurveFromRegistry(key, FanCurveHelper.GetDefaultCpuCurve(PowerProfile.Balanced));
+
+        Assert.NotEqual(customCurve, expectedAfterReload);
+        // Before SettingsImported fires, engine still serves the stale cached curve
+        Assert.Equal(customCurve, engine.GetCpuCurve(PowerProfile.Balanced));
+
+        AppEvents.RaiseSettingsImported();
+        Assert.Equal(expectedAfterReload, engine.GetCpuCurve(PowerProfile.Balanced));
+
+        // Also verify SettingsBackupManager.ImportFromFile fires SettingsImported and invalidates the cache
+        await engine.SaveAndApplyCurvesAsync(PowerProfile.Balanced, customCurve, customCurve, activateCustom: false);
+        Assert.Equal(customCurve, engine.GetCpuCurve(PowerProfile.Balanced));
+
+        var backupCurve = new List<FanPoint> { new(30, 45), new(60, 75), new(100, 100) };
+        var backupJson = SettingsBackupManager.SerializeBackup(new Dictionary<string, object?>
+        {
+            [key] = FanCurveHelper.SerializeCurve(backupCurve)
+        });
+        var tempPath = Path.Combine(Path.GetTempPath(), $"nhelper-import-test-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(tempPath, backupJson);
+            var result = SettingsBackupManager.ImportFromFile(tempPath);
+            Assert.True(result.Ok);
+            var expectedAfterBackup = registryWritable ? backupCurve : expectedAfterReload;
+            Assert.Equal(expectedAfterBackup, engine.GetCpuCurve(PowerProfile.Balanced));
+        }
+        finally
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
     }
 
     [Fact]

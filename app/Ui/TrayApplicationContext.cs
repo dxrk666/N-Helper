@@ -40,7 +40,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private RegisteredWaitHandle? _showWaitReg;
     private readonly Control _uiMarshal;
     private readonly Font _menuBoldFont = new("Segoe UI", 9f, FontStyle.Bold);
-    private bool _exiting;
+    private volatile bool _exiting;
 
     public TrayApplicationContext(NHelperEngine engine)
     {
