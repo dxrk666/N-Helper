@@ -1,0 +1,510 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using NHelper.Diagnostics;
+using NHelper.Enums;
+
+namespace NHelper.Managers.Acer;
+
+internal sealed class AcerKeyboardBacklightService
+{
+    /// <summary>What the five-step backlight offers on a machine that has every step.</summary>
+    public static readonly int[] DefaultKeyboardBrightnessLevels = [0, 25, 50, 75, 100];
+
+    private const ulong KeyboardAutoOffFlags = 0x00080002;
+
+    private readonly IAcerWmiTransport _transport;
+    private readonly Action<int> _sleep;
+    private readonly Func<int>? _hotkeyProvider;
+    private readonly object _flashGate = new();
+
+    private IReadOnlyList<int> _keyboardBrightnessLevels = DefaultKeyboardBrightnessLevels;
+    private bool _keyboardBrightnessLevelsProbed;
+
+    /// <summary>
+    /// The second byte of the command. Acer keeps it in the registry and both machines tested use
+    /// 132; the constant is the fallback when the key is absent.
+    /// </summary>
+    private int? _autoOffHotkeyCache;
+
+    /// <summary>
+    /// The timeout the firmware reports, cached for a few seconds. Every brightness write carries it,
+    /// so reading it per write doubled the ACPI traffic of the sync effect; a short lifetime keeps a
+    /// value changed elsewhere (the OEM tool) from being written back for long.
+    /// </summary>
+    private (int Seconds, DateTime ReadAt)? _backlightTimeoutCache;
+
+    public AcerKeyboardBacklightService(
+        IAcerWmiTransport transport,
+        Action<int>? sleep = null,
+        Func<int>? hotkeyProvider = null)
+    {
+        _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+        _sleep = sleep ?? Thread.Sleep;
+        _hotkeyProvider = hotkeyProvider;
+    }
+
+    /// <summary>
+    /// The steps this keyboard actually keeps. Not every five-step model has five: henry's ANV15-41
+    /// takes off, 50 and 100 and refuses 25 and 75, which made the box offer values that silently
+    /// did nothing and made sound sync write levels the firmware rejected.
+    /// </summary>
+    public IReadOnlyList<int> KeyboardBrightnessLevels => _keyboardBrightnessLevels;
+
+    /// <summary>
+    /// True when this keyboard keeps fewer than five steps; the Fn key already covers that reduced
+    /// set, so N-Helper offers no brightness control there.
+    /// </summary>
+    public bool KeyboardBrightnessStepsReduced =>
+        _keyboardBrightnessLevels.Count < DefaultKeyboardBrightnessLevels.Length;
+
+    /// <summary>
+    /// Whether the last probe found no level the firmware reports back. A write is still accepted, so
+    /// this is the only signal that the control may do nothing on this model.
+    /// </summary>
+    public bool BacklightLevelsUnverified { get; private set; }
+
+    /// <summary>
+    /// Whether the firmware answers the same level whatever is written (gaurav's ANV15-41 answers
+    /// 0), so its read-back cannot be trusted as the current level. Set by the step sweep.
+    /// </summary>
+    public bool BacklightLevelReadbackBlind { get; private set; }
+
+    /// <summary>The nearest level the firmware keeps; anything else is discarded or coerced.</summary>
+    public int NearestKeyboardBrightness(int percent) =>
+        KeyboardBrightnessLevels.MinBy(level => Math.Abs(level - percent));
+
+    /// <summary>
+    /// Selects an adjacent valid brightness step to write before the target level when nudging a
+    /// firmware whose cached WMI level drifted out of sync with the EC. Prefers stepping down to
+    /// avoid an upward flash; falls back to the closest distinct step (preferring lower on ties).
+    /// </summary>
+    internal static int? PickNudgeBrightnessLevel(int targetLevel, IReadOnlyList<int> levels)
+    {
+        if (levels is null || levels.Count < 2) return null;
+
+        var index = -1;
+        for (var i = 0; i < levels.Count; i++)
+        {
+            if (levels[i] == targetLevel)
+            {
+                index = i;
+                break;
+            }
+        }
+
+        if (index > 0 && levels[index - 1] != targetLevel)
+            return levels[index - 1];
+
+        int? closest = null;
+        var bestDistance = long.MaxValue;
+        for (var i = 0; i < levels.Count; i++)
+        {
+            var candidate = levels[i];
+            if (candidate == targetLevel) continue;
+
+            var distance = Math.Abs((long)candidate - targetLevel);
+            if (distance < bestDistance || (distance == bestDistance && candidate < closest!.Value))
+            {
+                closest = candidate;
+                bestDistance = distance;
+            }
+        }
+
+        return closest;
+    }
+
+    /// <summary>
+    /// The values the OEM software sends for each mode's flash.
+    ///
+    /// They are not displayed literally: the controller looks them up in a fixed palette. Verified
+    /// on hardware — FF FF FF flashes white, 00 AE C7 orange, 2E 09 C7 red, C7 00 FF violet and
+    /// 10 DC 00 green, while a colour that is not an entry (pure red, pure blue, pure green) falls
+    /// back to orange. Sending our own colour therefore cannot work; these five can.
+    /// </summary>
+    internal static KeyboardColor ModeColor(PowerProfile profile) => profile switch
+    {
+        // Eco's palette selector, read from NitroSense's OPMODE profile after switching to Eco on
+        // battery: LightingProfile.ini color=0x00DC10 (COLORREF) -> wire RGB 10 DC 00, green.
+        PowerProfile.Eco => new KeyboardColor(0x10, 0xDC, 0x00),
+        PowerProfile.Quiet => new KeyboardColor(0xFF, 0xFF, 0xFF),
+        PowerProfile.Balanced => new KeyboardColor(0x00, 0xAE, 0xC7),
+        PowerProfile.Performance => new KeyboardColor(0x2E, 0x09, 0xC7),
+        PowerProfile.Turbo => new KeyboardColor(0xC7, 0x00, 0xFF),
+        _ => new KeyboardColor(0xFF, 0xFF, 0xFF)
+    };
+
+    /// <summary>
+    /// Reads the levels learned on a previous run. Cheap and write-free, so the tray can call it
+    /// before starting the beat effect without touching the backlight.
+    /// </summary>
+    public IReadOnlyList<int> LoadKeyboardBrightnessLevels()
+    {
+        if (_keyboardBrightnessLevelsProbed) return _keyboardBrightnessLevels;
+
+        // The dashboard runs the sweep and saves the result; the tray only reads it. Carry the
+        // "the firmware does not report the level" verdict across processes too, or the tray keeps
+        // treating a blind read-back as a refusal.
+        BacklightLevelReadbackBlind = SettingsManager.Get("KbBrightnessReadBlind", 0) == 1;
+
+        var saved = SettingsManager.Get("KbBrightnessLevels", "");
+        var parsed = saved.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(part => int.TryParse(part, out var value) ? value : -1)
+            .Where(value => value is >= 0 and <= 100)
+            .Distinct()
+            .OrderBy(value => value)
+            .ToArray();
+
+        if (parsed.Length >= 2)
+        {
+            _keyboardBrightnessLevels = parsed;
+            _keyboardBrightnessLevelsProbed = true;
+        }
+
+        return _keyboardBrightnessLevels;
+    }
+
+    /// <summary>
+    /// Writes each candidate step once and keeps the ones the firmware reads back, then restores the
+    /// level it started on. One-time sweep: the result is saved, so the backlight only cycles on the
+    /// first run after an update. Returns the levels in use; the default list when nothing answers,
+    /// so a model where writes are refused keeps offering the full range instead of nothing.
+    /// </summary>
+    public IReadOnlyList<int> ProbeKeyboardBrightnessLevels()
+    {
+        LoadKeyboardBrightnessLevels();
+        if (_keyboardBrightnessLevelsProbed)
+            return _keyboardBrightnessLevels;
+
+        var original = GetWmiKeyboardBacklight()?.Brightness;
+        var accepted = new List<int>();
+        var reported = new List<int>();
+        var written = new List<int>();
+        var raw = new List<string>();
+        var writes = 0;
+        var hotkey = KeyboardAutoOffHotkey();
+        var readInput = (uint)((hotkey << 8) | 0x80001);
+
+        foreach (var candidate in DefaultKeyboardBrightnessLevels)
+        {
+            var level = NearestKeyboardBrightness(candidate);
+            written.Add(level);
+
+            if (!SetWmiKeyboardBrightness(level, verify: false))
+            {
+                reported.Add(-1);
+                continue;
+            }
+
+            writes++;
+            if (!_transport.TryReadActionFunction(readInput, out var answer))
+            {
+                reported.Add(-1);
+                raw.Add("none");
+                continue;
+            }
+
+            var seen = (int)((answer >> 32) & 0xFF);
+            reported.Add(seen);
+            raw.Add($"0x{answer:X16}");
+            if (seen == level) accepted.Add(level);
+        }
+
+        // A firmware that answers the same level for every write cannot confirm a step: the
+        // read-back is blind rather than the steps being refused (gaurav's ANV15-41 answers 0
+        // whatever is written). Fall back to the steps the model was measured to keep.
+        var tracked = reported.Where(value => value >= 0).Distinct().Count() > 1;
+        var blind = writes > 0 && !tracked && accepted.Count < 2;
+        BacklightLevelReadbackBlind = blind;
+        SettingsManager.Save("KbBrightnessReadBlind", blind ? 1 : 0);
+
+        // A blind read-back is the one case where a working write cannot be confirmed, so record
+        // what the firmware actually answered and what was sent. One line per sweep.
+        Logger.Info($"Keyboard: brightness sweep wrote [{string.Join(", ", written)}], " +
+                    $"read back [{string.Join(", ", reported.Select(value => value < 0 ? "none" : value + "%"))}], " +
+                    $"raw [{string.Join(", ", raw)}], hotkey 0x{hotkey:X2}, " +
+                    $"timeout {CachedBacklightTimeout()} s, {writes}/{written.Count} writes answered.");
+
+        var levels = accepted;
+        if (accepted.Count < 2)
+        {
+            var known = AcerModelProfile.For(SystemInfoManager.GetSystemModel()).KeyboardBrightnessLevels;
+            if (blind && known is { Length: >= 2 })
+                levels = [.. known];
+            else
+                BacklightLevelsUnverified = true;
+        }
+
+        // With a blind read-back the original level is unknown, and restoring "0" leaves a lit
+        // keyboard dark after a sweep that was only meant to learn its steps.
+        if (original is { } restore)
+            SetWmiKeyboardBrightness(tracked ? restore : DefaultKeyboardBrightnessLevels[^1], verify: false);
+
+        // One sweep per process even when it finds nothing, so a refused model is not swept again
+        // every time the dashboard opens.
+        _keyboardBrightnessLevelsProbed = true;
+
+        if (levels.Count >= 2)
+        {
+            _keyboardBrightnessLevels = levels;
+            SettingsManager.Save("KbBrightnessLevels", string.Join(",", levels));
+            Logger.Info($"Keyboard: brightness steps are [{string.Join(", ", levels)}]" +
+                        (tracked ? "." : " (from the model; the firmware does not report the level)."));
+        }
+
+        return _keyboardBrightnessLevels;
+    }
+
+    /// <summary>The first path that answers, in the order N-Helper prefers.</summary>
+    public AcerWmiManager.KeyboardBacklightPath GetKeyboardBacklightPath() =>
+        GetKeyboardBacklightTimeout() is not null ? AcerWmiManager.KeyboardBacklightPath.EcHid
+        : GetWmiKeyboardBacklight() is not null ? AcerWmiManager.KeyboardBacklightPath.Wmi
+        : AcerWmiManager.KeyboardBacklightPath.None;
+
+    /// <summary>
+    /// The keyboard backlight's brightness and auto-off (seconds, 0 = never), or null when this
+    /// model has no EC HID interface.
+    /// </summary>
+    public (int Brightness, int TimeoutSeconds)? GetKeyboardBacklightTimeout()
+    {
+        try
+        {
+            using var hid = AcerEcHid.Open();
+            return hid?.ReadBacklightTimeout();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("EC HID: could not read the keyboard backlight timeout.", ex);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Sets the keyboard backlight auto-off, in seconds (0 = never). The write carries brightness
+    /// too, so the controller's current level is read and preserved unless the caller supplies one.
+    /// </summary>
+    public bool SetKeyboardBacklightTimeout(int timeoutSeconds, int? brightness = null)
+    {
+        try
+        {
+            using var hid = AcerEcHid.Open();
+            if (hid == null) return false;
+
+            return brightness is { } level
+                ? hid.WriteBacklightTimeout(level, timeoutSeconds)
+                : hid.SetBacklightTimeout(timeoutSeconds);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("EC HID: could not set the keyboard backlight timeout.", ex);
+            AcerCapabilitiesProvider.Invalidate();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The keyboard backlight auto-off as the firmware holds it: true when it turns the backlight off
+    /// after 30 seconds, false when it never does, null when this model does not answer.
+    ///
+    /// Acer's agent reads it with <c>GetFunction((hotkey &lt;&lt; 8) | 0x80001)</c> and treats byte 5 as
+    /// the timeout in seconds. Verified against an ANV15-41: 0x1E with the switch on, 0 with it off.
+    /// </summary>
+    public bool? GetKeyboardAutoOff()
+    {
+        var hotkey = KeyboardAutoOffHotkey();
+        if (!_transport.TryReadActionFunction((uint)((hotkey << 8) | 0x80001), out var raw))
+            return null;
+
+        return ((raw >> 40) & 0xFF) == 0x1E;
+    }
+
+    /// <summary>
+    /// Enables or disables the 30-second keyboard backlight auto-off. The write carries the brightness
+    /// as well, so the level in use is preserved instead of resetting the keyboard to full.
+    /// </summary>
+    public bool SetKeyboardAutoOff(bool enabled, int? brightness = null)
+    {
+        var hotkey = KeyboardAutoOffHotkey();
+        var level = NearestKeyboardBrightness(brightness ?? GetWmiKeyboardBacklight()?.Brightness ?? 100);
+        var seconds = enabled ? 30 : 0;
+
+        var value = ((ulong)level << 32) | ((ulong)hotkey << 8) | ((ulong)seconds << 40)
+                    | KeyboardAutoOffFlags;
+
+        if (!_transport.TryWriteActionFunction(value)) return false;
+
+        return GetKeyboardAutoOff() == enabled;
+    }
+
+    /// <summary>
+    /// The brightness and timeout <c>APGeAction</c> keeps (byte 4 and byte 5 of the answer), or null
+    /// when this model does not answer. Powers the WMI-only models (ANV15-41 and similar).
+    /// </summary>
+    public (int Brightness, int TimeoutSeconds)? GetWmiKeyboardBacklight()
+    {
+        var hotkey = KeyboardAutoOffHotkey();
+        if (!_transport.TryReadActionFunction((uint)((hotkey << 8) | 0x80001), out var raw))
+            return null;
+
+        return ((int)((raw >> 32) & 0xFF), (int)((raw >> 40) & 0xFF));
+    }
+
+    /// <summary>
+    /// Sets the brightness through <c>APGeAction</c>, keeping the timeout it reports, and verifies the
+    /// level by reading it back. When <paramref name="forceNudge"/> is true, writes an adjacent step
+    /// first so firmware whose WMI cache drifted from the EC still applies <paramref name="brightness"/>.
+    /// </summary>
+    public bool SetWmiKeyboardBrightness(int brightness, bool verify = true, bool forceNudge = false)
+    {
+        var hotkey = KeyboardAutoOffHotkey();
+        var level = NearestKeyboardBrightness(brightness);
+        if (forceNudge) _backlightTimeoutCache = null;
+        var timeout = CachedBacklightTimeout();
+
+        if (forceNudge)
+        {
+            var nudge = PickNudgeBrightnessLevel(level, KeyboardBrightnessLevels);
+            if (nudge.HasValue)
+            {
+                if (_transport.TryWriteActionFunction(BuildKeyboardBacklightCommand(nudge.Value, hotkey, timeout)))
+                {
+                    Logger.Info($"WMI: nudged keyboard backlight via {nudge.Value}% before setting {level}%.");
+                    _sleep(60);
+                }
+                else
+                {
+                    _backlightTimeoutCache = null;
+                    Logger.Warn($"WMI: keyboard backlight nudge write ({nudge.Value}%) failed.");
+                }
+            }
+        }
+
+        var value = BuildKeyboardBacklightCommand(level, hotkey, timeout);
+
+        if (!_transport.TryWriteActionFunction(value))
+        {
+            _backlightTimeoutCache = null;
+            return false;
+        }
+
+        // The read-back is a third ACPI round-trip. Callers driving an animation at several levels
+        // per second can skip it; a level the firmware refused is corrected by the next step. A
+        // firmware whose read-back never tracks the write (it answers 0 for everything) cannot
+        // confirm anything either, so it is skipped rather than reported as a refusal.
+        if (!verify || BacklightLevelReadbackBlind) return true;
+
+        var after = GetWmiKeyboardBacklight();
+        if (after is { } report && report.Brightness == level) return true;
+
+        // Say which way it failed: a firmware that accepts the write but reports a different level is
+        // a different problem from one that refuses the call outright.
+        Logger.Warn($"WMI: the backlight was set to {level}% but reads back " +
+                    $"{(after is { } seen ? $"{seen.Brightness}%" : "nothing")}.");
+        return false;
+    }
+
+    /// <summary>
+    /// Sets the keyboard brightness on whichever path this model has: the EC HID interface first,
+    /// then <c>APGeAction</c>. The level is snapped to what the firmware keeps.
+    /// </summary>
+    public bool SetKeyboardBrightness(int brightness, bool verify = true, bool forceNudge = false)
+    {
+        var level = NearestKeyboardBrightness(brightness);
+
+        try
+        {
+            using var hid = AcerEcHid.Open();
+            if (hid != null)
+            {
+                // The write carries the timeout too, so keep the one the controller reports.
+                var timeout = hid.ReadBacklightTimeout()?.TimeoutSeconds ?? 0;
+                if (hid.WriteBacklightTimeout(level, timeout)) return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Keyboard: could not set the brightness over the EC HID.", ex);
+            AcerCapabilitiesProvider.Invalidate();
+        }
+
+        return SetWmiKeyboardBrightness(level, verify, forceNudge);
+    }
+
+    /// <summary>
+    /// The controller's own mode-change acknowledgment: it blinks the keyboard and, through the
+    /// firmware, brings the power/mode key and the cover logo with it. That is the shape the OEM
+    /// software has.
+    ///
+    /// Its colour comes from a fixed palette selected by the colour bytes, not from the bytes
+    /// themselves (see <see cref="ModeColor"/>). With the right values the blink is white, orange,
+    /// red, violet and green exactly as NitroSense shows it, including the mode key.
+    /// </summary>
+    public void FlashForMode(PowerProfile profile)
+    {
+        if (!AcerKeyboard.IsAvailable()) return;
+
+        // Keep the software sync off the LEDs while the controller plays the acknowledgement.
+        LightingSync.Pause(1500);
+
+        lock (_flashGate)
+        {
+            try
+            {
+                if (AcerKeyboard.Blink(ModeColor(profile)))
+                    Logger.Info($"Keyboard: mode-change flash for {profile} sent.");
+                else
+                    Logger.Warn($"Keyboard: the mode-change flash was refused for {profile}.");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Keyboard: the mode-change flash for {profile} failed.", ex);
+            }
+        }
+    }
+
+    private static ulong BuildKeyboardBacklightCommand(int level, int hotkey, int timeoutSeconds) =>
+        ((ulong)level << 32) | ((ulong)hotkey << 8) | ((ulong)timeoutSeconds << 40) | KeyboardAutoOffFlags;
+
+    private int KeyboardAutoOffHotkey()
+    {
+        // Read once: sound sync calls this on every brightness step, and opening the registry key
+        // per step was pure overhead next to the ACPI work it was feeding.
+        if (_autoOffHotkeyCache is { } cached) return cached;
+
+        if (_hotkeyProvider != null)
+        {
+            var provided = _hotkeyProvider();
+            _autoOffHotkeyCache = provided;
+            return provided;
+        }
+
+        var hotkey = 132;
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\OEM\AcerAgentService");
+
+            if (key?.GetValue("BK_Hotkey_Number") is int value && value > 0 && value <= 0xFF)
+                hotkey = value;
+        }
+        catch
+        {
+            // Not fatal: the default is what both machines report.
+        }
+
+        _autoOffHotkeyCache = hotkey;
+        return hotkey;
+    }
+
+    private int CachedBacklightTimeout()
+    {
+        var now = DateTime.UtcNow;
+        if (_backlightTimeoutCache is { } cached && (now - cached.ReadAt).TotalSeconds < 10)
+            return cached.Seconds;
+
+        var seconds = GetWmiKeyboardBacklight()?.TimeoutSeconds ?? 0;
+        _backlightTimeoutCache = (seconds, now);
+        return seconds;
+    }
+}
