@@ -16,36 +16,6 @@ using NHelper.Ui;
 
 namespace NHelper.Engine;
 
-public sealed record NTelemetrySnapshot(
-    int CpuTempC,
-    double? CpuWatts,
-    int? CpuClockMhz,
-    int CpuRpm,
-    int GpuTempC,
-    int GpuRpm,
-    bool GpuSleepingD3,
-    double? GpuWatts,
-    int? GpuLoadPct,
-    int? GpuClockMhz,
-    int? IgpuLoadPct,
-    int BatteryPct,
-    bool IsAcPower,
-    bool IsCharging,
-    double? BatteryRateW,
-    PawnIoDriverState PawnState,
-    string? ActiveAppProfileName,
-    bool CalibrationRunning,
-    string? CalibrationStatusText,
-    double? CpuVcoreV = null,
-    double? PmStapmW = null,
-    double? PmSlowW = null,
-    double? PmFastW = null,
-    int? IgpuVramUsedMb = null,
-    int? IntelPl1W = null,
-    int? IntelPl2W = null,
-    int? IntelAskPl1W = null,
-    int? IntelAskPl2W = null);
-
 /// <summary>
 /// Unified single-process engine coordinating Acer WMI/EC HID, AMD Ryzen SMU &amp; Intel MSR/MCHBAR
 /// via PawnIO, NVIDIA dGPU (with strict D3 sleep respect), Display/MUX/Advanced Optimus,
@@ -53,7 +23,7 @@ public sealed record NTelemetrySnapshot(
 /// Per-App Profiles, Scenes, Auto Anti-Cheat, and CrashGuard across Acer Nitro &amp; Predator laptops.
 /// Lock ordering invariant: always acquire _appProfileGate BEFORE _powerGate.
 /// </summary>
-public sealed class NHelperEngine : IAppProfileHost, IDisposable
+public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
 {
     public const string NitroKeyActionKey = "NitroKeyAction"; // "open" | "cycle" | "off"
     public const string OsdToastsEnabledKey = "OsdToastsEnabled";
@@ -100,9 +70,7 @@ public sealed class NHelperEngine : IAppProfileHost, IDisposable
     private CancellationTokenSource? _lightingReapplyCts;
     private PowerProfile? _lastBlinkedMode;
 
-    private System.Threading.Timer? _pollTimer;
-    private int _pollRunning;
-    private int _tickCount;
+    private readonly TelemetryPoller _telemetryPoller;
     private int _disposed;
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
@@ -121,6 +89,7 @@ public sealed class NHelperEngine : IAppProfileHost, IDisposable
         _previewProfile = previewProfile;
         _appProfiles = new AppProfileCoordinator(this, _stopToken);
         _antiCheat = new AntiCheatCoordinator(_stopToken, () => StateChanged?.Invoke());
+        _telemetryPoller = new TelemetryPoller(this, _stopToken);
         AppEvents.SettingsImported += OnSettingsImported;
 
         if (previewMode)
@@ -356,7 +325,7 @@ public sealed class NHelperEngine : IAppProfileHost, IDisposable
         _ = Task.Run(ApplyStartupHardwareAsync);
 
         // Start 1.5s telemetry + curve + anti-cheat loop
-        _pollTimer = new System.Threading.Timer(OnPollTick, null, 600, 1500);
+        _telemetryPoller.Start();
         StateChanged?.Invoke();
     }
 
@@ -1252,199 +1221,20 @@ public sealed class NHelperEngine : IAppProfileHost, IDisposable
             StatusOsdRequested?.Invoke(scene.Name, scene.Summary);
     }
 
-    private void OnPollTick(object? _)
+    string? ITelemetryHost.ActiveAppProfileName => _appProfiles.ActiveAppRuleExe;
+
+    void ITelemetryHost.UpdateAcPower(bool isAcPower) => IsAcPower = isAcPower;
+
+    Task ITelemetryHost.HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken) =>
+        HandleTelemetrySnapshotAsync(snapshot, cancellationToken);
+
+    private async Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken ct)
     {
-        if (IsDisposed || _cts.IsCancellationRequested) return;
-        if (Interlocked.Exchange(ref _pollRunning, 1) == 1) return;
+        if (IsDisposed || ct.IsCancellationRequested) return;
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await PollHardwareOnceAsync().ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                Logger.Warn("Engine: telemetry tick error.", ex);
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _pollRunning, 0);
-            }
-        });
-    }
+        Telemetry = snapshot;
 
-    private async Task PollHardwareOnceAsync()
-    {
-        int tick = Interlocked.Increment(ref _tickCount);
-
-        var power = SystemInformation.PowerStatus;
-        bool acNow = power.PowerLineStatus == PowerLineStatus.Online;
-        int batPct = Math.Clamp((int)Math.Round(power.BatteryLifePercent * 100f), 0, 100);
-        bool charging = (power.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
-        IsAcPower = acNow;
-
-        var ec = AcerWmiManager.GetSystemTelemetry();
-
-        int cpuTempOut = ec.CpuTemp;
-        double? cpuWatts = null;
-        int? cpuClockMhz = null;
-
-        if (IsAmdCpu)
-        {
-            var cpu = AmdCpuTelemetry.ReadSample(ec.CpuTemp);
-            if (cpu.TempC > 0) cpuTempOut = (int)Math.Round(cpu.TempC);
-            cpuWatts = cpu.PowerWatts;
-            cpuClockMhz = cpu.ClockMhz;
-        }
-        else if (CpuClock.TryRead(out var mhz) && mhz > 100)
-        {
-            cpuClockMhz = (int)Math.Round(mhz);
-        }
-
-        bool gpuSleeping = _gpuManager == null || !_gpuManager.IsGpuAwake;
-        double? gpuW = null;
-        int? gpuLoad = null;
-        int? gpuClk = null;
-        int gpuTemp = ec.GpuTemp;
-
-        if (HasNvidiaGpu && !gpuSleeping && _gpuManager != null)
-        {
-            var nvml = await _gpuManager.GetNvmlTelemetryAsync(_stopToken).ConfigureAwait(false);
-            if (!nvml.HasData && _gpuManager.IsGpuSleeping)
-            {
-                gpuSleeping = true;
-            }
-            else if (nvml.HasData)
-            {
-                if (nvml.CoreTemp > 0) gpuTemp = nvml.CoreTemp;
-                if (nvml.PowerDrawW > 0.2) gpuW = nvml.PowerDrawW;
-                if (nvml.GpuLoad >= 0) gpuLoad = nvml.GpuLoad;
-                if (nvml.CurrentCoreClock > 0) gpuClk = nvml.CurrentCoreClock;
-            }
-        }
-
-        int? igpuLoad = null;
-        if (IsAmdCpu && gpuSleeping)
-        {
-            var igpu = AmdIgpuTelemetry.ReadSample();
-            igpuLoad = igpu?.LoadPercent;
-        }
-
-        double? vcoreV = Telemetry.CpuVcoreV;
-        double? pmStapmW = Telemetry.PmStapmW;
-        double? pmSlowW = Telemetry.PmSlowW;
-        double? pmFastW = Telemetry.PmFastW;
-        int? igpuVramMb = Telemetry.IgpuVramUsedMb;
-        int? intelPl1W = Telemetry.IntelPl1W;
-        int? intelPl2W = Telemetry.IntelPl2W;
-        int? intelAskPl1W = Telemetry.IntelAskPl1W;
-        int? intelAskPl2W = Telemetry.IntelAskPl2W;
-
-        if (tick % 2 == 1)
-        {
-            if (IsAmdCpu)
-            {
-                try
-                {
-                    var ext = AmdCpuTelemetry.ReadExtendedTelemetry();
-                    vcoreV = ext.CoreVoltageV;
-                    pmStapmW = ext.StapmLimitW;
-                    pmSlowW = ext.SlowLimitW;
-                    pmFastW = ext.FastLimitW;
-                    if (ext.Igpu is { } ig)
-                    {
-                        igpuLoad ??= ig.LoadPercent;
-                        igpuVramMb = ig.VramUsedMb;
-                    }
-                }
-                catch { }
-            }
-            else if (IsIntelCpu)
-            {
-                try
-                {
-                    var reg = CpuPowerLimits.ReadRegister();
-                    var fw = CpuPowerLimits.ReadFirmware();
-                    intelPl1W = reg is { Pl1Watts: > 0 } r1 ? (int)Math.Round(r1.Pl1Watts) : null;
-                    intelPl2W = reg is { Pl2Watts: > 0 } r2 ? (int)Math.Round(r2.Pl2Watts) : null;
-                    intelAskPl1W = fw is { Pl1Watts: > 0 } f1 ? (int)Math.Round(f1.Pl1Watts) : null;
-                    intelAskPl2W = fw is { Pl2Watts: > 0 } f2 ? (int)Math.Round(f2.Pl2Watts) : null;
-                }
-                catch { }
-            }
-        }
-
-        if (IsIntelCpu && tick % 10 == 0)
-        {
-            try { CpuPowerCap.Reassert(CurrentProfile, CpuPowerCap.TuningProfile(), modeChanged: false); }
-            catch { }
-        }
-
-        double? batRateW = Telemetry.BatteryRateW;
-        if (tick % 3 == 1)
-        {
-            try
-            {
-                var bt = SystemInfoManager.GetBatteryPowerTelemetry();
-                int mw = bt.Charging ? bt.ChargeRateMw : bt.DischargeRateMw;
-                batRateW = mw > 0 ? mw / 1000.0 : 0.0;
-            }
-            catch { }
-        }
-
-        bool calRunning = Telemetry.CalibrationRunning;
-        string? calText = Telemetry.CalibrationStatusText;
-        if (tick % 4 == 1)
-        {
-            try
-            {
-                var cal = AcerWmiManager.GetBatteryCalibration();
-                calRunning = cal is { Supported: true, Active: true };
-                calText = calRunning ? BatteryCalibrationManager.GetLiveProgressText(true) : null;
-                var completion = BatteryCalibrationManager.CheckBackgroundCompletion();
-                if (completion.Completed)
-                {
-                    Logger.Info($"Battery calibration completed in background (restored80={completion.Restored80Limit}).");
-                }
-            }
-            catch { }
-        }
-
-        var pawnState = PawnIoServiceController.GetState();
-
-        Telemetry = new NTelemetrySnapshot(
-            CpuTempC: cpuTempOut,
-            CpuWatts: cpuWatts,
-            CpuClockMhz: cpuClockMhz,
-            CpuRpm: ec.CpuRpm,
-            GpuTempC: gpuTemp,
-            GpuRpm: ec.GpuRpm,
-            GpuSleepingD3: gpuSleeping,
-            GpuWatts: gpuW,
-            GpuLoadPct: gpuLoad,
-            GpuClockMhz: gpuClk,
-            IgpuLoadPct: igpuLoad,
-            BatteryPct: batPct,
-            IsAcPower: acNow,
-            IsCharging: charging,
-            BatteryRateW: batRateW,
-            PawnState: pawnState,
-            ActiveAppProfileName: _appProfiles.ActiveAppRuleExe,
-            CalibrationRunning: calRunning,
-            CalibrationStatusText: calText,
-            CpuVcoreV: vcoreV,
-            PmStapmW: pmStapmW,
-            PmSlowW: pmSlowW,
-            PmFastW: pmFastW,
-            IgpuVramUsedMb: igpuVramMb,
-            IntelPl1W: intelPl1W,
-            IntelPl2W: intelPl2W,
-            IntelAskPl1W: intelAskPl1W,
-            IntelAskPl2W: intelAskPl2W);
-
-        KeepAwakeRequested?.Invoke(KeepAwakeEnabled, calRunning);
+        KeepAwakeRequested?.Invoke(KeepAwakeEnabled, snapshot.CalibrationRunning);
 
         // Apply custom fan curve or anti-throttle boost when needed
         bool fansLocked = AcerWmiManager.FansLockedForMode(CurrentProfile);
@@ -1460,7 +1250,7 @@ public sealed class NHelperEngine : IAppProfileHost, IDisposable
             {
                 try
                 {
-                    if (IsDisposed || _stopToken.IsCancellationRequested) return;
+                    if (IsDisposed || ct.IsCancellationRequested) return;
                     if (CurrentFanMode == AppFanMode.Custom && !AcerWmiManager.FansLockedForMode(CurrentProfile))
                         await ApplyCustomCurveForCurrentTempsAsync().ConfigureAwait(false);
                 }
@@ -1469,15 +1259,15 @@ public sealed class NHelperEngine : IAppProfileHost, IDisposable
         }
         else if (AntiThrottleEnabled && CurrentFanMode == AppFanMode.Auto && !fansLocked)
         {
-            double gpuForAt = gpuSleeping ? 0 : gpuTemp;
-            var at = _antiThrottle.Evaluate(cpuTempOut, gpuForAt, AntiThrottleThresholdC);
+            double gpuForAt = snapshot.GpuSleepingD3 ? 0 : snapshot.GpuTempC;
+            var at = _antiThrottle.Evaluate(snapshot.CpuTempC, gpuForAt, AntiThrottleThresholdC);
             if (at.ShouldOverrideAuto)
             {
                 if (await _powerGate.WaitAsync(0).ConfigureAwait(false))
                 {
                     try
                     {
-                        if (IsDisposed || _stopToken.IsCancellationRequested) return;
+                        if (IsDisposed || ct.IsCancellationRequested) return;
                         if (AntiThrottleEnabled && CurrentFanMode == AppFanMode.Auto && !AcerWmiManager.FansLockedForMode(CurrentProfile))
                         {
                             _antiThrottleOverridingAuto = true;
@@ -1493,7 +1283,7 @@ public sealed class NHelperEngine : IAppProfileHost, IDisposable
                 {
                     try
                     {
-                        if (IsDisposed || _stopToken.IsCancellationRequested) return;
+                        if (IsDisposed || ct.IsCancellationRequested) return;
                         _antiThrottleOverridingAuto = false;
                         await AcerWmiManager.SetFansAsync(FanProfile.Auto).ConfigureAwait(false);
                     }
@@ -1857,7 +1647,7 @@ public sealed class NHelperEngine : IAppProfileHost, IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         // 1. Stop poll timer
-        _pollTimer?.Dispose();
+        _telemetryPoller.Dispose();
 
         // 2. Cancel & dispose lighting reapply CTS and cancel main _cts BEFORE restoring Auto fans
         CancellationTokenSource? lightingCts;

@@ -1,0 +1,295 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using NHelper.Diagnostics;
+using NHelper.Enums;
+using NHelper.Helpers;
+using NHelper.Managers;
+
+namespace NHelper.Engine;
+
+public sealed record NTelemetrySnapshot(
+    int CpuTempC,
+    double? CpuWatts,
+    int? CpuClockMhz,
+    int CpuRpm,
+    int GpuTempC,
+    int GpuRpm,
+    bool GpuSleepingD3,
+    double? GpuWatts,
+    int? GpuLoadPct,
+    int? GpuClockMhz,
+    int? IgpuLoadPct,
+    int BatteryPct,
+    bool IsAcPower,
+    bool IsCharging,
+    double? BatteryRateW,
+    PawnIoDriverState PawnState,
+    string? ActiveAppProfileName,
+    bool CalibrationRunning,
+    string? CalibrationStatusText,
+    double? CpuVcoreV = null,
+    double? PmStapmW = null,
+    double? PmSlowW = null,
+    double? PmFastW = null,
+    int? IgpuVramUsedMb = null,
+    int? IntelPl1W = null,
+    int? IntelPl2W = null,
+    int? IntelAskPl1W = null,
+    int? IntelAskPl2W = null);
+
+internal interface ITelemetryHost
+{
+    bool IsAmdCpu { get; }
+    bool IsIntelCpu { get; }
+    bool HasNvidiaGpu { get; }
+    NvidiaGpuManager? GpuManager { get; }
+    PowerProfile CurrentProfile { get; }
+    NTelemetrySnapshot Telemetry { get; }
+    string? ActiveAppProfileName { get; }
+
+    void UpdateAcPower(bool isAcPower);
+    Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken);
+}
+
+internal sealed class TelemetryPoller : IDisposable
+{
+    private readonly ITelemetryHost _host;
+    private readonly CancellationToken _stopToken;
+    private readonly object _timerGate = new();
+    private System.Threading.Timer? _pollTimer;
+    private int _pollRunning;
+    private int _tickCount;
+    private int _disposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public TelemetryPoller(ITelemetryHost host, CancellationToken stopToken)
+    {
+        _host = host ?? throw new ArgumentNullException(nameof(host));
+        _stopToken = stopToken;
+    }
+
+    public void Start()
+    {
+        lock (_timerGate)
+        {
+            if (IsDisposed || _stopToken.IsCancellationRequested || _pollTimer != null)
+                return;
+
+            _pollTimer = new System.Threading.Timer(OnPollTick, null, 600, 1500);
+        }
+    }
+
+    private void OnPollTick(object? _)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested) return;
+        if (Interlocked.Exchange(ref _pollRunning, 1) == 1) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await PollHardwareOnceAsync().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Logger.Warn("Engine: telemetry tick error.", ex);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _pollRunning, 0);
+            }
+        });
+    }
+
+    internal async Task PollHardwareOnceAsync()
+    {
+        int tick = Interlocked.Increment(ref _tickCount);
+
+        var power = SystemInformation.PowerStatus;
+        bool acNow = power.PowerLineStatus == PowerLineStatus.Online;
+        int batPct = Math.Clamp((int)Math.Round(power.BatteryLifePercent * 100f), 0, 100);
+        bool charging = (power.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
+        _host.UpdateAcPower(acNow);
+
+        var ec = AcerWmiManager.GetSystemTelemetry();
+
+        int cpuTempOut = ec.CpuTemp;
+        double? cpuWatts = null;
+        int? cpuClockMhz = null;
+
+        if (_host.IsAmdCpu)
+        {
+            var cpu = AmdCpuTelemetry.ReadSample(ec.CpuTemp);
+            if (cpu.TempC > 0) cpuTempOut = (int)Math.Round(cpu.TempC);
+            cpuWatts = cpu.PowerWatts;
+            cpuClockMhz = cpu.ClockMhz;
+        }
+        else if (CpuClock.TryRead(out var mhz) && mhz > 100)
+        {
+            cpuClockMhz = (int)Math.Round(mhz);
+        }
+
+        var gpuManager = _host.GpuManager;
+        bool gpuSleeping = gpuManager == null || !gpuManager.IsGpuAwake;
+        double? gpuW = null;
+        int? gpuLoad = null;
+        int? gpuClk = null;
+        int gpuTemp = ec.GpuTemp;
+
+        if (_host.HasNvidiaGpu && !gpuSleeping && gpuManager != null)
+        {
+            var nvml = await gpuManager.GetNvmlTelemetryAsync(_stopToken).ConfigureAwait(false);
+            if (!nvml.HasData && gpuManager.IsGpuSleeping)
+            {
+                gpuSleeping = true;
+            }
+            else if (nvml.HasData)
+            {
+                if (nvml.CoreTemp > 0) gpuTemp = nvml.CoreTemp;
+                if (nvml.PowerDrawW > 0.2) gpuW = nvml.PowerDrawW;
+                if (nvml.GpuLoad >= 0) gpuLoad = nvml.GpuLoad;
+                if (nvml.CurrentCoreClock > 0) gpuClk = nvml.CurrentCoreClock;
+            }
+        }
+
+        int? igpuLoad = null;
+        if (_host.IsAmdCpu && gpuSleeping)
+        {
+            var igpu = AmdIgpuTelemetry.ReadSample();
+            igpuLoad = igpu?.LoadPercent;
+        }
+
+        var prev = _host.Telemetry;
+        double? vcoreV = prev.CpuVcoreV;
+        double? pmStapmW = prev.PmStapmW;
+        double? pmSlowW = prev.PmSlowW;
+        double? pmFastW = prev.PmFastW;
+        int? igpuVramMb = prev.IgpuVramUsedMb;
+        int? intelPl1W = prev.IntelPl1W;
+        int? intelPl2W = prev.IntelPl2W;
+        int? intelAskPl1W = prev.IntelAskPl1W;
+        int? intelAskPl2W = prev.IntelAskPl2W;
+
+        if (tick % 2 == 1)
+        {
+            if (_host.IsAmdCpu)
+            {
+                try
+                {
+                    var ext = AmdCpuTelemetry.ReadExtendedTelemetry();
+                    vcoreV = ext.CoreVoltageV;
+                    pmStapmW = ext.StapmLimitW;
+                    pmSlowW = ext.SlowLimitW;
+                    pmFastW = ext.FastLimitW;
+                    if (ext.Igpu is { } ig)
+                    {
+                        igpuLoad ??= ig.LoadPercent;
+                        igpuVramMb = ig.VramUsedMb;
+                    }
+                }
+                catch { }
+            }
+            else if (_host.IsIntelCpu)
+            {
+                try
+                {
+                    var reg = CpuPowerLimits.ReadRegister();
+                    var fw = CpuPowerLimits.ReadFirmware();
+                    intelPl1W = reg is { Pl1Watts: > 0 } r1 ? (int)Math.Round(r1.Pl1Watts) : null;
+                    intelPl2W = reg is { Pl2Watts: > 0 } r2 ? (int)Math.Round(r2.Pl2Watts) : null;
+                    intelAskPl1W = fw is { Pl1Watts: > 0 } f1 ? (int)Math.Round(f1.Pl1Watts) : null;
+                    intelAskPl2W = fw is { Pl2Watts: > 0 } f2 ? (int)Math.Round(f2.Pl2Watts) : null;
+                }
+                catch { }
+            }
+        }
+
+        if (_host.IsIntelCpu && tick % 10 == 0)
+        {
+            try { CpuPowerCap.Reassert(_host.CurrentProfile, CpuPowerCap.TuningProfile(), modeChanged: false); }
+            catch { }
+        }
+
+        double? batRateW = prev.BatteryRateW;
+        if (tick % 3 == 1)
+        {
+            try
+            {
+                var bt = SystemInfoManager.GetBatteryPowerTelemetry();
+                int mw = bt.Charging ? bt.ChargeRateMw : bt.DischargeRateMw;
+                batRateW = mw > 0 ? mw / 1000.0 : 0.0;
+            }
+            catch { }
+        }
+
+        bool calRunning = prev.CalibrationRunning;
+        string? calText = prev.CalibrationStatusText;
+        if (tick % 4 == 1)
+        {
+            try
+            {
+                var cal = AcerWmiManager.GetBatteryCalibration();
+                calRunning = cal is { Supported: true, Active: true };
+                calText = calRunning ? BatteryCalibrationManager.GetLiveProgressText(true) : null;
+                var completion = BatteryCalibrationManager.CheckBackgroundCompletion();
+                if (completion.Completed)
+                {
+                    Logger.Info($"Battery calibration completed in background (restored80={completion.Restored80Limit}).");
+                }
+            }
+            catch { }
+        }
+
+        var pawnState = PawnIoServiceController.GetState();
+
+        var snapshot = new NTelemetrySnapshot(
+            CpuTempC: cpuTempOut,
+            CpuWatts: cpuWatts,
+            CpuClockMhz: cpuClockMhz,
+            CpuRpm: ec.CpuRpm,
+            GpuTempC: gpuTemp,
+            GpuRpm: ec.GpuRpm,
+            GpuSleepingD3: gpuSleeping,
+            GpuWatts: gpuW,
+            GpuLoadPct: gpuLoad,
+            GpuClockMhz: gpuClk,
+            IgpuLoadPct: igpuLoad,
+            BatteryPct: batPct,
+            IsAcPower: acNow,
+            IsCharging: charging,
+            BatteryRateW: batRateW,
+            PawnState: pawnState,
+            ActiveAppProfileName: _host.ActiveAppProfileName,
+            CalibrationRunning: calRunning,
+            CalibrationStatusText: calText,
+            CpuVcoreV: vcoreV,
+            PmStapmW: pmStapmW,
+            PmSlowW: pmSlowW,
+            PmFastW: pmFastW,
+            IgpuVramUsedMb: igpuVramMb,
+            IntelPl1W: intelPl1W,
+            IntelPl2W: intelPl2W,
+            IntelAskPl1W: intelAskPl1W,
+            IntelAskPl2W: intelAskPl2W);
+
+        await _host.HandleTelemetrySnapshotAsync(snapshot, _stopToken).ConfigureAwait(false);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        System.Threading.Timer? timer;
+        lock (_timerGate)
+        {
+            timer = _pollTimer;
+            _pollTimer = null;
+        }
+        timer?.Dispose();
+    }
+}
