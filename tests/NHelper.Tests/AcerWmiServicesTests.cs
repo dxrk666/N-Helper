@@ -1,0 +1,729 @@
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using NHelper.Enums;
+using NHelper.Managers;
+using NHelper.Managers.Acer;
+using Xunit;
+
+namespace NHelper.Tests;
+
+public class AcerWmiServicesTests
+{
+    private const int TestHotkey = 132;
+    private const uint TestKeyboardReadInput = (TestHotkey << 8) | 0x80001u;
+
+    [Fact]
+    public void FanTelemetry_GetSystemTelemetry_ExtractsMaskedValuesAndSkipsFallbacks()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.SensorValues[AcerWmiProtocol.CpuTemperature] = 0xABCD_0048_05UL;        // (raw >> 8) & 0xFF = 0x48 (72)
+        transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0xBEEF_0BB8_07UL;             // (raw >> 8) & 0xFFFF = 0x0BB8 (3000)
+        transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = 0xCAFE_0D48_01UL;             // (raw >> 8) & 0xFFFF = 0x0D48 (3400)
+        transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = 0xDEAD_0041_03UL; // (raw >> 8) & 0xFF = 0x41 (65)
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackA] = 0x0000_0050_00UL;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 0x0000_0055_00UL;
+
+        var service = new AcerFanTelemetryService(transport);
+
+        var telemetry = service.GetSystemTelemetry();
+
+        Assert.Equal((72, 3000, 65, 3400), telemetry);
+        Assert.DoesNotContain(AcerWmiProtocol.GpuTemperatureFallbackA, transport.SensorReads);
+        Assert.DoesNotContain(AcerWmiProtocol.GpuTemperatureFallbackB, transport.SensorReads);
+        Assert.Equal(0, transport.InvalidateGamingCalls);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0x0001_0000_01UL)]
+    public void FanTelemetry_GetSystemTelemetry_PrimaryZeroOrNull_ReadsFallbackAAndSkipsFallbackB(ulong? primaryRaw)
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.SensorValues[AcerWmiProtocol.CpuTemperature] = 0x0046_01UL;
+        transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0x09C4_01UL;
+        transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = 0x0AF0_01UL;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = primaryRaw;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackA] = 0x1234_003E_02UL; // 62
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 0x9999_0044_04UL;
+
+        var service = new AcerFanTelemetryService(transport);
+
+        var telemetry = service.GetSystemTelemetry();
+
+        Assert.Equal((70, 2500, 62, 2800), telemetry);
+        Assert.Contains(AcerWmiProtocol.GpuTemperaturePrimary, transport.SensorReads);
+        Assert.Contains(AcerWmiProtocol.GpuTemperatureFallbackA, transport.SensorReads);
+        Assert.DoesNotContain(AcerWmiProtocol.GpuTemperatureFallbackB, transport.SensorReads);
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(null, 0x0002_0000_01UL)]
+    [InlineData(0x0003_0000_02UL, null)]
+    [InlineData(0x0003_0000_02UL, 0x0004_0000_03UL)]
+    public void FanTelemetry_GetSystemTelemetry_PrimaryAndFallbackAZeroOrNull_ReadsFallbackB(
+        ulong? primaryRaw,
+        ulong? fallbackARaw)
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.SensorValues[AcerWmiProtocol.CpuTemperature] = 0x0040_00UL;
+        transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0x07D0_00UL;
+        transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = 0x0898_00UL;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = primaryRaw;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackA] = fallbackARaw;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 0x5555_0044_09UL; // 68
+
+        var service = new AcerFanTelemetryService(transport);
+
+        var telemetry = service.GetSystemTelemetry();
+
+        Assert.Equal((64, 2000, 68, 2200), telemetry);
+        Assert.Contains(AcerWmiProtocol.GpuTemperaturePrimary, transport.SensorReads);
+        Assert.Contains(AcerWmiProtocol.GpuTemperatureFallbackA, transport.SensorReads);
+        Assert.Contains(AcerWmiProtocol.GpuTemperatureFallbackB, transport.SensorReads);
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(0x0000_0000_01UL, 0x0000_0000_01UL)]
+    [InlineData(null, 0x0001_0000_02UL)]
+    public void FanTelemetry_GetSystemTelemetry_SleepingDgpu_ReturnsCpuValuesAndDoesNotInvalidate(
+        ulong? gpuTempRaw,
+        ulong? gpuRpmRaw)
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.SensorValues[AcerWmiProtocol.CpuTemperature] = 0x0037_01UL; // 55
+        transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0x0834_01UL;      // 2100
+        transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = gpuRpmRaw;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = gpuTempRaw;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackA] = gpuTempRaw;
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = gpuTempRaw;
+
+        var service = new AcerFanTelemetryService(transport);
+
+        var telemetry = service.GetSystemTelemetry();
+
+        Assert.Equal((55, 2100, 0, 0), telemetry);
+        Assert.Equal(0, transport.InvalidateGamingCalls);
+    }
+
+    [Fact]
+    public void FanTelemetry_GetSystemTelemetry_AllSensorsNullOnFirstAttempt_InvalidatesGamingOnceAndRetries()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.SensorReader = address =>
+        {
+            if (transport.InvalidateGamingCalls == 0)
+                return null;
+
+            return address switch
+            {
+                AcerWmiProtocol.CpuTemperature => 0x003C_00UL,        // 60
+                AcerWmiProtocol.CpuFanRpm => 0x0960_00UL,             // 2400
+                AcerWmiProtocol.GpuTemperaturePrimary => 0x003A_00UL, // 58
+                AcerWmiProtocol.GpuFanRpm => 0x0898_00UL,             // 2200
+                _ => null
+            };
+        };
+
+        var service = new AcerFanTelemetryService(transport);
+
+        var telemetry = service.GetSystemTelemetry();
+
+        Assert.Equal(1, transport.InvalidateGamingCalls);
+        Assert.Equal((60, 2400, 58, 2200), telemetry);
+    }
+
+    [Theory]
+    [InlineData(0x00UL << 48 | 0x1234UL, true, false)]
+    [InlineData(0x01UL << 48 | 0x1234UL, true, true)]
+    [InlineData(0xFFUL << 48 | 0x1234UL, false, false)]
+    public void DisplayMux_GetLcdOverdrive_DecodesPayload(ulong rawPayload, bool expectedSupported, bool expectedOn)
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery)] = rawPayload;
+
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        var result = service.GetLcdOverdrive();
+
+        Assert.NotNull(result);
+        Assert.Equal((expectedSupported, expectedOn), result!.Value);
+    }
+
+    [Fact]
+    public void DisplayMux_GetLcdOverdrive_WhenTransportReturnsNull_ReturnsNull()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        Assert.Null(service.GetLcdOverdrive());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DisplayMux_SetLcdOverdrive_InvokesSetGamingProfileWithExpectedPayload(bool on)
+    {
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        var ok = service.SetLcdOverdrive(on);
+
+        Assert.True(ok);
+        var invocation = Assert.Single(transport.GamingInvocations);
+        Assert.Equal(AcerWmiProtocol.SetGamingProfile, invocation.Method);
+        Assert.Equal(AcerWmiProtocol.LcdOverdrivePayload(on), invocation.Input);
+    }
+
+    [Fact]
+    public async Task DisplayMux_ReadGpuMuxAsync_ValidZeroStatusLowBytes_ReturnsMaskAndMode()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.RawGamingInvocations[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.GpuMuxSupportSetting)] = 0x0007_00UL;
+        transport.RawGamingInvocations[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.GpuMuxSetting)] = 0x0002_00UL;
+
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        var result = await service.ReadGpuMuxAsync();
+
+        Assert.Equal((Mask: (byte)7, Mode: (byte)2), result);
+    }
+
+    [Theory]
+    [InlineData(0x0007_01UL, 0x0002_00UL)]
+    [InlineData(0x0007_00UL, 0x0002_03UL)]
+    [InlineData(null, 0x0002_00UL)]
+    [InlineData(0x0007_00UL, null)]
+    public async Task DisplayMux_ReadGpuMuxAsync_NonZeroLowByteOrNull_ReturnsNull(ulong? maskRaw, ulong? modeRaw)
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.RawGamingInvocations[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.GpuMuxSupportSetting)] = maskRaw;
+        transport.RawGamingInvocations[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.GpuMuxSetting)] = modeRaw;
+
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        var result = await service.ReadGpuMuxAsync();
+
+        Assert.Null(result);
+    }
+
+    [Theory]
+    [InlineData(0x0000UL, (byte)2, true, (byte)0)]
+    [InlineData(0x0008UL, (byte)3, true, (byte)8)]
+    [InlineData(0x0001UL, (byte)1, false, (byte)1)]
+    public async Task DisplayMux_SetGpuMuxAsync_InterpretsFirmwareStatusAndReadsBackStoredMode(
+        ulong writeResponse,
+        byte readBackMode,
+        bool expectedOk,
+        byte expectedStatus)
+    {
+        const byte requestedMode = 2;
+        var transport = new FakeAcerWmiTransport();
+        transport.RawGamingInvocations[(AcerWmiProtocol.SetGamingMiscSetting, AcerWmiProtocol.GpuMuxPayload(requestedMode))] = writeResponse;
+        transport.RawGamingInvocations[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.GpuMuxSetting)] = (ulong)readBackMode << 8;
+
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        var result = await service.SetGpuMuxAsync(requestedMode);
+
+        Assert.Equal((expectedOk, expectedStatus, readBackMode), result);
+    }
+
+    [Fact]
+    public async Task DisplayMux_SetGpuMuxAsync_WhenTransportReturnsNull_ReturnsFailureStatus0xFF()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        var result = await service.SetGpuMuxAsync(2);
+
+        Assert.Equal((false, (byte)0xFF, (byte)0), result);
+    }
+
+    [Fact]
+    public void Battery_GetUsbCharging_DecodesValidAndUnrecognizedPayloads()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerBatteryWmiService(transport);
+
+        transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
+            AcerWmiProtocol.UsbChargingQuery | ((ulong)AcerWmiProtocol.UsbChargingOn << 8) | (20UL << 16);
+        Assert.Equal(new UsbChargingState(On: true, Floor: 20), service.GetUsbCharging());
+
+        transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
+            AcerWmiProtocol.UsbChargingQuery | ((ulong)AcerWmiProtocol.UsbChargingOff << 8) | (10UL << 16);
+        Assert.Equal(new UsbChargingState(On: false, Floor: 10), service.GetUsbCharging());
+
+        transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
+            AcerWmiProtocol.UsbChargingQuery | ((ulong)AcerWmiProtocol.UsbChargingOff << 8) | (0UL << 16);
+        Assert.Equal(new UsbChargingState(On: false, Floor: null), service.GetUsbCharging());
+
+        transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
+            AcerWmiProtocol.UsbChargingQuery | (0x00UL << 8) | (20UL << 16);
+        Assert.Null(service.GetUsbCharging());
+
+        transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
+            AcerWmiProtocol.UsbChargingQuery | (0xFFUL << 8) | (20UL << 16);
+        Assert.Null(service.GetUsbCharging());
+
+        transport.ActionReadValues.Remove(AcerWmiProtocol.UsbChargingQuery);
+        Assert.Null(service.GetUsbCharging());
+    }
+
+    [Theory]
+    [InlineData(true, 10)]
+    [InlineData(true, 20)]
+    [InlineData(true, 30)]
+    [InlineData(false, 10)]
+    [InlineData(false, 20)]
+    [InlineData(false, 30)]
+    public void Battery_SetUsbCharging_ValidFloors_WritesPayloadAndReturnsTrue(bool on, int floor)
+    {
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerBatteryWmiService(transport);
+
+        var ok = service.SetUsbCharging(on, floor);
+
+        Assert.True(ok);
+        var written = Assert.Single(transport.ActionWrites);
+        Assert.Equal(AcerWmiProtocol.UsbChargingPayload(on, floor), written);
+    }
+
+    [Theory]
+    [InlineData(true, 50)]
+    [InlineData(false, 50)]
+    [InlineData(true, 0)]
+    [InlineData(false, 0)]
+    public void Battery_SetUsbCharging_InvalidFloors_ReturnsFalseWithoutWrites(bool on, int floor)
+    {
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerBatteryWmiService(transport);
+
+        var ok = service.SetUsbCharging(on, floor);
+
+        Assert.False(ok);
+        Assert.Empty(transport.ActionWrites);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PowerMode_SetCoolBoost_WhenSupported_WritesAndConfirmsReadBack(bool targetState)
+    {
+        var transport = new FakeAcerWmiTransport();
+        var currentState = !targetState;
+        transport.ActionReader = input =>
+            input == AcerWmiProtocol.CoolBoostRead ? (currentState ? 1UL : 0UL) << 8 : null;
+        transport.ActionWriter = cmd =>
+        {
+            if (cmd == AcerWmiProtocol.CoolBoostWrite(true)) currentState = true;
+            else if (cmd == AcerWmiProtocol.CoolBoostWrite(false)) currentState = false;
+            return true;
+        };
+
+        var caps = CreateCapabilities(AcerActionFunction.CoolBoost);
+        var service = new AcerPowerModeService(transport, getCapabilities: () => caps);
+
+        Assert.True(service.CoolBoostSupported);
+        Assert.True(service.SetCoolBoost(targetState));
+        Assert.Equal(targetState, service.GetCoolBoost());
+        Assert.Equal(new[] { AcerWmiProtocol.CoolBoostWrite(targetState) }, transport.ActionWrites);
+    }
+
+    [Fact]
+    public void PowerMode_SetCoolBoost_WhenFirmwareRefusesReadBack_ReturnsFalse()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ActionReadValues[AcerWmiProtocol.CoolBoostRead] = 0UL; // Firmware stays false
+
+        var caps = CreateCapabilities(AcerActionFunction.CoolBoost);
+        var service = new AcerPowerModeService(transport, getCapabilities: () => caps);
+
+        Assert.False(service.SetCoolBoost(true));
+        Assert.Equal(new[] { AcerWmiProtocol.CoolBoostWrite(true) }, transport.ActionWrites);
+    }
+
+    [Theory]
+    [InlineData((int)AcerActionFunction.OperatingMode)]
+    [InlineData((int)AcerActionFunction.Unknown)]
+    public void PowerMode_CoolBoost_WhenUnsupported_MakesZeroTransportCalls(int actionFunctionValue)
+    {
+        var transport = new FakeAcerWmiTransport();
+        var caps = CreateCapabilities((AcerActionFunction)actionFunctionValue);
+        var service = new AcerPowerModeService(transport, getCapabilities: () => caps);
+
+        Assert.False(service.CoolBoostSupported);
+        Assert.Null(service.GetCoolBoost());
+        Assert.False(service.SetCoolBoost(true));
+        Assert.Empty(transport.ActionReads);
+        Assert.Empty(transport.ActionWrites);
+    }
+
+    [Fact]
+    public void PowerMode_SetPowerModeViaWmi_RequiresBalancedReset_WritesBalancedThenPerformance()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var caps = CreateCapabilities(AcerActionFunction.Unknown);
+        var service = new AcerPowerModeService(transport, getCapabilities: () => caps);
+        var model = new AcerModelProfile("TestReset", RequiresBalancedModeReset: true);
+
+        var ok = service.SetPowerModeViaWmi(PowerProfile.Performance, model);
+
+        Assert.True(ok);
+        Assert.Equal(
+            new[]
+            {
+                (AcerWmiProtocol.SetGamingMiscSetting, AcerWmiProtocol.PowerModePayload(PowerProfile.Balanced)),
+                (AcerWmiProtocol.SetGamingMiscSetting, AcerWmiProtocol.PowerModePayload(PowerProfile.Performance))
+            },
+            transport.GamingInvocations);
+    }
+
+    [Fact]
+    public void PowerMode_SetPowerModeViaWmi_RequiresBalancedReset_AbortsAfterOneWriteIfResetFails()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.GamingInvoker = (method, input) =>
+            input != AcerWmiProtocol.PowerModePayload(PowerProfile.Balanced);
+
+        var caps = CreateCapabilities(AcerActionFunction.Unknown);
+        var service = new AcerPowerModeService(transport, getCapabilities: () => caps);
+        var model = new AcerModelProfile("TestReset", RequiresBalancedModeReset: true);
+
+        var ok = service.SetPowerModeViaWmi(PowerProfile.Performance, model);
+
+        Assert.False(ok);
+        var write = Assert.Single(transport.GamingInvocations);
+        Assert.Equal((AcerWmiProtocol.SetGamingMiscSetting, AcerWmiProtocol.PowerModePayload(PowerProfile.Balanced)), write);
+    }
+
+    [Fact]
+    public void PowerMode_SetPowerModeViaWmi_RequiresBalancedReset_TargetBalanced_WritesOnce()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var caps = CreateCapabilities(AcerActionFunction.Unknown);
+        var service = new AcerPowerModeService(transport, getCapabilities: () => caps);
+        var model = new AcerModelProfile("TestReset", RequiresBalancedModeReset: true);
+
+        var ok = service.SetPowerModeViaWmi(PowerProfile.Balanced, model);
+
+        Assert.True(ok);
+        var write = Assert.Single(transport.GamingInvocations);
+        Assert.Equal((AcerWmiProtocol.SetGamingMiscSetting, AcerWmiProtocol.PowerModePayload(PowerProfile.Balanced)), write);
+    }
+
+    [Fact]
+    public void PowerMode_SetPowerModeViaWmi_NoBalancedReset_WritesTargetOnce()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var caps = CreateCapabilities(AcerActionFunction.Unknown);
+        var service = new AcerPowerModeService(transport, getCapabilities: () => caps);
+        var model = new AcerModelProfile("TestDirect", RequiresBalancedModeReset: false);
+
+        var ok = service.SetPowerModeViaWmi(PowerProfile.Performance, model);
+
+        Assert.True(ok);
+        var write = Assert.Single(transport.GamingInvocations);
+        Assert.Equal((AcerWmiProtocol.SetGamingMiscSetting, AcerWmiProtocol.PowerModePayload(PowerProfile.Performance)), write);
+    }
+
+    [Fact]
+    public void KeyboardBacklight_SetWmiKeyboardBrightness_Target50_ForceNudgeTrue_Nudges25Sleeps60Writes50()
+    {
+        var (transport, service, sleeps) = CreateBacklightHarness(initialBrightness: 100, timeoutSeconds: 30);
+
+        var ok = service.SetWmiKeyboardBrightness(50, verify: true, forceNudge: true);
+
+        Assert.True(ok);
+        Assert.Equal(2, transport.ActionWrites.Count);
+        AssertBacklightCommand(transport.ActionWrites[0], expectedBrightness: 25, expectedTimeout: 30, expectedHotkey: TestHotkey);
+        AssertBacklightCommand(transport.ActionWrites[1], expectedBrightness: 50, expectedTimeout: 30, expectedHotkey: TestHotkey);
+        Assert.Equal(new[] { 60 }, sleeps);
+    }
+
+    [Fact]
+    public void KeyboardBacklight_SetWmiKeyboardBrightness_Target0_ForceNudgeTrue_Nudges25Sleeps60Writes0()
+    {
+        var (transport, service, sleeps) = CreateBacklightHarness(initialBrightness: 75, timeoutSeconds: 30);
+
+        var ok = service.SetWmiKeyboardBrightness(0, verify: true, forceNudge: true);
+
+        Assert.True(ok);
+        Assert.Equal(2, transport.ActionWrites.Count);
+        AssertBacklightCommand(transport.ActionWrites[0], expectedBrightness: 25, expectedTimeout: 30, expectedHotkey: TestHotkey);
+        AssertBacklightCommand(transport.ActionWrites[1], expectedBrightness: 0, expectedTimeout: 30, expectedHotkey: TestHotkey);
+        Assert.Equal(new[] { 60 }, sleeps);
+    }
+
+    [Fact]
+    public void KeyboardBacklight_SetWmiKeyboardBrightness_Target50_ForceNudgeFalse_WritesOnceWithoutSleep()
+    {
+        var (transport, service, sleeps) = CreateBacklightHarness(initialBrightness: 0, timeoutSeconds: 30);
+
+        var ok = service.SetWmiKeyboardBrightness(50, verify: true, forceNudge: false);
+
+        Assert.True(ok);
+        var write = Assert.Single(transport.ActionWrites);
+        AssertBacklightCommand(write, expectedBrightness: 50, expectedTimeout: 30, expectedHotkey: TestHotkey);
+        Assert.Empty(sleeps);
+    }
+
+    [Theory]
+    [InlineData(0b0010_0011UL << 8, new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Turbo })]
+    [InlineData(0b0111_0011UL << 8, new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo, PowerProfile.Eco })]
+    [InlineData(null, new PowerProfile[0])]
+    public void CapabilitiesProvider_ReadSupportedProfiles_DecodesBitmap(ulong? rawValue, PowerProfile[] expected)
+    {
+        var transport = new FakeAcerWmiTransport();
+        if (rawValue is { } raw)
+            transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SupportedProfilesSetting)] = raw;
+
+        var profiles = AcerCapabilitiesProvider.ReadSupportedProfiles(transport);
+
+        Assert.Equal(expected, profiles);
+    }
+
+    [Theory]
+    [InlineData(1UL << 16, true, (int)AcerActionFunction.CoolBoost)]
+    [InlineData(6UL << 16, true, (int)AcerActionFunction.OperatingMode)]
+    [InlineData(99UL << 16, true, (int)AcerActionFunction.Unknown)]
+    [InlineData(0UL, false, (int)AcerActionFunction.Unknown)]
+    public void CapabilitiesProvider_ReadActionFunction_DecodesMarkerByte(
+        ulong rawValue,
+        bool present,
+        int expectedValue)
+    {
+        var expected = (AcerActionFunction)expectedValue;
+        var transport = new FakeAcerWmiTransport();
+        if (present)
+            transport.ActionReadValues[0x0007u] = rawValue;
+
+        var actual = AcerCapabilitiesProvider.ReadActionFunction(transport);
+
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void CapabilitiesProvider_ProbeWmi_CombinesGamingSurfaceProfilesAndActionFunction()
+    {
+        var transport = new FakeAcerWmiTransport
+        {
+            ActionClassPresent = true
+        };
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] =
+        [
+            AcerWmiProtocol.GetGamingMiscSetting,
+            AcerWmiProtocol.SetGamingMiscSetting
+        ];
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SupportedProfilesSetting)] =
+            0b0011_0011UL << 8; // Quiet, Balanced, Performance, Turbo
+        transport.ActionReadValues[0x0007u] = 1UL << 16; // CoolBoost
+
+        var surface = AcerCapabilitiesProvider.ProbeWmi(transport);
+
+        Assert.True(surface.GamingClassPresent);
+        Assert.True(surface.ActionClassPresent);
+        Assert.Equal(
+            [PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo],
+            surface.SupportedProfiles);
+        Assert.Equal(AcerActionFunction.CoolBoost, surface.ActionFunction);
+    }
+
+    [Fact]
+    public void CapabilitiesProvider_ProbeWmi_EmptyMaskWithMiscMethods_FallsBackToNitroBaseline()
+    {
+        var transport = new FakeAcerWmiTransport
+        {
+            ActionClassPresent = false
+        };
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] =
+        [
+            AcerWmiProtocol.GetGamingMiscSetting,
+            AcerWmiProtocol.SetGamingMiscSetting
+        ];
+        // Older firmware answers 1 (status low byte = 1, mask byte = 0)
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SupportedProfilesSetting)] = 1UL;
+
+        var surface = AcerCapabilitiesProvider.ProbeWmi(transport);
+
+        Assert.True(surface.GamingClassPresent);
+        Assert.False(surface.ActionClassPresent);
+        Assert.Equal(
+            [PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance],
+            surface.SupportedProfiles);
+        Assert.Equal(AcerActionFunction.Unknown, surface.ActionFunction);
+    }
+
+    private static (FakeAcerWmiTransport Transport, AcerKeyboardBacklightService Service, List<int> Sleeps)
+        CreateBacklightHarness(int initialBrightness, int timeoutSeconds)
+    {
+        var brightness = initialBrightness;
+        var timeout = timeoutSeconds;
+        var sleeps = new List<int>();
+        var transport = new FakeAcerWmiTransport();
+
+        transport.ActionReader = input =>
+            input == TestKeyboardReadInput
+                ? ((ulong)brightness << 32) | ((ulong)timeout << 40)
+                : null;
+        transport.ActionWriter = cmd =>
+        {
+            brightness = (int)((cmd >> 32) & 0xFF);
+            timeout = (int)((cmd >> 40) & 0xFF);
+            return true;
+        };
+
+        var service = new AcerKeyboardBacklightService(
+            transport,
+            sleep: ms => sleeps.Add(ms),
+            hotkeyProvider: () => TestHotkey);
+
+        return (transport, service, sleeps);
+    }
+
+    private static void AssertBacklightCommand(ulong cmd, int expectedBrightness, int expectedTimeout, int expectedHotkey)
+    {
+        Assert.Equal(expectedBrightness, (int)((cmd >> 32) & 0xFF));
+        Assert.Equal(expectedTimeout, (int)((cmd >> 40) & 0xFF));
+        Assert.Equal(expectedHotkey, (int)((cmd >> 8) & 0xFF));
+    }
+
+    private static AcerCapabilities CreateCapabilities(AcerActionFunction actionFunction)
+    {
+        var wmi = new AcerWmiSurface(
+            GamingClassPresent: true,
+            ActionClassPresent: actionFunction != AcerActionFunction.Unknown,
+            GamingMethods: new[] { AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SetGamingMiscSetting },
+            SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance },
+            ActionFunction: actionFunction);
+
+        return new AcerCapabilities(
+            Manufacturer: "Acer",
+            Model: "Nitro AN515-58",
+            BiosVersion: "V1.00",
+            Smbios: AcerSmbios.Empty,
+            Wmi: wmi,
+            EcHid: null,
+            Profile: AcerModelProfile.Unknown);
+    }
+
+    private sealed class FakeAcerWmiTransport : IAcerWmiTransport
+    {
+        public bool HardwareSupported { get; set; } = true;
+        public bool GamingAvailable { get; set; } = true;
+        public bool ActionClassPresent { get; set; } = true;
+
+        public Dictionary<uint, ulong?> SensorValues { get; } = new();
+        public Func<uint, ulong?>? SensorReader { get; set; }
+
+        public Dictionary<(string Method, uint Input), ulong> GamingMethodReads { get; } = new();
+        public Dictionary<(string Method, ulong Input), ulong?> RawGamingInvocations { get; } = new();
+        public Func<string, ulong, bool>? GamingInvoker { get; set; }
+
+        public Dictionary<uint, ulong> ActionReadValues { get; } = new();
+        public Func<uint, ulong?>? ActionReader { get; set; }
+        public Func<ulong, bool>? ActionWriter { get; set; }
+
+        public Dictionary<string, string[]> ClassMethods { get; } = new(StringComparer.Ordinal);
+
+        public List<uint> SensorReads { get; } = new();
+        public List<(string Method, ulong Input)> GamingInvocations { get; } = new();
+        public List<uint> ActionReads { get; } = new();
+        public List<ulong> ActionWrites { get; } = new();
+        public int InvalidateGamingCalls { get; private set; }
+        public int InvalidateBatteryCalls { get; private set; }
+
+        public bool IsHardwareSupported() => HardwareSupported;
+        public void InvalidateConnections() { }
+        public void InvalidateGaming() => InvalidateGamingCalls++;
+        public void InvalidateBattery() => InvalidateBatteryCalls++;
+        public T ExecuteLocked<T>(Func<T> action) => action();
+        public bool IsGamingAvailable() => GamingAvailable;
+
+        public bool InvokeGaming(string methodName, ulong input)
+        {
+            GamingInvocations.Add((methodName, input));
+            return GamingInvoker?.Invoke(methodName, input) ?? true;
+        }
+
+        public ulong? InvokeGamingRaw(string methodName, ulong input)
+        {
+            GamingInvocations.Add((methodName, input));
+            return RawGamingInvocations.TryGetValue((methodName, input), out var result) ? result : null;
+        }
+
+        public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true) =>
+            GamingMethodReads.TryGetValue((methodName, input), out var value) ? value : null;
+
+        public ulong? ReadGamingSensorRaw(uint address)
+        {
+            SensorReads.Add(address);
+            if (SensorReader != null)
+                return SensorReader(address);
+            return SensorValues.TryGetValue(address, out var value) ? value : null;
+        }
+
+        public ulong? ReadGamingScalar(string methodName, ulong input) => null;
+        public bool WriteGamingScalar(string methodName, ulong input) => false;
+        public bool WriteGamingArray(string methodName, byte[] input) => false;
+        public byte[]? ReadGamingArray(string methodName) => null;
+        public bool GamingInputIsArray(string methodName) => false;
+        public string GamingInputShape(string methodName) => string.Empty;
+
+        public bool TryReadActionFunction(uint input, out ulong value)
+        {
+            ActionReads.Add(input);
+            if (ActionReader != null)
+            {
+                var dynamicValue = ActionReader(input);
+                if (dynamicValue is { } found)
+                {
+                    value = found;
+                    return true;
+                }
+
+                value = 0;
+                return false;
+            }
+
+            return ActionReadValues.TryGetValue(input, out value);
+        }
+
+        public bool TryWriteActionFunction(ulong value)
+        {
+            ActionWrites.Add(value);
+            return ActionWriter?.Invoke(value) ?? true;
+        }
+
+        public BatteryWriteResult TrySetBatteryHealthControl(byte batteryNo, byte functionMask, byte functionStatus) =>
+            new(false, false, null);
+
+        public BatteryCalibrationStatusRaw? GetBatteryHealthControlStatus(byte batteryNo, byte functionQuery) => null;
+
+        public WmiClassInfo ProbeGamingClass() =>
+            ClassMethods.TryGetValue(AcerWmiProtocol.GamingClass, out var methods)
+                ? new WmiClassInfo(true, null, methods)
+                : new WmiClassInfo(false, null, Array.Empty<string>());
+
+        public WmiClassInfo ProbeBatteryClass() => new(false, null, Array.Empty<string>());
+
+        public bool TryGetClassMethods(string className, out string[] methods)
+        {
+            if (ClassMethods.TryGetValue(className, out var found))
+            {
+                methods = found;
+                return true;
+            }
+
+            methods = Array.Empty<string>();
+            return false;
+        }
+
+        public bool IsActionClassPresent() => ActionClassPresent;
+
+        public string[] GetClassMethods(string className) =>
+            ClassMethods.TryGetValue(className, out var methods) ? methods : Array.Empty<string>();
+    }
+}
