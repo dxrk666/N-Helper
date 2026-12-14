@@ -675,4 +675,16 @@
     <sys:String x:Key="NH_IntelNoPawnHint">Установите драйвер PawnIO (вкладка PawnIO), чтобы управлять лимитами PL1/PL2.</sys:String>
     <sys:String x:Key="NH_PawnDownload">Скачать PawnIO (pawnio.eu)</sys:String>
     <sys:String x:Key="NH_CpuStockNotice">Тонкие лимиты мощности CPU (SMU/MSR) недоступны для этого процессора. Доступны режимы Windows EPP и Boost.</sys:String>
+
+    <!-- Предупреждения безопасности -->
+    <sys:String x:Key="NH_EcProbeWarningTitle">Предупреждение: пробинг EC</sys:String>
+    <sys:String x:Key="NH_EcProbeWarningBody">Прямой пробинг контроллера EC (Embedded Controller) обращается к низкоуровневым регистрам прошивки. На незнакомой материнской плате или версии BIOS это может временно подвесить встроенную клавиатуру до полного сброса питания (выключения и отключения питания).&#10;&#10;Запустить пробинг EC сейчас?</sys:String>
+    <sys:String x:Key="NH_EcProbeOptInRequired">Пробинг EC запускается только вручную после явного подтверждения пользователя.</sys:String>
+    <sys:String x:Key="NH_BiosDangerousWarningTitle">Предупреждение: опасный параметр BIOS</sys:String>
+    <sys:String x:Key="NH_BiosDangerousWarningBody">Параметр BIOS «{0}» помечен как ОПАСНЫЙ. Изменение его на «{1}» может вызвать запрос ключа восстановления BitLocker (BitLocker Recovery Key), затронуть Secure Boot или помешать загрузке Windows.&#10;&#10;Убедитесь, что ключ восстановления BitLocker сохранён. Продолжить?</sys:String>
+    <sys:String x:Key="NH_BiosEnableDangerousWarningBody">Включение опасных параметров BIOS открывает критичные настройки прошивки (Secure Boot, TPM, режим накопителей/загрузки). Их изменение может вызвать запрос ключа восстановления BitLocker (BitLocker Recovery Key) или нарушить загрузку ноутбука.&#10;&#10;Убедитесь, что ключ восстановления BitLocker сохранён. Включить опасные параметры BIOS?</sys:String>
+    <sys:String x:Key="NH_BiosLoadDefaultsWarningTitle">Сброс BIOS по умолчанию — Предупреждение</sys:String>
+    <sys:String x:Key="NH_BiosLoadDefaultsWarningBody">Сброс BIOS к заводским настройкам может изменить Secure Boot, TPM, режим накопителей (VMD/AHCI) или порядок загрузки. На зашифрованных дисках это может вызвать запрос ключа восстановления BitLocker (BitLocker Recovery Key) при следующей перезагрузке.&#10;&#10;Убедитесь, что у вас есть ключ восстановления BitLocker. Сбросить BIOS по умолчанию?</sys:String>
+    <sys:String x:Key="NH_BiosLoadDefaultsConfirmRequired">Заблокировано: сброс BIOS по умолчанию требует подтверждения предупреждения о BitLocker Recovery Key / Secure Boot.</sys:String>
+    <sys:String x:Key="NH_BootLogoUserActionRequired">Изменение Boot Logo выполняется только по явному действию пользователя.</sys:String>
 </ResourceDictionary>

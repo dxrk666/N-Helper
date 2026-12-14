@@ -73,6 +73,14 @@ public static partial class AcerBiosManager
     public const string DangerousEnabledKey = "BiosDangerousEnabled";
 
     private static readonly object Gate = new();
+    private static bool? _accessOverrideForTest;
+    private static bool? _dangerousOverrideForTest;
+
+    internal static void SetAccessOverrideForTest(bool? accessEnabled, bool? dangerousEnabled)
+    {
+        _accessOverrideForTest = accessEnabled;
+        _dangerousOverrideForTest = dangerousEnabled;
+    }
 
     private static readonly HashSet<string> SafeSettings = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -91,9 +99,16 @@ public static partial class AcerBiosManager
 
     public static bool AccessEnabled
     {
-        get => SettingsManager.Get(AccessEnabledKey, 0) == 1;
+        get => _accessOverrideForTest ?? (SettingsManager.Get(AccessEnabledKey, 0) == 1);
         set
         {
+            if (_accessOverrideForTest.HasValue)
+            {
+                _accessOverrideForTest = value;
+                if (!value) _dangerousOverrideForTest = false;
+                return;
+            }
+
             SettingsManager.Save(AccessEnabledKey, value ? 1 : 0);
             if (!value) SettingsManager.Save(DangerousEnabledKey, 0);
         }
@@ -101,8 +116,17 @@ public static partial class AcerBiosManager
 
     public static bool DangerousEnabled
     {
-        get => AccessEnabled && SettingsManager.Get(DangerousEnabledKey, 0) == 1;
-        set => SettingsManager.Save(DangerousEnabledKey, value && AccessEnabled ? 1 : 0);
+        get => AccessEnabled && (_dangerousOverrideForTest ?? (SettingsManager.Get(DangerousEnabledKey, 0) == 1));
+        set
+        {
+            if (_dangerousOverrideForTest.HasValue)
+            {
+                _dangerousOverrideForTest = value && AccessEnabled;
+                return;
+            }
+
+            SettingsManager.Save(DangerousEnabledKey, value && AccessEnabled ? 1 : 0);
+        }
     }
 
     public static bool Allows(BiosRisk risk) =>
@@ -114,6 +138,52 @@ public static partial class AcerBiosManager
     public static bool IsPassword(string name) =>
         name.Equals(SupervisorPasswordName, StringComparison.OrdinalIgnoreCase) ||
         name.Equals(UserPasswordName, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsSecretSettingName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) &&
+        (IsPassword(name) ||
+         (name.Contains("password", StringComparison.OrdinalIgnoreCase) &&
+          !name.Equals("Password on Boot", StringComparison.OrdinalIgnoreCase)) ||
+         name.Contains("passphrase", StringComparison.OrdinalIgnoreCase));
+
+    internal static string SanitizeSecretText(string? text, params string?[] secrets)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        if (secrets is null || secrets.Length == 0) return text;
+
+        var sanitized = text;
+        foreach (var secret in secrets
+                     .Where(s => !string.IsNullOrEmpty(s))
+                     .Distinct(StringComparer.OrdinalIgnoreCase)
+                     .OrderByDescending(s => s!.Length))
+        {
+            sanitized = sanitized.Replace(secret!, "<redacted>", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return sanitized;
+    }
+
+    public static string GetDangerousSettingWarningTitle() => Loc.Get("NH_BiosDangerousWarningTitle");
+
+    public static string FormatDangerousSettingWarning(string settingName, string newValue) =>
+        string.Format(CultureInfo.CurrentCulture, Loc.Get("NH_BiosDangerousWarningBody"), settingName, newValue);
+
+    public static string GetEnableDangerousWarning() => Loc.Get("NH_BiosEnableDangerousWarningBody");
+
+    public static string GetLoadDefaultsWarningTitle() => Loc.Get("NH_BiosLoadDefaultsWarningTitle");
+
+    public static string GetLoadDefaultsWarning() => Loc.Get("NH_BiosLoadDefaultsWarningBody");
+
+    public static bool TryEnableDangerousWithConfirmation(Func<string, string, bool> confirmPrompt)
+    {
+        ArgumentNullException.ThrowIfNull(confirmPrompt);
+        if (!AccessEnabled) return false;
+        if (!confirmPrompt(GetDangerousSettingWarningTitle(), GetEnableDangerousWarning()))
+            return false;
+
+        DangerousEnabled = true;
+        return DangerousEnabled;
+    }
 
     public static bool IsPlainAscii(string text, bool allowEmpty = false) =>
         (allowEmpty || text.Length > 0) &&
@@ -241,6 +311,7 @@ public static partial class AcerBiosManager
                     ? "BIOS принимает только печатные символы ASCII."
                     : "Only printable ASCII characters are accepted by BIOS.");
 
+        bool isSecret = IsSecretSettingName(name);
         lock (Gate)
         {
             try
@@ -267,28 +338,52 @@ public static partial class AcerBiosManager
                     ?? outParams?.Properties.Cast<PropertyData>().FirstOrDefault()?.Value?.ToString();
 
                 var result = ParseResultCode(rawOut);
-                var loggedValue = IsPassword(name) ? "<redacted>" : value;
-                Logger.Info($"BIOS: SetBiosSetting('{name}', '{loggedValue}') -> {result} (raw='{rawOut ?? "null"}').");
-                return new BiosWriteOutcome(result, FormatResultMessage(result, rawOut));
+                var loggedValue = isSecret ? "<redacted>" : SanitizeSecretText(value, password);
+                var safeRawOut = rawOut is null ? null : SanitizeSecretText(rawOut, password, isSecret ? value : null);
+                Logger.Info($"BIOS: SetBiosSetting('{name}', '{loggedValue}') -> {result} (raw='{safeRawOut ?? "null"}').");
+                return new BiosWriteOutcome(result, FormatResultMessage(result, safeRawOut));
             }
             catch (Exception ex)
             {
-                Logger.Warn($"BIOS: SetBiosSetting('{name}') threw.", ex);
-                return new BiosWriteOutcome(BiosChangeResult.Failed, ex.Message);
+                var safeErr = SanitizeSecretText(ex.Message, password, isSecret ? value : null);
+                Logger.Warn($"BIOS: SetBiosSetting('{name}') failed ({ex.GetType().Name}): {safeErr}");
+                return new BiosWriteOutcome(BiosChangeResult.Failed, safeErr);
             }
         }
     }
 
-    public static Task<BiosWriteOutcome> LoadDefaultsAsync(string password = "") =>
-        Task.Run(() => LoadDefaults(password));
+    public static Task<BiosWriteOutcome> LoadDefaultsAsync(string password = "", bool bitlockerWarningConfirmed = false) =>
+        Task.Run(() => LoadDefaults(password, bitlockerWarningConfirmed));
 
-    public static BiosWriteOutcome LoadDefaults(string password = "")
+    public static Task<BiosWriteOutcome> LoadDefaultsWithConfirmationAsync(
+        Func<string, string, bool> confirmPrompt,
+        string password = "")
+    {
+        ArgumentNullException.ThrowIfNull(confirmPrompt);
+        if (!Allows(BiosRisk.Dangerous))
+            return Task.FromResult(new BiosWriteOutcome(BiosChangeResult.NotAllowed,
+                Loc.IsRussian
+                    ? "Заблокировано: сброс BIOS требует включённых опасных параметров."
+                    : "Blocked: loading BIOS defaults requires Dangerous BIOS settings enabled."));
+
+        if (!confirmPrompt(GetLoadDefaultsWarningTitle(), GetLoadDefaultsWarning()))
+            return Task.FromResult(new BiosWriteOutcome(
+                BiosChangeResult.NotAllowed,
+                Loc.Get("NH_BiosLoadDefaultsConfirmRequired")));
+
+        return LoadDefaultsAsync(password, bitlockerWarningConfirmed: true);
+    }
+
+    public static BiosWriteOutcome LoadDefaults(string password = "", bool bitlockerWarningConfirmed = false)
     {
         if (!Allows(BiosRisk.Dangerous))
             return new BiosWriteOutcome(BiosChangeResult.NotAllowed,
                 Loc.IsRussian
                     ? "Заблокировано: сброс BIOS требует включённых опасных параметров."
                     : "Blocked: loading BIOS defaults requires Dangerous BIOS settings enabled.");
+
+        if (!bitlockerWarningConfirmed)
+            return new BiosWriteOutcome(BiosChangeResult.NotAllowed, Loc.Get("NH_BiosLoadDefaultsConfirmRequired"));
 
         if (!IsPlainAscii(password, allowEmpty: true))
             return new BiosWriteOutcome(BiosChangeResult.Rejected,
@@ -316,13 +411,15 @@ public static partial class AcerBiosManager
                     ?? outParams?.Properties.Cast<PropertyData>().FirstOrDefault()?.Value?.ToString();
 
                 var result = ParseResultCode(rawOut);
-                Logger.Info($"BIOS: LoadBIOSDefault -> {result} (raw='{rawOut ?? "null"}').");
-                return new BiosWriteOutcome(result, FormatResultMessage(result, rawOut));
+                var safeRawOut = rawOut is null ? null : SanitizeSecretText(rawOut, password);
+                Logger.Info($"BIOS: LoadBIOSDefault -> {result} (raw='{safeRawOut ?? "null"}').");
+                return new BiosWriteOutcome(result, FormatResultMessage(result, safeRawOut));
             }
             catch (Exception ex)
             {
-                Logger.Warn("BIOS: LoadBIOSDefault threw.", ex);
-                return new BiosWriteOutcome(BiosChangeResult.Failed, ex.Message);
+                var safeErr = SanitizeSecretText(ex.Message, password);
+                Logger.Warn($"BIOS: LoadBIOSDefault failed ({ex.GetType().Name}): {safeErr}");
+                return new BiosWriteOutcome(BiosChangeResult.Failed, safeErr);
             }
         }
     }

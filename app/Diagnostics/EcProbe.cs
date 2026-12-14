@@ -9,7 +9,9 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Forms;
 using NHelper.Enums;
+using NHelper.Localization;
 using NHelper.Managers;
 
 namespace NHelper.Diagnostics;
@@ -64,8 +66,47 @@ public static class EcProbe
     public static string OutputDirectory { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppIdentity.DataFolderName, "ec-probe");
 
-    public static Task<EcProbeResult> RunAsync(CancellationToken cancellationToken = default) =>
+    public static string GetWarningTitle() => Loc.Get("NH_EcProbeWarningTitle");
+
+    public static string GetWarningMessage() => Loc.Get("NH_EcProbeWarningBody");
+
+    public static Task<EcProbeResult> RunAsync(bool userConfirmed = false, CancellationToken cancellationToken = default)
+    {
+        if (!userConfirmed)
+            throw new InvalidOperationException(Loc.Get("NH_EcProbeOptInRequired"));
+
+        return RunAsyncInternal(cancellationToken);
+    }
+
+    public static Task<EcProbeResult?> RunWithConfirmationAsync(
+        Func<string, string, bool> confirmPrompt,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(confirmPrompt);
+        if (!confirmPrompt(GetWarningTitle(), GetWarningMessage()))
+            return Task.FromResult<EcProbeResult?>(null);
+
+        return RunConfirmedAsync(cancellationToken);
+    }
+
+    public static Task<EcProbeResult?> RunInteractiveAsync(
+        IWin32Window? owner = null,
+        CancellationToken cancellationToken = default) =>
+        RunWithConfirmationAsync(
+            (title, body) => MessageBox.Show(
+                owner,
+                body,
+                title,
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes,
+            cancellationToken);
+
+    private static Task<EcProbeResult> RunAsyncInternal(CancellationToken cancellationToken) =>
         Task.Run(() => Run(cancellationToken), cancellationToken);
+
+    private static async Task<EcProbeResult?> RunConfirmedAsync(CancellationToken cancellationToken) =>
+        await RunAsyncInternal(cancellationToken).ConfigureAwait(false);
 
     private static EcProbeResult Run(CancellationToken cancellationToken)
     {

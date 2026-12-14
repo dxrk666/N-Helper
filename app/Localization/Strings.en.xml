@@ -675,4 +675,16 @@
     <sys:String x:Key="NH_IntelNoPawnHint">Install the PawnIO driver (PawnIO tab) to adjust Intel PL1/PL2 caps.</sys:String>
     <sys:String x:Key="NH_PawnDownload">Download PawnIO (pawnio.eu)</sys:String>
     <sys:String x:Key="NH_CpuStockNotice">Direct CPU power limits (SMU/MSR) are not available for this processor. Windows EPP and Boost remain active.</sys:String>
+
+    <!-- Pre-Release Safety Guards -->
+    <sys:String x:Key="NH_EcProbeWarningTitle">EC Probe Warning</sys:String>
+    <sys:String x:Key="NH_EcProbeWarningBody">Direct EC (Embedded Controller) probing reads low-level firmware registers. On an unfamiliar motherboard or BIOS version, this may temporarily freeze the built-in keyboard until a full power reset (shutdown and power cycle).&#10;&#10;Run EC probe now?</sys:String>
+    <sys:String x:Key="NH_EcProbeOptInRequired">EC probe is opt-in only and requires explicit user confirmation.</sys:String>
+    <sys:String x:Key="NH_BiosDangerousWarningTitle">Dangerous BIOS Setting Warning</sys:String>
+    <sys:String x:Key="NH_BiosDangerousWarningBody">BIOS setting '{0}' is marked DANGEROUS. Changing it to '{1}' can trigger a BitLocker Recovery Key prompt, affect Secure Boot, or prevent Windows from booting.&#10;&#10;Make sure you have your BitLocker Recovery Key backed up before continuing. Proceed?</sys:String>
+    <sys:String x:Key="NH_BiosEnableDangerousWarningBody">Enabling dangerous BIOS settings unlocks critical firmware options (Secure Boot, TPM, storage/boot mode). Changing them may trigger a BitLocker Recovery Key prompt or prevent the laptop from booting.&#10;&#10;Make sure your BitLocker Recovery Key is backed up. Enable dangerous BIOS settings?</sys:String>
+    <sys:String x:Key="NH_BiosLoadDefaultsWarningTitle">Load BIOS Defaults — Warning</sys:String>
+    <sys:String x:Key="NH_BiosLoadDefaultsWarningBody">Loading BIOS defaults may reset Secure Boot, TPM, storage mode (VMD/AHCI), or boot order. On encrypted drives this can trigger a Windows BitLocker Recovery Key prompt on the next restart.&#10;&#10;Make sure you have your BitLocker Recovery Key before continuing. Reset BIOS to defaults?</sys:String>
+    <sys:String x:Key="NH_BiosLoadDefaultsConfirmRequired">Blocked: loading BIOS defaults requires acknowledging the BitLocker Recovery Key / Secure Boot warning.</sys:String>
+    <sys:String x:Key="NH_BootLogoUserActionRequired">Boot Logo changes require an explicit user action.</sys:String>
 </ResourceDictionary>

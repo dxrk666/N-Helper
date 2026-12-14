@@ -7,6 +7,7 @@ using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
 using NHelper.Diagnostics;
+using NHelper.Localization;
 
 namespace NHelper.Managers;
 
@@ -59,9 +60,20 @@ internal static class BootLogo
     }
 
     /// <summary>Re-encodes the picture and writes it to the ESP, then turns the firmware switch on.</summary>
-    public static bool Apply(string source, out string error)
+    public static bool Apply(string source, out string error, bool userInitiated = false)
     {
         error = string.Empty;
+        if (!userInitiated)
+        {
+            error = Loc.Get("NH_BootLogoUserActionRequired");
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(source))
+        {
+            error = "That file could not be read as a picture.";
+            return false;
+        }
 
         byte[] data;
         string name;
@@ -155,9 +167,14 @@ internal static class BootLogo
     }
 
     /// <summary>Deletes the picture and puts the firmware switch back the way it was found.</summary>
-    public static bool Restore(out string error)
+    public static bool Restore(out string error, bool userInitiated = false)
     {
         error = string.Empty;
+        if (!userInitiated)
+        {
+            error = Loc.Get("NH_BootLogoUserActionRequired");
+            return false;
+        }
         if (FindPartition() is not { } root)
         {
             error = "No EFI system partition was found.";

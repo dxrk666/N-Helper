@@ -1479,14 +1479,14 @@ public sealed class ExtraForm : NForm
                     ? "Установлен стандартный логотип Acer.\n\nДа — выбрать картинку загрузки (JPG/PNG/GIF)\nНет — восстановить настройки по умолчанию"
                     : "Default Acer boot logo is active.\n\nYes — choose custom boot image (JPG/PNG/GIF)\nNo — restore defaults");
 
-            var res = MessageBox.Show(prompt, "Boot Logo", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            var res = MessageBox.Show(this, prompt, "Boot Logo", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3);
             if (res == DialogResult.Cancel || IsDisposed) return;
 
             if (res == DialogResult.No)
             {
                 var restoreResult = await Task.Run(() =>
                 {
-                    bool ok = BootLogo.Restore(out var err);
+                    bool ok = BootLogo.Restore(out var err, userInitiated: true);
                     return (ok, err);
                 });
                 if (IsDisposed) return;
@@ -1507,7 +1507,7 @@ public sealed class ExtraForm : NForm
             string selectedFile = ofd.FileName;
             var applyResult = await Task.Run(() =>
             {
-                bool applied = BootLogo.Apply(selectedFile, out var applyErr);
+                bool applied = BootLogo.Apply(selectedFile, out var applyErr, userInitiated: true);
                 return (applied, applyErr);
             });
             if (IsDisposed) return;

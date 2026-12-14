@@ -188,12 +188,12 @@ public sealed class BiosEditorDialog : NForm
         if (s.Risk == BiosRisk.Dangerous)
         {
             var confirm = MessageBox.Show(
-                Loc.IsRussian
-                    ? $"Параметр BIOS «{s.Name}» помечен как критичный. Изменить его на «{val}»?"
-                    : $"BIOS setting '{s.Name}' is marked dangerous. Change it to '{val}'?",
-                AppIdentity.ProductName,
+                this,
+                AcerBiosManager.FormatDangerousSettingWarning(s.Name, val),
+                AcerBiosManager.GetDangerousSettingWarningTitle(),
                 MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning);
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
         }
 
@@ -220,5 +220,13 @@ public sealed class BiosEditorDialog : NForm
             if (!IsDisposed)
                 _btnApply.Enabled = true;
         }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && _txtPassword is { IsDisposed: false })
+            _txtPassword.Text = string.Empty;
+
+        base.Dispose(disposing);
     }
 }
