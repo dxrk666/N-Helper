@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -44,6 +45,16 @@ public static class DiagnosticsCollector
     public static string OutputDirectory { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppIdentity.DataFolderName, "diagnostics");
 
+    internal sealed record ExportInputs(
+        string OutputDirectory,
+        Dictionary<string, object?> Sections,
+        Dictionary<string, string> EventLogs,
+        IReadOnlyList<(string FileName, string Content)> LogFiles,
+        IReadOnlyList<(string FileName, string Content)> EcProbeFiles,
+        IReadOnlyList<string> InitialErrors,
+        string? BootLogoSummaryOverride = null,
+        DiagnosticsRedactor.RedactionContext? RedactionContext = null);
+
     public static async Task<DiagnosticsExportResult> ExportAsync(
         Func<CancellationToken, Task<Dictionary<string, object?>>>? gpuCollector = null,
         IProgress<string>? progress = null,
@@ -52,236 +63,287 @@ public static class DiagnosticsCollector
         Directory.CreateDirectory(OutputDirectory);
         CleanupOldTemporaryDirectories();
 
-        var temporaryDirectory = Path.Combine(OutputDirectory, $".tmp-{Guid.NewGuid():N}");
+        var errors = new List<string>();
+        var sections = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+
+        Logger.Info("Diagnostics: export started.");
+
+        progress?.Report("Collecting system information...");
+        var system = await CollectSectionAsync(
+            "system",
+            () => Task.Run(SystemInfoManager.GetDiagnosticsSnapshot, cancellationToken),
+            SystemTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (system != null)
+        {
+            system["process"] = BuildProcessSnapshot();
+            sections["system"] = system;
+        }
+
+        progress?.Report("Collecting N-Helper settings...");
+        var settings = await CollectSectionAsync(
+            "settings",
+            () => Task.Run(SettingsManager.GetAllValues, cancellationToken),
+            TimeSpan.FromSeconds(5),
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (settings != null)
+        {
+            sections["settings"] = settings;
+        }
+
+        // Scenes are plain settings; writing them beside the settings dump keeps a report
+        // self-explanatory without another collector.
+        try
+        {
+            var scenes = SceneStore.GetDiagnosticsSnapshot();
+            if (scenes != null) sections["scenes"] = scenes;
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"scenes: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        progress?.Report("Probing Acer WMI...");
+        var acer = await CollectSectionAsync(
+            "acer-wmi",
+            () => Task.Run(AcerWmiManager.GetDiagnosticsSnapshot, cancellationToken),
+            WmiTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (acer != null)
+        {
+            sections["acer"] = acer;
+        }
+
+        progress?.Report("Reading CPU power limits...");
+        var cpuPower = await CollectSectionAsync(
+            "cpu-power",
+            () => Task.Run(CpuPowerManager.GetDiagnosticsSnapshot, cancellationToken),
+            CpuTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (cpuPower != null)
+        {
+            sections["cpu-power"] = cpuPower;
+        }
+
+        progress?.Report("Inspecting Acer services...");
+        var acerServices = await CollectSectionAsync(
+            "acer-services",
+            () => Task.Run(AcerServiceManager.GetDiagnosticsSnapshot, cancellationToken),
+            WmiTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (acerServices != null)
+        {
+            sections["acer-services"] = acerServices;
+        }
+
+        progress?.Report("Reading display mode...");
+        var display = await CollectSectionAsync(
+            "display",
+            () => Task.Run(DisplayManager.GetDiagnosticsSnapshot, cancellationToken),
+            DisplayTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (display != null)
+        {
+            sections["display"] = display;
+        }
+
+        progress?.Report("Reading audio preset...");
+        var audio = await CollectSectionAsync(
+            "audio",
+            () => Task.Run(DtsTrueHarmony.GetDiagnosticsSnapshot, cancellationToken),
+            DisplayTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (audio != null)
+        {
+            sections["audio"] = audio;
+        }
+
+        progress?.Report("Reading microphone...");
+        var microphone = await CollectSectionAsync(
+            "microphone",
+            () => Task.Run(MicrophoneManager.GetDiagnosticsSnapshot, cancellationToken),
+            DisplayTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (microphone != null)
+        {
+            sections["microphone"] = microphone;
+        }
+
+        progress?.Report("Reading the lighting sync...");
+        var lightingSync = await CollectSectionAsync(
+            "lighting-sync",
+            () => Task.Run(LightingSync.GetDiagnosticsSnapshot, cancellationToken),
+            DisplayTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (lightingSync != null)
+        {
+            sections["lighting-sync"] = lightingSync;
+        }
+
+        progress?.Report("Querying startup task...");
+        var startup = await CollectSectionAsync(
+            "startup",
+            () => Task.Run(StartupManager.GetDiagnosticsSnapshot, cancellationToken),
+            StartupTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (startup != null)
+        {
+            sections["startup"] = startup;
+        }
+
+        progress?.Report("Reading update state...");
+        var update = await CollectSectionAsync(
+            "update",
+            () => Task.Run(UpdateManager.GetDiagnosticsSnapshot, cancellationToken),
+            TimeSpan.FromSeconds(10),
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (update != null)
+        {
+            sections["update"] = update;
+        }
+
+        progress?.Report("Reading GPU state...");
+        Func<Task<Dictionary<string, object?>>> collectGpu = gpuCollector != null
+            ? () => gpuCollector(cancellationToken)
+            : () => CollectGpuWithTemporaryManagerAsync(cancellationToken);
+        var gpu = await CollectSectionAsync(
+            "gpu",
+            collectGpu,
+            GpuTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        if (gpu != null)
+        {
+            sections["gpu"] = gpu;
+        }
+
+        progress?.Report("Collecting recent event-log excerpts...");
+        var events = await CollectSectionAsync(
+            "events",
+            () => CollectEventLogsAsync(cancellationToken),
+            EventTimeout,
+            errors,
+            cancellationToken).ConfigureAwait(false);
+
+        progress?.Report("Copying log files...");
+        var logFiles = ReadLogFiles(errors);
+        var ecProbeFiles = ReadEcProbeFiles(errors);
+
+        var result = PackageBundle(
+            new ExportInputs(
+                OutputDirectory,
+                sections,
+                events ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                logFiles,
+                ecProbeFiles,
+                errors),
+            progress);
+
+        Logger.Info($"Diagnostics: export completed ({result.ZipPath}, {new FileInfo(result.ZipPath).Length} bytes, " +
+                    $"{result.ErrorCount} section error(s)).");
+        return result;
+    }
+
+    internal static DiagnosticsExportResult ExportBundleFromInputs(ExportInputs inputs) =>
+        PackageBundle(inputs);
+
+    private static DiagnosticsExportResult PackageBundle(
+        ExportInputs inputs,
+        IProgress<string>? progress = null)
+    {
+        Directory.CreateDirectory(inputs.OutputDirectory);
+
+        var temporaryDirectory = Path.Combine(inputs.OutputDirectory, $".tmp-{Guid.NewGuid():N}");
         Directory.CreateDirectory(temporaryDirectory);
 
-        var errors = new List<string>();
+        var context = inputs.RedactionContext ?? DiagnosticsRedactor.RedactionContext.FromEnvironment();
+        var errors = new List<string>(inputs.InitialErrors);
         var report = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
-            Logger.Info("Diagnostics: export started.");
-
-            progress?.Report("Collecting system information...");
-            var system = await CollectSectionAsync(
-                "system",
-                () => Task.Run(SystemInfoManager.GetDiagnosticsSnapshot, cancellationToken),
-                SystemTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (system != null)
+            foreach (var pair in inputs.Sections)
             {
-                system["process"] = BuildProcessSnapshot();
-                report["system"] = system;
-                WriteJson(temporaryDirectory, "system.json", system);
+                if (pair.Value == null) continue;
+                report[pair.Key] = WriteJson(temporaryDirectory, GetSectionFileName(pair.Key), pair.Value, context);
             }
 
-            progress?.Report("Collecting N-Helper settings...");
-            var settings = await CollectSectionAsync(
-                "settings",
-                () => Task.Run(SettingsManager.GetAllValues, cancellationToken),
-                TimeSpan.FromSeconds(5),
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (settings != null)
+            foreach (var pair in inputs.EventLogs)
             {
-                report["settings"] = settings;
-                WriteJson(temporaryDirectory, "nhelper-settings.json", settings);
+                WriteText(temporaryDirectory, $"events-{pair.Key.ToLowerInvariant()}.txt", pair.Value, context);
             }
 
-            // Scenes are plain settings; writing them beside the settings dump keeps a report
-            // self-explanatory without another collector.
-            try
+            var logCount = 0;
+            foreach (var (fileName, content) in inputs.LogFiles)
             {
-                var scenes = SceneStore.GetDiagnosticsSnapshot();
-                report["scenes"] = scenes;
-                WriteJson(temporaryDirectory, "scenes.json", scenes);
-            }
-            catch (Exception ex)
-            {
-                errors.Add($"scenes: {ex.GetType().Name}: {ex.Message}");
+                WriteText(temporaryDirectory, Path.Combine("logs", Path.GetFileName(fileName)), content, context);
+                logCount++;
             }
 
-            progress?.Report("Probing Acer WMI...");
-            var acer = await CollectSectionAsync(
-                "acer-wmi",
-                () => Task.Run(AcerWmiManager.GetDiagnosticsSnapshot, cancellationToken),
-                WmiTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (acer != null)
+            var probeCount = 0;
+            foreach (var (fileName, content) in inputs.EcProbeFiles)
             {
-                report["acer"] = acer;
-                WriteJson(temporaryDirectory, "acer-wmi.json", acer);
+                var safeName = Path.GetFileName(fileName);
+                var relativePath = Path.Combine("ec-probe", safeName);
+                if (Path.GetExtension(safeName).Equals(".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    WritePreRedactedText(
+                        temporaryDirectory,
+                        relativePath,
+                        DiagnosticsRedactor.RedactJsonText(content, context));
+                }
+                else
+                {
+                    WriteText(temporaryDirectory, relativePath, content, context);
+                }
+
+                probeCount++;
             }
 
-            progress?.Report("Reading CPU power limits...");
-            var cpuPower = await CollectSectionAsync(
-                "cpu-power",
-                () => Task.Run(CpuPowerManager.GetDiagnosticsSnapshot, cancellationToken),
-                CpuTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (cpuPower != null)
-            {
-                report["cpu-power"] = cpuPower;
-                WriteJson(temporaryDirectory, "cpu-power.json", cpuPower);
-            }
-
-            progress?.Report("Inspecting Acer services...");
-            var acerServices = await CollectSectionAsync(
-                "acer-services",
-                () => Task.Run(AcerServiceManager.GetDiagnosticsSnapshot, cancellationToken),
-                WmiTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (acerServices != null)
-            {
-                report["acer-services"] = acerServices;
-                WriteJson(temporaryDirectory, "acer-services.json", acerServices);
-            }
-
-            progress?.Report("Reading display mode...");
-            var display = await CollectSectionAsync(
-                "display",
-                () => Task.Run(DisplayManager.GetDiagnosticsSnapshot, cancellationToken),
-                DisplayTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (display != null)
-            {
-                report["display"] = display;
-                WriteJson(temporaryDirectory, "display.json", display);
-            }
-
-            progress?.Report("Reading audio preset...");
-            var audio = await CollectSectionAsync(
-                "audio",
-                () => Task.Run(DtsTrueHarmony.GetDiagnosticsSnapshot, cancellationToken),
-                DisplayTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (audio != null)
-            {
-                report["audio"] = audio;
-                WriteJson(temporaryDirectory, "audio.json", audio);
-            }
-
-            progress?.Report("Reading microphone...");
-            var microphone = await CollectSectionAsync(
-                "microphone",
-                () => Task.Run(MicrophoneManager.GetDiagnosticsSnapshot, cancellationToken),
-                DisplayTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (microphone != null)
-            {
-                report["microphone"] = microphone;
-                WriteJson(temporaryDirectory, "microphone.json", microphone);
-            }
-
-            progress?.Report("Reading the lighting sync...");
-            var lightingSync = await CollectSectionAsync(
-                "lighting-sync",
-                () => Task.Run(LightingSync.GetDiagnosticsSnapshot, cancellationToken),
-                DisplayTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (lightingSync != null)
-            {
-                report["lighting-sync"] = lightingSync;
-                WriteJson(temporaryDirectory, "lighting-sync.json", lightingSync);
-            }
-
-            progress?.Report("Querying startup task...");
-            var startup = await CollectSectionAsync(
-                "startup",
-                () => Task.Run(StartupManager.GetDiagnosticsSnapshot, cancellationToken),
-                StartupTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (startup != null)
-            {
-                report["startup"] = startup;
-                WriteJson(temporaryDirectory, "startup.json", startup);
-            }
-
-            progress?.Report("Reading update state...");
-            var update = await CollectSectionAsync(
-                "update",
-                () => Task.Run(UpdateManager.GetDiagnosticsSnapshot, cancellationToken),
-                TimeSpan.FromSeconds(10),
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (update != null)
-            {
-                report["update"] = update;
-                WriteJson(temporaryDirectory, "updates.json", update);
-            }
-
-            progress?.Report("Reading GPU state...");
-            Func<Task<Dictionary<string, object?>>> collectGpu = gpuCollector != null
-                ? () => gpuCollector(cancellationToken)
-                : () => CollectGpuWithTemporaryManagerAsync(cancellationToken);
-            var gpu = await CollectSectionAsync(
-                "gpu",
-                collectGpu,
-                GpuTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (gpu != null)
-            {
-                report["gpu"] = gpu;
-                WriteJson(temporaryDirectory, "gpu.json", gpu);
-            }
-
-            progress?.Report("Collecting recent event-log excerpts...");
-            var events = await CollectSectionAsync(
-                "events",
-                () => CollectEventLogsAsync(cancellationToken),
-                EventTimeout,
-                errors,
-                cancellationToken).ConfigureAwait(false);
-
-            if (events != null)
-            {
-                foreach (var pair in events)
-                    WriteText(temporaryDirectory, $"events-{pair.Key.ToLowerInvariant()}.txt", pair.Value);
-            }
-
-            progress?.Report("Copying log files...");
-            var logCount = CopyLogFiles(temporaryDirectory, errors);
-            var probeCount = CopyEcProbeFiles(temporaryDirectory, errors);
-
-            WriteText(temporaryDirectory, "summary.txt",
-                BuildSummary(report, errors, logCount, probeCount));
-            WriteText(temporaryDirectory, "errors.txt",
+            WriteText(
+                temporaryDirectory,
+                "summary.txt",
+                BuildSummary(report, errors, logCount, probeCount, inputs.BootLogoSummaryOverride),
+                context);
+            WriteText(
+                temporaryDirectory,
+                "errors.txt",
                 errors.Count == 0
                     ? "No diagnostic sections failed.\n"
-                    : string.Join(Environment.NewLine, errors.Select(error => $"- {error}")) + Environment.NewLine);
-            WriteText(temporaryDirectory, "README.txt", BuildReadme());
+                    : string.Join(Environment.NewLine, errors.Select(error => $"- {error}")) + Environment.NewLine,
+                context);
+            WriteText(temporaryDirectory, "README.txt", BuildReadme(), context);
 
             var manifest = BuildManifest(temporaryDirectory, errors);
-            WriteJson(temporaryDirectory, "manifest.json", manifest);
+            WriteJson(temporaryDirectory, "manifest.json", manifest, context);
 
-            var zipPath = GetZipPath();
+            var zipPath = GetZipPath(inputs.OutputDirectory);
             progress?.Report("Creating ZIP...");
             ZipFile.CreateFromDirectory(temporaryDirectory, zipPath, CompressionLevel.Optimal, false);
 
-            Logger.Info($"Diagnostics: export completed ({zipPath}, {new FileInfo(zipPath).Length} bytes, " +
-                        $"{errors.Count} section error(s)).");
             return new DiagnosticsExportResult(zipPath, errors.Count);
         }
         finally
@@ -289,6 +351,14 @@ public static class DiagnosticsCollector
             try { Directory.Delete(temporaryDirectory, recursive: true); } catch { }
         }
     }
+
+    private static string GetSectionFileName(string sectionKey) => sectionKey.ToLowerInvariant() switch
+    {
+        "settings" => "nhelper-settings.json",
+        "acer" => "acer-wmi.json",
+        "update" => "updates.json",
+        _ => $"{sectionKey}.json"
+    };
 
     public static void OpenInExplorer(string path)
     {
@@ -370,16 +440,14 @@ public static class DiagnosticsCollector
         return result;
     }
 
-    private static int CopyLogFiles(string temporaryDirectory, List<string> errors)
+    private static List<(string FileName, string Content)> ReadLogFiles(List<string> errors)
     {
-        var count = 0;
+        var files = new List<(string FileName, string Content)>();
         foreach (var path in Logger.GetLogFiles())
         {
             try
             {
-                var content = ReadAllTextShared(path);
-                WriteText(temporaryDirectory, Path.Combine("logs", Path.GetFileName(path)), content);
-                count++;
+                files.Add((Path.GetFileName(path), ReadAllTextShared(path)));
             }
             catch (Exception ex)
             {
@@ -389,20 +457,20 @@ public static class DiagnosticsCollector
             }
         }
 
-        return count;
+        return files;
     }
 
     /// <summary>
     /// The newest EC probe report, if one has been run. It is written outside the diagnostics
     /// directory, so without this a report someone was asked to run never reaches the bundle.
     /// </summary>
-    private static int CopyEcProbeFiles(string temporaryDirectory, List<string> errors)
+    private static List<(string FileName, string Content)> ReadEcProbeFiles(List<string> errors)
     {
-        var count = 0;
+        var files = new List<(string FileName, string Content)>();
 
         try
         {
-            if (!Directory.Exists(EcProbe.OutputDirectory)) return 0;
+            if (!Directory.Exists(EcProbe.OutputDirectory)) return files;
 
             // The JSON and its summary are written together, so the two newest files are one run.
             foreach (var path in Directory
@@ -412,10 +480,7 @@ public static class DiagnosticsCollector
             {
                 try
                 {
-                    WriteText(temporaryDirectory,
-                        Path.Combine("ec-probe", Path.GetFileName(path)),
-                        ReadAllTextShared(path));
-                    count++;
+                    files.Add((Path.GetFileName(path), ReadAllTextShared(path)));
                 }
                 catch (Exception ex)
                 {
@@ -428,7 +493,7 @@ public static class DiagnosticsCollector
             errors.Add($"ec-probe: {ex.Message}");
         }
 
-        return count;
+        return files;
     }
 
     private static string ReadAllTextShared(string path)
@@ -509,7 +574,8 @@ public static class DiagnosticsCollector
         Dictionary<string, object?> report,
         List<string> errors,
         int logCount,
-        int probeCount)
+        int probeCount,
+        string? bootLogoSummaryOverride = null)
     {
         var builder = new StringBuilder();
         builder.AppendLine("N-Helper Diagnostics");
@@ -555,7 +621,7 @@ public static class DiagnosticsCollector
                            $"gamingClass={Text(acer, "gamingClassAvailable")}, " +
                            $"batteryClass={Text(acer, "batteryClassAvailable")}, " +
                            $"profileBitmap={Text(profiles, "bitmap")}");
-        builder.AppendLine($"Boot logo: {BootLogo.Describe()}");
+        builder.AppendLine($"Boot logo: {bootLogoSummaryOverride ?? BootLogo.Describe()}");
 
         var telemetry = Section(acer, "telemetry");
         builder.AppendLine($"Acer telemetry: CPU {Text(telemetry, "cpuTemperatureC")} C / " +
@@ -722,30 +788,44 @@ public static class DiagnosticsCollector
         };
     }
 
-    private static void WriteJson(string directory, string fileName, object? value)
+    private static object? WriteJson(
+        string directory,
+        string fileName,
+        object? value,
+        DiagnosticsRedactor.RedactionContext context)
     {
-        var redacted = DiagnosticsRedactor.RedactObject(value);
+        var redacted = DiagnosticsRedactor.RedactObject(value, context);
         var json = JsonSerializer.Serialize(redacted, JsonOptions);
-        WriteText(directory, fileName, json);
+        WriteText(directory, fileName, json, context);
+        return redacted;
     }
 
-    private static void WriteText(string directory, string fileName, string content)
+    private static void WriteText(
+        string directory,
+        string fileName,
+        string content,
+        DiagnosticsRedactor.RedactionContext context)
+    {
+        WritePreRedactedText(directory, fileName, DiagnosticsRedactor.Redact(content, context));
+    }
+
+    private static void WritePreRedactedText(string directory, string fileName, string redactedContent)
     {
         var path = Path.Combine(directory, fileName);
         var parent = Path.GetDirectoryName(path);
         if (!string.IsNullOrWhiteSpace(parent)) Directory.CreateDirectory(parent);
 
-        File.WriteAllText(path, DiagnosticsRedactor.Redact(content), new UTF8Encoding(false));
+        File.WriteAllText(path, redactedContent, new UTF8Encoding(false));
     }
 
-    private static string GetZipPath()
+    private static string GetZipPath(string outputDirectory)
     {
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
         var baseName = $"NHelper-Diagnostics-{stamp}";
-        var path = Path.Combine(OutputDirectory, baseName + ".zip");
+        var path = Path.Combine(outputDirectory, baseName + ".zip");
 
         for (var suffix = 1; File.Exists(path); suffix++)
-            path = Path.Combine(OutputDirectory, $"{baseName}-{suffix}.zip");
+            path = Path.Combine(outputDirectory, $"{baseName}-{suffix}.zip");
 
         return path;
     }
@@ -797,9 +877,9 @@ public static class DiagnosticsCollector
     {
         if (parent != null &&
             parent.TryGetValue(key, out var value) &&
-            value is IEnumerable<Dictionary<string, object?>> rows)
+            value is IEnumerable rows and not string)
         {
-            return rows.ToList();
+            return rows.OfType<Dictionary<string, object?>>().ToList();
         }
 
         return new List<Dictionary<string, object?>>();
