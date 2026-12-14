@@ -2109,7 +2109,7 @@ public sealed class NHelperEngine : IDisposable
                 await Task.Delay(2000, token).ConfigureAwait(false);
                 if (token.IsCancellationRequested) return;
                 Logger.Info($"Engine: reapplying saved keyboard lighting preset after mode switch to {profile}.");
-                LightingSync.ReapplySavedPreset();
+                LightingSync.ReapplySavedPreset(forceNudge: true);
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
             catch (Exception ex)

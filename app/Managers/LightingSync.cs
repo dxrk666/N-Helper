@@ -273,7 +273,7 @@ internal static class LightingSync
     /// Re-applies the saved preset immediately, for a hotkey outside the dashboard. Skipped while a
     /// sync session owns the LEDs, since the worker is writing them every frame anyway.
     /// </summary>
-    public static void ReapplySavedPreset()
+    public static void ReapplySavedPreset(bool forceNudge = false)
     {
         lock (LifecycleGate)
         {
@@ -281,7 +281,7 @@ internal static class LightingSync
             var syncVal = SettingsManager.Get("KbSyncEnabled", -1);
             var syncOn = syncVal >= 0 ? syncVal == 1 : SettingsManager.Get("KbScreenSync", 0) == 1;
             if (syncOn) return;
-            RestoreSavedPreset();
+            RestoreSavedPreset(forceNudge);
         }
     }
 
@@ -947,7 +947,7 @@ internal static class LightingSync
     }
 
     /// <summary>Puts the keyboard back on the preset that was in use before sync started.</summary>
-    private static void RestoreSavedPreset()
+    private static void RestoreSavedPreset(bool forceNudge = false)
     {
         try
         {
@@ -956,7 +956,7 @@ internal static class LightingSync
                 // A five-step backlight has no controller to restore: the EC level is the lighting.
                 // This runs without the sync worker (a mode change or startup), so the worker's own
                 // _brightnessOnly flag is not set yet and cannot be used as the gate here.
-                RestoreBrightness();
+                RestoreBrightness(forceNudge);
                 return;
             }
 
@@ -1041,12 +1041,12 @@ internal static class LightingSync
     internal static int ResolveSavedBrightnessLevel(int primaryPct, int legacyLevel) =>
         primaryPct >= 0 ? Math.Clamp(primaryPct, 0, 100) : Math.Clamp(legacyLevel, 0, 100);
 
-    private static void RestoreBrightness()
+    private static void RestoreBrightness(bool forceNudge = false)
     {
         var level = ResolveSavedBrightnessLevel(
             SettingsManager.Get(NHelperEngine.KeyboardBrightnessKey, -1),
             SettingsManager.Get("KbBrightLevel", 100));
-        if (AcerWmiManager.SetKeyboardBrightness(level))
+        if (AcerWmiManager.SetKeyboardBrightness(level, forceNudge: forceNudge))
             Logger.Info($"Lighting sync: restored the backlight to {level}%.");
         else
             Logger.Warn("Lighting sync: could not restore the backlight level.");

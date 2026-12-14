@@ -332,6 +332,36 @@ public class PreReleaseBugFixTests
         Assert.Equal("keep-me", table["SafeTableKey"]);
     }
 
+    [Theory]
+    [InlineData(0, 25)]
+    [InlineData(25, 0)]
+    [InlineData(50, 25)]
+    [InlineData(75, 50)]
+    [InlineData(100, 75)]
+    public void PickNudgeBrightnessLevel_FullScale_StepsDownExceptAtZero(int targetLevel, int expected)
+        => Assert.Equal(expected, AcerWmiManager.PickNudgeBrightnessLevel(targetLevel, AcerWmiManager.DefaultKeyboardBrightnessLevels));
+
+    [Theory]
+    [InlineData(0, 50)]
+    [InlineData(50, 0)]
+    [InlineData(100, 50)]
+    public void PickNudgeBrightnessLevel_ReducedScale_SelectsAdjacentStep(int targetLevel, int expected)
+        => Assert.Equal(expected, AcerWmiManager.PickNudgeBrightnessLevel(targetLevel, new[] { 0, 50, 100 }));
+
+    [Fact]
+    public void PickNudgeBrightnessLevel_DegenerateAndOffScaleCases_BehaveAsSpecified()
+    {
+        Assert.Null(AcerWmiManager.PickNudgeBrightnessLevel(50, null!));
+        Assert.Null(AcerWmiManager.PickNudgeBrightnessLevel(50, Array.Empty<int>()));
+        Assert.Null(AcerWmiManager.PickNudgeBrightnessLevel(100, new[] { 100 }));
+        Assert.Null(AcerWmiManager.PickNudgeBrightnessLevel(50, new[] { 50, 50 }));
+
+        // Off-scale / intermediate targets select the closest distinct step, preferring lower on ties.
+        Assert.Equal(0, AcerWmiManager.PickNudgeBrightnessLevel(10, AcerWmiManager.DefaultKeyboardBrightnessLevels));
+        Assert.Equal(25, AcerWmiManager.PickNudgeBrightnessLevel(30, AcerWmiManager.DefaultKeyboardBrightnessLevels));
+        Assert.Equal(0, AcerWmiManager.PickNudgeBrightnessLevel(50, new[] { 0, 100 }));
+    }
+
     private sealed class RegistryValueGuard : IDisposable
     {
         private readonly bool _accessible;

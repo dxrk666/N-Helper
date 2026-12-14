@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Management;
+using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Enums;
@@ -487,6 +488,46 @@ public static class AcerWmiManager
         KeyboardBrightnessLevels.MinBy(level => Math.Abs(level - percent));
 
     /// <summary>
+    /// Selects an adjacent valid brightness step to write before the target level when nudging a
+    /// firmware whose cached WMI level drifted out of sync with the EC. Prefers stepping down to
+    /// avoid an upward flash; falls back to the closest distinct step (preferring lower on ties).
+    /// </summary>
+    internal static int? PickNudgeBrightnessLevel(int targetLevel, IReadOnlyList<int> levels)
+    {
+        if (levels is null || levels.Count < 2) return null;
+
+        var index = -1;
+        for (var i = 0; i < levels.Count; i++)
+        {
+            if (levels[i] == targetLevel)
+            {
+                index = i;
+                break;
+            }
+        }
+
+        if (index > 0 && levels[index - 1] != targetLevel)
+            return levels[index - 1];
+
+        int? closest = null;
+        var bestDistance = long.MaxValue;
+        for (var i = 0; i < levels.Count; i++)
+        {
+            var candidate = levels[i];
+            if (candidate == targetLevel) continue;
+
+            var distance = Math.Abs((long)candidate - targetLevel);
+            if (distance < bestDistance || (distance == bestDistance && candidate < closest!.Value))
+            {
+                closest = candidate;
+                bestDistance = distance;
+            }
+        }
+
+        return closest;
+    }
+
+    /// <summary>
     /// Reads the levels learned on a previous run. Cheap and write-free, so the tray can call it
     /// before starting the beat effect without touching the backlight.
     /// </summary>
@@ -644,18 +685,40 @@ public static class AcerWmiManager
         return ((int)((raw >> 32) & 0xFF), (int)((raw >> 40) & 0xFF));
     }
 
+    private static ulong BuildKeyboardBacklightCommand(int level, int hotkey, int timeoutSeconds) =>
+        ((ulong)level << 32) | ((ulong)hotkey << 8) | ((ulong)timeoutSeconds << 40) | KeyboardAutoOffFlags;
+
     /// <summary>
     /// Sets the brightness through <c>APGeAction</c>, keeping the timeout it reports, and verifies the
-    /// level by reading it back.
+    /// level by reading it back. When <paramref name="forceNudge"/> is true, writes an adjacent step
+    /// first so firmware whose WMI cache drifted from the EC still applies <paramref name="brightness"/>.
     /// </summary>
-    public static bool SetWmiKeyboardBrightness(int brightness, bool verify = true)
+    public static bool SetWmiKeyboardBrightness(int brightness, bool verify = true, bool forceNudge = false)
     {
         var hotkey = KeyboardAutoOffHotkey();
         var level = NearestKeyboardBrightness(brightness);
+        if (forceNudge) _backlightTimeoutCache = null;
         var timeout = CachedBacklightTimeout();
 
-        var value = ((ulong)level << 32) | ((ulong)hotkey << 8) | ((ulong)timeout << 40)
-                    | KeyboardAutoOffFlags;
+        if (forceNudge)
+        {
+            var nudge = PickNudgeBrightnessLevel(level, KeyboardBrightnessLevels);
+            if (nudge.HasValue)
+            {
+                if (TryWriteActionFunction(BuildKeyboardBacklightCommand(nudge.Value, hotkey, timeout)))
+                {
+                    Logger.Info($"WMI: nudged keyboard backlight via {nudge.Value}% before setting {level}%.");
+                    Thread.Sleep(60);
+                }
+                else
+                {
+                    _backlightTimeoutCache = null;
+                    Logger.Warn($"WMI: keyboard backlight nudge write ({nudge.Value}%) failed.");
+                }
+            }
+        }
+
+        var value = BuildKeyboardBacklightCommand(level, hotkey, timeout);
 
         if (!TryWriteActionFunction(value))
         {
@@ -683,7 +746,7 @@ public static class AcerWmiManager
     /// Sets the keyboard brightness on whichever path this model has: the EC HID interface first,
     /// then <c>APGeAction</c>. The level is snapped to what the firmware keeps.
     /// </summary>
-    public static bool SetKeyboardBrightness(int brightness, bool verify = true)
+    public static bool SetKeyboardBrightness(int brightness, bool verify = true, bool forceNudge = false)
     {
         var level = NearestKeyboardBrightness(brightness);
 
@@ -703,7 +766,7 @@ public static class AcerWmiManager
             AcerCapabilitiesProvider.Invalidate();
         }
 
-        return SetWmiKeyboardBrightness(level, verify);
+        return SetWmiKeyboardBrightness(level, verify, forceNudge);
     }
 
     private const ulong KeyboardAutoOffFlags = 0x00080002;
