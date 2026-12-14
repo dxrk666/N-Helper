@@ -7,6 +7,7 @@ using System.Threading;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 using NHelper.Diagnostics;
+using NHelper.Helpers;
 
 namespace NHelper.Managers;
 
@@ -33,6 +34,7 @@ internal static class PawnIo
 
     private static string? _cpuVendor;
     private static volatile int _installed = -1;
+    private static volatile int _antiCheatPaused = -1;
     private static bool _pmTableResolved;
     private static DateTime _pmTableRetryAfterUtc = DateTime.MinValue;
     private static bool _pmTableBackoffLogged;
@@ -41,6 +43,11 @@ internal static class PawnIo
     private static Mutex? _pciMutex;
     private static int _pciMutexInitAttempted;
 
+    static PawnIo()
+    {
+        AppEvents.SettingsImported += ReloadAntiCheatPausedCache;
+    }
+
     public static bool HasIntelCpu => string.Equals(GetCpuVendor(), "GenuineIntel", StringComparison.Ordinal);
     public static bool HasAmdCpu => string.Equals(GetCpuVendor(), "AuthenticAMD", StringComparison.Ordinal);
 
@@ -48,14 +55,37 @@ internal static class PawnIo
     /// True when the user engaged Anti-Cheat Mode (driver paused/unloaded). While true, N-Helper
     /// never opens \Device\PawnIO and operates 100% driverless via Acer EC WMI.
     /// </summary>
-    public static bool IsAntiCheatPaused => SettingsManager.Get(AntiCheatPausedKey, 0) == 1;
+    public static bool IsAntiCheatPaused
+    {
+        get
+        {
+            var cached = _antiCheatPaused;
+            if (cached >= 0) return cached == 1;
+
+            var fresh = SettingsManager.Get(AntiCheatPausedKey, 0) == 1 ? 1 : 0;
+            var prior = Interlocked.CompareExchange(ref _antiCheatPaused, fresh, -1);
+            return (prior >= 0 ? prior : fresh) == 1;
+        }
+    }
 
     public static void SetAntiCheatPaused(bool paused)
     {
+        Interlocked.Exchange(ref _antiCheatPaused, paused ? 1 : 0);
         SettingsManager.Save(AntiCheatPausedKey, paused ? 1 : 0);
         if (paused) CloseAllChannels();
         else ResetInstalledCache();
     }
+
+    internal static void ReloadAntiCheatPausedCache() =>
+        Interlocked.Exchange(ref _antiCheatPaused, -1);
+
+    internal static void SetAntiCheatPausedCache(bool? overrideState) =>
+        Interlocked.Exchange(ref _antiCheatPaused, overrideState switch
+        {
+            true => 1,
+            false => 0,
+            null => -1
+        });
 
     public static bool IsInstalled
     {

@@ -13,6 +13,17 @@ namespace NHelper.Diagnostics;
 /// </summary>
 public static class DiagnosticsRedactor
 {
+    private static readonly HashSet<string> SensitiveKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SerialNumber",
+        "BIOSSerialNumber",
+        "BaseBoardSerial",
+        "UUID",
+        "SystemUuid",
+        "AssetTag",
+        "MachineGuid"
+    };
+
     private static readonly Regex DomainUserPattern = new(
         @"\b[^\s\\]+\\" + Regex.Escape(Environment.UserName) + @"\b(?!\\)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -100,8 +111,18 @@ public static class DiagnosticsRedactor
             case IDictionary<string, object?> dictionary:
                 return dictionary.ToDictionary(
                     pair => pair.Key,
-                    pair => RedactObject(pair.Value),
+                    pair => RedactDictionaryValue(pair.Key, pair.Value),
                     StringComparer.OrdinalIgnoreCase);
+            case IDictionary dictionary:
+            {
+                var redacted = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                foreach (DictionaryEntry entry in dictionary)
+                {
+                    var key = entry.Key?.ToString() ?? string.Empty;
+                    redacted[key] = RedactDictionaryValue(key, entry.Value);
+                }
+                return redacted;
+            }
             case IEnumerable<object?> enumerable:
                 return enumerable.Select(RedactObject).ToList();
             case IEnumerable enumerable:
@@ -109,5 +130,17 @@ public static class DiagnosticsRedactor
             default:
                 return value;
         }
+    }
+
+    private static object? RedactDictionaryValue(string key, object? value)
+    {
+        if (SensitiveKeys.Contains(key) &&
+            value is not null &&
+            (value is not string text || text.Length > 0))
+        {
+            return "<redacted>";
+        }
+
+        return RedactObject(value);
     }
 }

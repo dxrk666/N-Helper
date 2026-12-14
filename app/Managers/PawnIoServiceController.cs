@@ -58,8 +58,8 @@ public static class PawnIoServiceController
             PawnIo.SetAntiCheatPaused(true);
             AppEvents.RaisePawnIoStateChanged();
 
-            // Give sibling process (tray or dashboard) a moment to release its device handles.
-            await Task.Delay(350).ConfigureAwait(false);
+            // Brief settle window so any in-flight handle close finishes before stopping the driver.
+            await Task.Delay(50).ConfigureAwait(false);
 
             var raw = QueryRawServiceState();
             if (raw is null)

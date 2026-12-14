@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using NHelper.Diagnostics;
 using NHelper.Engine;
 using NHelper.Enums;
@@ -38,6 +39,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private EventWaitHandle? _showEvent;
     private RegisteredWaitHandle? _showWaitReg;
     private readonly Control _uiMarshal;
+    private readonly Font _menuBoldFont = new("Segoe UI", 9f, FontStyle.Bold);
     private bool _exiting;
 
     public TrayApplicationContext(NHelperEngine engine)
@@ -68,6 +70,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         AppEvents.AppearanceChanged += () => RunOnUi(RefreshTrayIconAndMenu);
         AppEvents.LanguageChanged += () => RunOnUi(RebuildTrayMenu);
+        SystemEvents.SessionEnded += OnSessionEnded;
 
         _engine.Start();
         RefreshTrayIcon(force: true);
@@ -265,7 +268,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void PopulateMenu(ContextMenuStrip menu)
     {
-        var openItem = new ToolStripMenuItem(Loc.Get("NH_TrayShow")) { Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+        var openItem = new ToolStripMenuItem(Loc.Get("NH_TrayShow")) { Font = _menuBoldFont };
         openItem.Click += (_, _) => ShowMainPopup();
         menu.Items.Add(openItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -377,12 +380,21 @@ public sealed class TrayApplicationContext : ApplicationContext
         catch { }
     }
 
+    private void OnSessionEnded(object? sender, SessionEndedEventArgs e)
+    {
+        _exiting = true;
+        try { KeepAwake.Apply(false, false); } catch { }
+        try { _engine.Dispose(); } catch { }
+        try { CrashGuard.MarkAllClean(); } catch { }
+    }
+
     private void QuitApplication()
     {
         if (_exiting) return;
         _exiting = true;
 
         Logger.Info("Tray: exiting N-Helper cleanly.");
+        SystemEvents.SessionEnded -= OnSessionEnded;
         try { KeepAwake.Apply(false, false); } catch { }
         try { _showWaitReg?.Unregister(null); } catch { }
         try { _showEvent?.Dispose(); } catch { }
@@ -391,6 +403,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _trayIcon.Dispose();
         _currentTrayIcon?.Dispose();
         _trayMenu.Dispose();
+        _menuBoldFont.Dispose();
 
         _overlay?.Dispose();
         _osd.Dispose();
