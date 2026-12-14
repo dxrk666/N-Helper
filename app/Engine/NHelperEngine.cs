@@ -17,14 +17,6 @@ using NHelper.Ui;
 
 namespace NHelper.Engine;
 
-public enum PreviewHardwareProfile
-{
-    AmdNitroOrange = 0,
-    IntelNitroRgbRed = 1,
-    PredatorBlue = 2,
-    IgpuOnly = 3
-}
-
 public sealed record NTelemetrySnapshot(
     int CpuTempC,
     double? CpuWatts,
@@ -146,7 +138,7 @@ public sealed class NHelperEngine : IDisposable
 
         if (previewMode)
         {
-            SeedPreviewState(previewProfile);
+            ApplyPreviewState(PreviewStateFactory.Create(previewProfile));
         }
         else
         {
@@ -188,24 +180,10 @@ public sealed class NHelperEngine : IDisposable
     public bool CoolBoostEnabled { get; private set; }
     public bool CalibrationSupported { get; private set; } = true;
 
-    public IReadOnlyList<PowerProfile> GetAllowedModes(bool isAc)
-    {
-        if (!_previewMode)
-            return AcerWmiManager.AllowedProfileChoices(isAc);
-
-        return _previewProfile switch
-        {
-            PreviewHardwareProfile.IntelNitroRgbRed => isAc
-                ? new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance }
-                : new[] { PowerProfile.Quiet, PowerProfile.Balanced },
-            PreviewHardwareProfile.IgpuOnly => isAc
-                ? new[] { PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance }
-                : new[] { PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced },
-            _ => isAc
-                ? new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo }
-                : new[] { PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced }
-        };
-    }
+    public IReadOnlyList<PowerProfile> GetAllowedModes(bool isAc) =>
+        _previewMode
+            ? PreviewStateFactory.GetAllowedModes(_previewProfile, isAc)
+            : AcerWmiManager.AllowedProfileChoices(isAc);
 
     public PowerProfile CurrentProfile { get; private set; } = PowerProfile.Balanced;
     public AppFanMode CurrentFanMode { get; private set; } = AppFanMode.Auto;
@@ -395,159 +373,51 @@ public sealed class NHelperEngine : IDisposable
         StateChanged?.Invoke();
     }
 
-    private void SeedPreviewState(PreviewHardwareProfile profile)
+    private void ApplyPreviewState(PreviewHardwareState state)
     {
-        switch (profile)
-        {
-            case PreviewHardwareProfile.IntelNitroRgbRed:
-                ModelName = "Nitro AN515-58";
-                CpuName = "Core i7-12700H";
-                GpuName = "RTX 3070 Ti";
-                IgpuName = "Iris Xe";
-                HasNvidiaGpu = true;
-                IsAdvancedOptimus = false;
-                IsAmdCpu = false;
-                IsIntelCpu = true;
-                IsPredator = false;
-                SupportedRefreshRates = new[] { 60, 144 };
-                KeyboardBrightnessSteps = new[] { 0, 25, 50, 75, 100 };
-                IsRgbKeyboard = true;
-                RgbEffectsWritable = true;
-                CurrentRgbEffect = KeyboardEffect.Breathing;
-                CurrentRgbColor = NTheme.NitroRedAccent;
-                RgbBrightness = 100;
-                CoolBoostSupported = true;
-                CoolBoostEnabled = true;
-                CalibrationSupported = true;
-                CurrentProfile = PowerProfile.Performance;
-                CurrentMuxMode = GpuMuxMode.Hybrid;
-                GpuMuxSupported = true;
-                CurrentRefreshHz = 144;
-                LcdOverdriveSupported = true;
-                LcdOverdriveEnabled = true;
-                DtsAvailable = true;
-                CurrentDtsPreset = "APO4-Automatic";
-                Telemetry = new NTelemetrySnapshot(
-                    CpuTempC: 58, CpuWatts: 28.0, CpuClockMhz: 4100, CpuRpm: 2850,
-                    GpuTempC: 51, GpuRpm: 2600, GpuSleepingD3: false, GpuWatts: 42.0, GpuLoadPct: 38, GpuClockMhz: 1620,
-                    IgpuLoadPct: null, BatteryPct: 80, IsAcPower: true, IsCharging: false, BatteryRateW: 0.0,
-                    PawnState: PawnIoDriverState.Running, ActiveAppProfileName: null,
-                    CalibrationRunning: false, CalibrationStatusText: null,
-                    IntelPl1W: 45, IntelPl2W: 80, IntelAskPl1W: 65, IntelAskPl2W: 115);
-                break;
-
-            case PreviewHardwareProfile.PredatorBlue:
-                ModelName = "Predator PHN16-72";
-                CpuName = "Core i9-14900HX";
-                GpuName = "RTX 4070";
-                IgpuName = "Intel UHD";
-                HasNvidiaGpu = true;
-                IsAdvancedOptimus = true;
-                IsAmdCpu = false;
-                IsIntelCpu = true;
-                IsPredator = true;
-                SupportedRefreshRates = new[] { 60, 240 };
-                KeyboardBrightnessSteps = new[] { 0, 25, 50, 75, 100 };
-                IsRgbKeyboard = true;
-                RgbEffectsWritable = true;
-                CurrentRgbEffect = KeyboardEffect.Wave;
-                CurrentRgbColor = NTheme.PredatorBlueAccent;
-                RgbBrightness = 100;
-                CoolBoostSupported = false;
-                CalibrationSupported = true;
-                CurrentProfile = PowerProfile.Turbo;
-                GpuMuxSupported = false;
-                CurrentRefreshHz = 240;
-                LcdOverdriveSupported = true;
-                LcdOverdriveEnabled = true;
-                DtsAvailable = true;
-                CurrentDtsPreset = "APO4-Game3";
-                Telemetry = new NTelemetrySnapshot(
-                    CpuTempC: 62, CpuWatts: 48.0, CpuClockMhz: 4700, CpuRpm: 3400,
-                    GpuTempC: 57, GpuRpm: 3200, GpuSleepingD3: false, GpuWatts: 88.0, GpuLoadPct: 76, GpuClockMhz: 2340,
-                    IgpuLoadPct: null, BatteryPct: 80, IsAcPower: true, IsCharging: false, BatteryRateW: 0.0,
-                    PawnState: PawnIoDriverState.Running, ActiveAppProfileName: "Cyberpunk2077.exe",
-                    CalibrationRunning: false, CalibrationStatusText: null,
-                    IntelPl1W: 55, IntelPl2W: 110, IntelAskPl1W: 90, IntelAskPl2W: 157);
-                break;
-
-            case PreviewHardwareProfile.IgpuOnly:
-                ModelName = "Nitro V 15 (iGPU)";
-                CpuName = "Ryzen 5 7535HS";
-                GpuName = "Radeon 660M";
-                IgpuName = "Radeon 660M";
-                HasNvidiaGpu = false;
-                IsAdvancedOptimus = false;
-                IsAmdCpu = true;
-                IsIntelCpu = false;
-                IsPredator = false;
-                SupportedRefreshRates = new[] { 60 };
-                KeyboardBrightnessSteps = new[] { 0, 50, 100 };
-                IsRgbKeyboard = false;
-                CoolBoostSupported = false;
-                CalibrationSupported = false;
-                CurrentProfile = PowerProfile.Balanced;
-                GpuMuxSupported = false;
-                CurrentRefreshHz = 60;
-                LcdOverdriveSupported = false;
-                LcdOverdriveEnabled = false;
-                DtsAvailable = false;
-                Telemetry = new NTelemetrySnapshot(
-                    CpuTempC: 44, CpuWatts: 9.2, CpuClockMhz: 2950, CpuRpm: 1800,
-                    GpuTempC: 0, GpuRpm: 0, GpuSleepingD3: true, GpuWatts: null, GpuLoadPct: null, GpuClockMhz: null,
-                    IgpuLoadPct: 12, BatteryPct: 76, IsAcPower: false, IsCharging: false, BatteryRateW: 11.4,
-                    PawnState: PawnIoDriverState.NotInstalled, ActiveAppProfileName: null,
-                    CalibrationRunning: false, CalibrationStatusText: null);
-                break;
-
-            default:
-                ModelName = "Nitro ANV16-41";
-                CpuName = "Ryzen 7 8845HS";
-                GpuName = "RTX 4050";
-                IgpuName = "Radeon 780M";
-                HasNvidiaGpu = true;
-                IsAdvancedOptimus = false;
-                IsAmdCpu = true;
-                IsIntelCpu = false;
-                IsPredator = false;
-                SupportedRefreshRates = new[] { 60, 165 };
-                KeyboardBrightnessSteps = new[] { 0, 25, 50, 75, 100 };
-                IsRgbKeyboard = false;
-                CoolBoostSupported = false;
-                CalibrationSupported = true;
-                CurrentProfile = PowerProfile.Performance;
-                GpuMuxSupported = true;
-                CurrentMuxMode = GpuMuxMode.Hybrid;
-                CurrentRefreshHz = 165;
-                LcdOverdriveSupported = true;
-                LcdOverdriveEnabled = true;
-                DtsAvailable = true;
-                CurrentDtsPreset = "APO4-Game3";
-                Telemetry = new NTelemetrySnapshot(
-                    CpuTempC: 49, CpuWatts: 13.4, CpuClockMhz: 3820, CpuRpm: 2350,
-                    GpuTempC: 45, GpuRpm: 2200, GpuSleepingD3: true, GpuWatts: null, GpuLoadPct: null, GpuClockMhz: null,
-                    IgpuLoadPct: 8, BatteryPct: 80, IsAcPower: true, IsCharging: false, BatteryRateW: 0.0,
-                    PawnState: PawnIoDriverState.Running, ActiveAppProfileName: null,
-                    CalibrationRunning: false, CalibrationStatusText: null,
-                    CpuVcoreV: 1.11, PmStapmW: 45.0, PmSlowW: 50.0, PmFastW: 58.0, IgpuVramUsedMb: 420);
-                break;
-        }
-
-        CurrentFanMode = AppFanMode.Auto;
-        IsAcPower = profile != PreviewHardwareProfile.IgpuOnly;
-        WhisperModeEnabled = false;
-        CurrentRefreshMode = RefreshMode.Auto;
-        KeyboardBrightness = KeyboardBrightnessSteps.Contains(75) ? 75 : KeyboardBrightnessSteps[^1];
-        KeyboardAutoOff = true;
-        BatteryLimit80Enabled = true;
-        BatteryHealth = new SystemInfoManager.BatteryHealthInfo(57488, 55820, 38);
-        UsbChargingSupported = true;
-        UsbChargingEnabled = true;
-        UsbChargingFloor = 20;
-        KeepAwakeEnabled = false;
-        WinKeyLocked = false;
-        OverlayEnabled = false;
-        OsdToastsEnabled = true;
+        ModelName = state.ModelName;
+        CpuName = state.CpuName;
+        GpuName = state.GpuName;
+        IgpuName = state.IgpuName;
+        HasNvidiaGpu = state.HasNvidiaGpu;
+        IsAdvancedOptimus = state.IsAdvancedOptimus;
+        IsAmdCpu = state.IsAmdCpu;
+        IsIntelCpu = state.IsIntelCpu;
+        IsPredator = state.IsPredator;
+        SupportedRefreshRates = state.SupportedRefreshRates;
+        KeyboardBrightnessSteps = state.KeyboardBrightnessSteps;
+        IsRgbKeyboard = state.IsRgbKeyboard;
+        RgbEffectsWritable = state.RgbEffectsWritable;
+        CurrentRgbEffect = state.CurrentRgbEffect;
+        CurrentRgbColor = state.CurrentRgbColor;
+        RgbBrightness = state.RgbBrightness;
+        CoolBoostSupported = state.CoolBoostSupported;
+        CoolBoostEnabled = state.CoolBoostEnabled;
+        CalibrationSupported = state.CalibrationSupported;
+        CurrentProfile = state.CurrentProfile;
+        CurrentFanMode = state.CurrentFanMode;
+        IsAcPower = state.IsAcPower;
+        GpuMuxSupported = state.GpuMuxSupported;
+        CurrentMuxMode = state.CurrentMuxMode;
+        WhisperModeEnabled = state.WhisperModeEnabled;
+        CurrentRefreshMode = state.CurrentRefreshMode;
+        CurrentRefreshHz = state.CurrentRefreshHz;
+        LcdOverdriveSupported = state.LcdOverdriveSupported;
+        LcdOverdriveEnabled = state.LcdOverdriveEnabled;
+        KeyboardBrightness = state.KeyboardBrightness;
+        KeyboardAutoOff = state.KeyboardAutoOff;
+        CurrentDtsPreset = state.CurrentDtsPreset;
+        DtsAvailable = state.DtsAvailable;
+        BatteryLimit80Enabled = state.BatteryLimit80Enabled;
+        BatteryHealth = state.BatteryHealth;
+        UsbChargingSupported = state.UsbChargingSupported;
+        UsbChargingEnabled = state.UsbChargingEnabled;
+        UsbChargingFloor = state.UsbChargingFloor;
+        KeepAwakeEnabled = state.KeepAwakeEnabled;
+        WinKeyLocked = state.WinKeyLocked;
+        OverlayEnabled = state.OverlayEnabled;
+        OsdToastsEnabled = state.OsdToastsEnabled;
+        Telemetry = state.Telemetry;
     }
 
     private void LoadSavedPreferences()
