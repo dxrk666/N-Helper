@@ -1,0 +1,334 @@
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using NHelper.Diagnostics;
+using NHelper.Helpers;
+using NHelper.Hooks;
+using NHelper.Localization;
+using NHelper.Managers;
+
+namespace NHelper.Engine;
+
+internal interface IInputEventsHost
+{
+    bool IsPreviewMode { get; }
+    bool OverlayEnabled { get; }
+    bool WinKeyLocked { get; }
+    bool OsdToastsEnabled { get; }
+
+    Task CyclePowerModeAsync();
+    void SetOverlayEnabled(bool enabled);
+    void SetWinKeyLock(bool locked, bool showOsd);
+    void RequestToggleMainPopup();
+    void RequestStatusOsd(string title, string? subtitle);
+    void HandleSystemResume();
+    void HandlePowerSourceChanged(bool acOnline);
+}
+
+internal sealed class InputEventsCoordinator : IDisposable
+{
+    private readonly IInputEventsHost _host;
+    private readonly CancellationToken _stopToken;
+    private readonly object _nitroKeyGate = new();
+    private readonly object _modeKeyGate = new();
+
+    private NitroKeyHook? _nitroHook;
+    private GlobalHotkeyManager? _hotkeyManager;
+    private MicrophoneWatcher? _micWatcher;
+    private DateTime _lastNitroKeyUtc = DateTime.MinValue;
+    private DateTime _lastModeKeyUtc = DateTime.MinValue;
+    private volatile bool _lastAcOnline = true;
+    private int _started;
+    private int _unhooked;
+    private int _disposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public InputEventsCoordinator(IInputEventsHost host, CancellationToken stopToken)
+    {
+        _host = host ?? throw new ArgumentNullException(nameof(host));
+        _stopToken = stopToken;
+    }
+
+    public void Start(bool initialAcOnline, bool initialWinKeyLocked)
+    {
+        if (_host.IsPreviewMode || IsDisposed || _stopToken.IsCancellationRequested || Interlocked.Exchange(ref _started, 1) != 0)
+            return;
+
+        _lastAcOnline = initialAcOnline;
+
+        // Install hardware key hook (Nitro key + HID Mode key + WinKeyLock)
+        try
+        {
+            _nitroHook = new NitroKeyHook();
+            _nitroHook.NitroKeyPressed += OnNitroKeyPressed;
+            _nitroHook.ModeKeyPressed += OnHidModeKeyPressed;
+            _nitroHook.WinKeyLocked = initialWinKeyLocked;
+            _nitroHook.SwallowNitroKey = ShouldSwallowNitroKey();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: NitroKeyHook initialization failed.", ex);
+        }
+
+        // Watch Acer WMI APGeEvent for the physical Mode key (ANV16-41 / AN515 WMI transport)
+        try
+        {
+            FirmwareEvents.ModeKeyPressed += OnFirmwareModeKeyPressed;
+            FirmwareEvents.Start();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: FirmwareEvents initialization failed.", ex);
+        }
+
+        // Install global Win32 hotkeys
+        try
+        {
+            _hotkeyManager = new GlobalHotkeyManager();
+            _hotkeyManager.HotkeyPressed += OnGlobalHotkeyPressed;
+            RegisterHotkeys();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: GlobalHotkeyManager initialization failed.", ex);
+        }
+
+        // Listen for AC/Battery transitions and hotkey changes
+        SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
+        AppEvents.HotkeysChanged += RegisterHotkeys;
+
+        // Start push-based microphone pin guard
+        try
+        {
+            MicrophoneManager.MigrateLegacyPin();
+            _micWatcher = new MicrophoneWatcher();
+            _micWatcher.Changed += EnforceMicPins;
+            _micWatcher.Sync();
+            EnforceMicPins();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: MicrophoneWatcher initialization failed.", ex);
+        }
+    }
+
+    public void SyncAcOnline(bool acOnline)
+    {
+        _lastAcOnline = acOnline;
+    }
+
+    public void SetWinKeyLocked(bool locked)
+    {
+        if (_nitroHook != null)
+            _nitroHook.WinKeyLocked = locked;
+    }
+
+    public void RefreshNitroKeyInterception()
+    {
+        if (_nitroHook != null)
+            _nitroHook.SwallowNitroKey = ShouldSwallowNitroKey();
+    }
+
+    private static bool ShouldSwallowNitroKey() =>
+        !string.Equals(SettingsManager.Get(NHelperEngine.NitroKeyActionKey, "open"), "off", StringComparison.OrdinalIgnoreCase);
+
+    public void RegisterHotkeys()
+    {
+        if (_hotkeyManager == null) return;
+        int[] ids =
+        {
+            NHelperEngine.HotkeyIdDashboard,
+            NHelperEngine.HotkeyIdOverlay,
+            NHelperEngine.HotkeyIdMuteMic,
+            NHelperEngine.HotkeyIdWinLock,
+            NHelperEngine.HotkeyIdCycleMode,
+            NHelperEngine.HotkeyIdNvidiaApp,
+        };
+        _hotkeyManager.UnregisterAll(ids);
+
+        TryReg(NHelperEngine.HotkeyIdDashboard, "Hotkey_Dashboard");
+        TryReg(NHelperEngine.HotkeyIdOverlay, "Hotkey_Overlay");
+        TryReg(NHelperEngine.HotkeyIdMuteMic, "Hotkey_MuteMic");
+        TryReg(NHelperEngine.HotkeyIdWinLock, "Hotkey_WinLock");
+        TryReg(NHelperEngine.HotkeyIdCycleMode, "Hotkey_CycleMode");
+        TryReg(NHelperEngine.HotkeyIdNvidiaApp, "Hotkey_NvidiaApp");
+    }
+
+    private void TryReg(int id, string regKey)
+    {
+        var val = SettingsManager.Get(regKey, "");
+        if (HotkeyBinding.TryParse(val, out var mod, out var vk))
+            _hotkeyManager?.Register(id, mod, vk);
+    }
+
+    public void EnforceMicPins()
+    {
+        if (_host.IsPreviewMode) return;
+        try
+        {
+            var pins = MicrophoneManager.Pins;
+            if (pins.Count == 0) return;
+
+            var devices = MicrophoneManager.Enumerate();
+            foreach (var pin in pins)
+            {
+                var dev = devices.FirstOrDefault(d => string.Equals(d.Id, pin.Id, StringComparison.OrdinalIgnoreCase));
+                if (dev != null && Math.Abs(dev.Level - pin.Level) > MicrophoneManager.KeepTolerance)
+                {
+                    MicrophoneManager.SetLevel(dev.Id, pin.Level);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Microphone: EnforceMicPins failed.", ex);
+        }
+    }
+
+    public void RefreshMicWatcher()
+    {
+        if (_host.IsPreviewMode) return;
+        try
+        {
+            _micWatcher?.Sync();
+            EnforceMicPins();
+        }
+        catch { }
+    }
+
+    private void OnSystemPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested) return;
+
+        if (e.Mode == PowerModes.Resume)
+        {
+            _host.HandleSystemResume();
+            return;
+        }
+
+        if (e.Mode != PowerModes.StatusChange) return;
+        bool acOnline = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
+        if (acOnline == _lastAcOnline) return;
+        _lastAcOnline = acOnline;
+        _host.HandlePowerSourceChanged(acOnline);
+    }
+
+    private void OnNitroKeyPressed(object? sender, EventArgs e)
+    {
+        lock (_nitroKeyGate)
+        {
+            var now = DateTime.UtcNow;
+            if (now - _lastNitroKeyUtc < TimeSpan.FromMilliseconds(350)) return;
+            _lastNitroKeyUtc = now;
+        }
+
+        var action = SettingsManager.Get(NHelperEngine.NitroKeyActionKey, "open").ToLowerInvariant();
+        if (action == "off") return;
+        Logger.Info($"Nitro key: executing action '{action}'.");
+        if (action == "cycle")
+        {
+            _ = _host.CyclePowerModeAsync();
+            return;
+        }
+        _host.RequestToggleMainPopup();
+    }
+
+    private void OnHidModeKeyPressed(object? sender, EventArgs e) => HandlePhysicalModeKey("hid");
+
+    private void OnFirmwareModeKeyPressed() => HandlePhysicalModeKey("wmi");
+
+    private void HandlePhysicalModeKey(string source)
+    {
+        lock (_modeKeyGate)
+        {
+            var now = DateTime.UtcNow;
+            if (now - _lastModeKeyUtc < TimeSpan.FromMilliseconds(400)) return;
+            _lastModeKeyUtc = now;
+        }
+
+        Logger.Info($"Mode key: stepping power mode (source={source}).");
+        _ = _host.CyclePowerModeAsync();
+    }
+
+    private void OnGlobalHotkeyPressed(int id)
+    {
+        switch (id)
+        {
+            case NHelperEngine.HotkeyIdDashboard:
+                _host.RequestToggleMainPopup();
+                break;
+            case NHelperEngine.HotkeyIdOverlay:
+                _host.SetOverlayEnabled(!_host.OverlayEnabled);
+                break;
+            case NHelperEngine.HotkeyIdMuteMic:
+                _ = Task.Run(() =>
+                {
+                    var mics = MicrophoneManager.Enumerate();
+                    bool muteTarget = mics.Any(m => !m.Muted);
+                    foreach (var m in mics) MicrophoneManager.SetMute(m.Id, muteTarget);
+                    if (_host.OsdToastsEnabled)
+                    {
+                        _host.RequestStatusOsd(
+                            Loc.IsRussian ? "Микрофон" : "Microphone",
+                            muteTarget ? (Loc.IsRussian ? "Отключён (Mute)" : "Muted")
+                                       : (Loc.IsRussian ? "Включён" : "Unmuted"));
+                    }
+                });
+                break;
+            case NHelperEngine.HotkeyIdWinLock:
+                _host.SetWinKeyLock(!_host.WinKeyLocked, showOsd: true);
+                break;
+            case NHelperEngine.HotkeyIdCycleMode:
+                _ = _host.CyclePowerModeAsync();
+                break;
+            case NHelperEngine.HotkeyIdNvidiaApp:
+                NvidiaTools.Open();
+                break;
+        }
+    }
+
+    public void UnhookEvents()
+    {
+        if (Volatile.Read(ref _started) == 0 || Interlocked.Exchange(ref _unhooked, 1) != 0)
+            return;
+
+        FirmwareEvents.ModeKeyPressed -= OnFirmwareModeKeyPressed;
+        FirmwareEvents.Stop();
+        SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
+        AppEvents.HotkeysChanged -= RegisterHotkeys;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        UnhookEvents();
+
+        if (_micWatcher != null)
+        {
+            _micWatcher.Changed -= EnforceMicPins;
+            try { _micWatcher.Dispose(); } catch { }
+            _micWatcher = null;
+        }
+
+        if (_hotkeyManager != null)
+        {
+            _hotkeyManager.HotkeyPressed -= OnGlobalHotkeyPressed;
+            try { _hotkeyManager.Dispose(); } catch { }
+            _hotkeyManager = null;
+        }
+
+        if (_nitroHook != null)
+        {
+            _nitroHook.NitroKeyPressed -= OnNitroKeyPressed;
+            _nitroHook.ModeKeyPressed -= OnHidModeKeyPressed;
+            try { _nitroHook.Dispose(); } catch { }
+            _nitroHook = null;
+        }
+    }
+}

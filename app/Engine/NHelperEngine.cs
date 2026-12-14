@@ -5,11 +5,9 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using Microsoft.Win32;
 using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
-using NHelper.Hooks;
 using NHelper.Localization;
 using NHelper.Managers;
 using NHelper.Ui;
@@ -23,7 +21,7 @@ namespace NHelper.Engine;
 /// Per-App Profiles, Scenes, Auto Anti-Cheat, and CrashGuard across Acer Nitro &amp; Predator laptops.
 /// Lock ordering invariant: always acquire _appProfileGate BEFORE _powerGate.
 /// </summary>
-public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
+public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEventsHost, IDisposable
 {
     public const string NitroKeyActionKey = "NitroKeyAction"; // "open" | "cycle" | "off"
     public const string OsdToastsEnabledKey = "OsdToastsEnabled";
@@ -56,15 +54,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
     private readonly AntiThrottleController _antiThrottle = new();
     private readonly FanRampState _cpuRamp = new();
     private readonly FanRampState _gpuRamp = new();
-    private readonly object _nitroKeyGate = new();
-    private readonly object _modeKeyGate = new();
     private readonly object _curveCacheGate = new();
     private readonly object _lightingReapplyGate = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _cpuCurveCache = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _gpuCurveCache = new();
     private string _fanRampPreset = FanRamp.Balanced;
-    private DateTime _lastNitroKeyUtc = DateTime.MinValue;
-    private DateTime _lastModeKeyUtc = DateTime.MinValue;
     private DateTime _lastCurveApplyUtc = DateTime.MinValue;
     private volatile bool _antiThrottleOverridingAuto;
     private CancellationTokenSource? _lightingReapplyCts;
@@ -74,19 +68,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
     private int _disposed;
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
-    private NitroKeyHook? _nitroHook;
-    private GlobalHotkeyManager? _hotkeyManager;
+    private readonly InputEventsCoordinator _inputEvents;
     private readonly AppProfileCoordinator _appProfiles;
     private readonly AntiCheatCoordinator _antiCheat;
-    private MicrophoneWatcher? _micWatcher;
     private NvidiaGpuManager? _gpuManager;
-    private bool _lastAcOnline = true;
 
     public NHelperEngine(bool previewMode = false, PreviewHardwareProfile previewProfile = PreviewHardwareProfile.AmdNitroOrange)
     {
         _stopToken = _cts.Token;
         _previewMode = previewMode;
         _previewProfile = previewProfile;
+        _inputEvents = new InputEventsCoordinator(this, _stopToken);
         _appProfiles = new AppProfileCoordinator(this, _stopToken);
         _antiCheat = new AntiCheatCoordinator(_stopToken, () => StateChanged?.Invoke());
         _telemetryPoller = new TelemetryPoller(this, _stopToken);
@@ -257,66 +249,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
         LoadSavedPreferences();
         ReadInitialHardwareState();
 
-        // Install hardware key hook (Nitro key + HID Mode key + WinKeyLock)
-        try
-        {
-            _nitroHook = new NitroKeyHook();
-            _nitroHook.NitroKeyPressed += OnNitroKeyPressed;
-            _nitroHook.ModeKeyPressed += OnHidModeKeyPressed;
-            _nitroHook.WinKeyLocked = WinKeyLocked;
-            _nitroHook.SwallowNitroKey = !string.Equals(SettingsManager.Get(NitroKeyActionKey, "open"), "off", StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("Engine: NitroKeyHook initialization failed.", ex);
-        }
+        // Start hardware/firmware input hooks, global hotkeys, system power watcher, and mic pin guard
+        _inputEvents.Start(IsAcPower, WinKeyLocked);
 
-        // Watch Acer WMI APGeEvent for the physical Mode key (ANV16-41 / AN515 WMI transport)
-        try
-        {
-            FirmwareEvents.ModeKeyPressed += OnFirmwareModeKeyPressed;
-            FirmwareEvents.Start();
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("Engine: FirmwareEvents initialization failed.", ex);
-        }
-
-        // Install global Win32 hotkeys
-        try
-        {
-            _hotkeyManager = new GlobalHotkeyManager();
-            _hotkeyManager.HotkeyPressed += OnGlobalHotkeyPressed;
-            RegisterHotkeys();
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("Engine: GlobalHotkeyManager initialization failed.", ex);
-        }
-
-        // Listen for AC/Battery transitions
-        SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
-
-        // Subscribe to single-process events and start per-app process watcher
-        AppEvents.HotkeysChanged += RegisterHotkeys;
+        // Start per-app process watcher and push-based Auto Anti-Cheat coordinator
         _appProfiles.Start();
-
-        // Start push-based Auto Anti-Cheat coordinator
         _antiCheat.Start();
-
-        // Start push-based microphone pin guard
-        try
-        {
-            MicrophoneManager.MigrateLegacyPin();
-            _micWatcher = new MicrophoneWatcher();
-            _micWatcher.Changed += EnforceMicPins;
-            _micWatcher.Sync();
-            EnforceMicPins();
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("Engine: MicrophoneWatcher initialization failed.", ex);
-        }
 
         // Apply Keep Awake state on UI thread
         KeepAwakeRequested?.Invoke(KeepAwakeEnabled, false);
@@ -324,7 +262,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
         // Apply saved startup tuning in background
         _ = Task.Run(ApplyStartupHardwareAsync);
 
-        // Start 1.5s telemetry + curve + anti-cheat loop
+        // Start 1.5s telemetry + fan curve loop
         _telemetryPoller.Start();
         StateChanged?.Invoke();
     }
@@ -379,7 +317,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
     private void LoadSavedPreferences()
     {
         IsAcPower = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
-        _lastAcOnline = IsAcPower;
+        _inputEvents.SyncAcOnline(IsAcPower);
 
         var savedMode = (PowerProfile)SettingsManager.Get("LastPowerProfile", (int)PowerProfile.Balanced);
         CurrentProfile = AcerWmiManager.ClampModeForSource(savedMode, IsAcPower);
@@ -1055,7 +993,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
     public void SetWinKeyLock(bool locked, bool showOsd = true)
     {
         WinKeyLocked = locked;
-        if (_nitroHook != null) _nitroHook.WinKeyLocked = locked;
+        _inputEvents.SetWinKeyLocked(locked);
         StateChanged?.Invoke();
         if (showOsd && OsdToastsEnabled)
         {
@@ -1094,40 +1032,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
         return ok;
     }
 
-    public void EnforceMicPins()
-    {
-        if (_previewMode) return;
-        try
-        {
-            var pins = MicrophoneManager.Pins;
-            if (pins.Count == 0) return;
+    public void EnforceMicPins() => _inputEvents.EnforceMicPins();
 
-            var devices = MicrophoneManager.Enumerate();
-            foreach (var pin in pins)
-            {
-                var dev = devices.FirstOrDefault(d => string.Equals(d.Id, pin.Id, StringComparison.OrdinalIgnoreCase));
-                if (dev != null && Math.Abs(dev.Level - pin.Level) > MicrophoneManager.KeepTolerance)
-                {
-                    MicrophoneManager.SetLevel(dev.Id, pin.Level);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("Microphone: EnforceMicPins failed.", ex);
-        }
-    }
-
-    public void RefreshMicWatcher()
-    {
-        if (_previewMode) return;
-        try
-        {
-            _micWatcher?.Sync();
-            EnforceMicPins();
-        }
-        catch { }
-    }
+    public void RefreshMicWatcher() => _inputEvents.RefreshMicWatcher();
 
     public void SetAntiThrottle(bool enabled, int thresholdC)
     {
@@ -1343,215 +1250,126 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
 
     void IAppProfileHost.NotifyStateChanged() => StateChanged?.Invoke();
 
-    private void OnSystemPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    void IInputEventsHost.RequestToggleMainPopup() => ToggleMainPopupRequested?.Invoke();
+
+    void IInputEventsHost.RequestStatusOsd(string title, string? subtitle) => StatusOsdRequested?.Invoke(title, subtitle);
+
+    void IInputEventsHost.HandleSystemResume() => HandleSystemResume();
+
+    void IInputEventsHost.HandlePowerSourceChanged(bool acOnline) => HandlePowerSourceChanged(acOnline);
+
+    private void HandleSystemResume()
     {
         if (IsDisposed || _cts.IsCancellationRequested) return;
 
-        if (e.Mode == PowerModes.Resume)
+        Logger.Info("Engine: system resumed from sleep; reinitializing hardware connections and state.");
+        AcerWmiManager.InvalidateConnections();
+        AcerCapabilitiesProvider.Invalidate();
+        _cpuRamp.Reset();
+        _gpuRamp.Reset();
+        _antiThrottle.Reset();
+        _antiThrottleOverridingAuto = false;
+        _lastCurveApplyUtc = DateTime.MinValue;
+
+        var token = _stopToken;
+        _ = Task.Run(() => HandleResumeAsync(token), token);
+    }
+
+    private async Task HandleResumeAsync(CancellationToken token)
+    {
+        try
         {
-            Logger.Info("Engine: system resumed from sleep; reinitializing hardware connections and state.");
-            AcerWmiManager.InvalidateConnections();
-            AcerCapabilitiesProvider.Invalidate();
-            _cpuRamp.Reset();
-            _gpuRamp.Reset();
-            _antiThrottle.Reset();
-            _antiThrottleOverridingAuto = false;
-            _lastCurveApplyUtc = DateTime.MinValue;
+            await Task.Delay(1500, token).ConfigureAwait(false);
+            var power = SystemInformation.PowerStatus;
+            bool online = power.PowerLineStatus == PowerLineStatus.Online;
+            _inputEvents.SyncAcOnline(online);
+            IsAcPower = online;
 
-            var token = _stopToken;
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(1500, token).ConfigureAwait(false);
-                    var power = SystemInformation.PowerStatus;
-                    bool online = power.PowerLineStatus == PowerLineStatus.Online;
-                    _lastAcOnline = online;
-                    IsAcPower = online;
-
-                    await _powerGate.WaitAsync(token).ConfigureAwait(false);
-                    try
-                    {
-                        var clamped = AcerWmiManager.ClampModeForSource(CurrentProfile, online);
-                        CurrentProfile = clamped;
-
-                        await AcerWmiManager.SetPowerModeAsync(clamped).ConfigureAwait(false);
-
-                        if (BatteryLimit80Enabled)
-                            await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
-
-                        if (CurrentFanMode == AppFanMode.Max && !AcerWmiManager.FansLockedForMode(clamped))
-                            await AcerWmiManager.SetFansAsync(FanProfile.Max).ConfigureAwait(false);
-                        else if (CurrentFanMode == AppFanMode.Custom && !AcerWmiManager.FansLockedForMode(clamped))
-                            await ApplyCustomCurveForCurrentTempsAsync().ConfigureAwait(false);
-                        else if (CurrentFanMode == AppFanMode.Auto)
-                            await AcerWmiManager.SetFansAsync(FanProfile.Auto).ConfigureAwait(false);
-
-                        await CpuPowerManager.ApplyProfileLimitsAsync(clamped, online).ConfigureAwait(false);
-                        if (IsAmdCpu)
-                            await AmdRyzenSmuManager.ReapplyIfManagedAsync(clamped, !online, "resume").ConfigureAwait(false);
-                        else if (IsIntelCpu)
-                            CpuPowerCap.Reassert(clamped, CpuPowerCap.TuningProfile(), modeChanged: true);
-
-                        if (HasNvidiaGpu)
-                        {
-                            try { WhisperMode.Apply(WhisperModeEnabled); }
-                            catch (Exception ex) { Logger.Warn("Engine: WhisperMode resume apply failed.", ex); }
-                        }
-
-                        DisplayManager.Apply(online);
-                        CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
-                    }
-                    finally
-                    {
-                        _powerGate.Release();
-                    }
-
-                    StateChanged?.Invoke();
-                }
-                catch (OperationCanceledException) { }
-                catch (Exception ex)
-                {
-                    Logger.Warn("Engine: resume recovery handler failed.", ex);
-                }
-            }, token);
-            return;
-        }
-
-        if (e.Mode != PowerModes.StatusChange) return;
-        bool acOnline = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
-        if (acOnline == _lastAcOnline) return;
-        _lastAcOnline = acOnline;
-        IsAcPower = acOnline;
-
-        var statusToken = _stopToken;
-        _ = Task.Run(async () =>
-        {
+            await _powerGate.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                Logger.Info($"Engine: power source changed -> {(acOnline ? "AC" : "Battery")}.");
-                DisplayManager.Apply(acOnline);
+                var clamped = AcerWmiManager.ClampModeForSource(CurrentProfile, online);
+                CurrentProfile = clamped;
+
+                await AcerWmiManager.SetPowerModeAsync(clamped).ConfigureAwait(false);
+
+                if (BatteryLimit80Enabled)
+                    await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
+
+                if (CurrentFanMode == AppFanMode.Max && !AcerWmiManager.FansLockedForMode(clamped))
+                    await AcerWmiManager.SetFansAsync(FanProfile.Max).ConfigureAwait(false);
+                else if (CurrentFanMode == AppFanMode.Custom && !AcerWmiManager.FansLockedForMode(clamped))
+                    await ApplyCustomCurveForCurrentTempsAsync().ConfigureAwait(false);
+                else if (CurrentFanMode == AppFanMode.Auto)
+                    await AcerWmiManager.SetFansAsync(FanProfile.Auto).ConfigureAwait(false);
+
+                await CpuPowerManager.ApplyProfileLimitsAsync(clamped, online).ConfigureAwait(false);
+                if (IsAmdCpu)
+                    await AmdRyzenSmuManager.ReapplyIfManagedAsync(clamped, !online, "resume").ConfigureAwait(false);
+                else if (IsIntelCpu)
+                    CpuPowerCap.Reassert(clamped, CpuPowerCap.TuningProfile(), modeChanged: true);
+
+                if (HasNvidiaGpu)
+                {
+                    try { WhisperMode.Apply(WhisperModeEnabled); }
+                    catch (Exception ex) { Logger.Warn("Engine: WhisperMode resume apply failed.", ex); }
+                }
+
+                DisplayManager.Apply(online);
                 CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
-
-                var autoScene = SceneStore.AutoSwitchScene(acOnline);
-                if (autoScene != null)
-                {
-                    await ApplySceneAsync(autoScene).ConfigureAwait(false);
-                }
-                else
-                {
-                    var clamped = AcerWmiManager.ClampModeForSource(CurrentProfile, acOnline);
-                    await SetPowerModeAsync(clamped, showOsd: true, trigger: "power-change").ConfigureAwait(false);
-                }
             }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
+            finally
             {
-                Logger.Warn("Engine: AC/Battery transition handler failed.", ex);
+                _powerGate.Release();
             }
-        }, statusToken);
-    }
 
-    private void OnNitroKeyPressed(object? sender, EventArgs e)
-    {
-        lock (_nitroKeyGate)
-        {
-            var now = DateTime.UtcNow;
-            if (now - _lastNitroKeyUtc < TimeSpan.FromMilliseconds(350)) return;
-            _lastNitroKeyUtc = now;
+            StateChanged?.Invoke();
         }
-
-        var action = SettingsManager.Get(NitroKeyActionKey, "open").ToLowerInvariant();
-        if (action == "off") return;
-        Logger.Info($"Nitro key: executing action '{action}'.");
-        if (action == "cycle")
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
         {
-            _ = CyclePowerModeAsync();
-            return;
-        }
-        ToggleMainPopupRequested?.Invoke();
-    }
-
-    private void OnHidModeKeyPressed(object? sender, EventArgs e) => HandlePhysicalModeKey("hid");
-
-    private void OnFirmwareModeKeyPressed() => HandlePhysicalModeKey("wmi");
-
-    private void HandlePhysicalModeKey(string source)
-    {
-        lock (_modeKeyGate)
-        {
-            var now = DateTime.UtcNow;
-            if (now - _lastModeKeyUtc < TimeSpan.FromMilliseconds(400)) return;
-            _lastModeKeyUtc = now;
-        }
-
-        Logger.Info($"Mode key: stepping power mode (source={source}).");
-        _ = CyclePowerModeAsync();
-    }
-
-    public void RefreshNitroKeyInterception()
-    {
-        if (_nitroHook != null)
-            _nitroHook.SwallowNitroKey = !string.Equals(SettingsManager.Get(NitroKeyActionKey, "open"), "off", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void OnGlobalHotkeyPressed(int id)
-    {
-        switch (id)
-        {
-            case HotkeyIdDashboard:
-                ToggleMainPopupRequested?.Invoke();
-                break;
-            case HotkeyIdOverlay:
-                SetOverlayEnabled(!OverlayEnabled);
-                break;
-            case HotkeyIdMuteMic:
-                _ = Task.Run(() =>
-                {
-                    var mics = MicrophoneManager.Enumerate();
-                    bool muteTarget = mics.Any(m => !m.Muted);
-                    foreach (var m in mics) MicrophoneManager.SetMute(m.Id, muteTarget);
-                    if (OsdToastsEnabled)
-                    {
-                        StatusOsdRequested?.Invoke(
-                            Loc.IsRussian ? "Микрофон" : "Microphone",
-                            muteTarget ? (Loc.IsRussian ? "Отключён (Mute)" : "Muted")
-                                       : (Loc.IsRussian ? "Включён" : "Unmuted"));
-                    }
-                });
-                break;
-            case HotkeyIdWinLock:
-                SetWinKeyLock(!WinKeyLocked, showOsd: true);
-                break;
-            case HotkeyIdCycleMode:
-                _ = CyclePowerModeAsync();
-                break;
-            case HotkeyIdNvidiaApp:
-                NvidiaTools.Open();
-                break;
+            Logger.Warn("Engine: resume recovery handler failed.", ex);
         }
     }
 
-    public void RegisterHotkeys()
+    private void HandlePowerSourceChanged(bool acOnline)
     {
-        if (_hotkeyManager == null) return;
-        int[] ids = { HotkeyIdDashboard, HotkeyIdOverlay, HotkeyIdMuteMic, HotkeyIdWinLock, HotkeyIdCycleMode, HotkeyIdNvidiaApp };
-        _hotkeyManager.UnregisterAll(ids);
+        if (IsDisposed || _cts.IsCancellationRequested) return;
 
-        TryReg(HotkeyIdDashboard, "Hotkey_Dashboard");
-        TryReg(HotkeyIdOverlay, "Hotkey_Overlay");
-        TryReg(HotkeyIdMuteMic, "Hotkey_MuteMic");
-        TryReg(HotkeyIdWinLock, "Hotkey_WinLock");
-        TryReg(HotkeyIdCycleMode, "Hotkey_CycleMode");
-        TryReg(HotkeyIdNvidiaApp, "Hotkey_NvidiaApp");
+        IsAcPower = acOnline;
+        var statusToken = _stopToken;
+        _ = Task.Run(() => HandlePowerSourceChangedAsync(acOnline, statusToken), statusToken);
     }
 
-    private void TryReg(int id, string regKey)
+    private async Task HandlePowerSourceChangedAsync(bool acOnline, CancellationToken token)
     {
-        var val = SettingsManager.Get(regKey, "");
-        if (HotkeyBinding.TryParse(val, out var mod, out var vk))
-            _hotkeyManager?.Register(id, mod, vk);
+        try
+        {
+            Logger.Info($"Engine: power source changed -> {(acOnline ? "AC" : "Battery")}.");
+            DisplayManager.Apply(acOnline);
+            CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
+
+            var autoScene = SceneStore.AutoSwitchScene(acOnline);
+            if (autoScene != null)
+            {
+                await ApplySceneAsync(autoScene).ConfigureAwait(false);
+            }
+            else
+            {
+                var clamped = AcerWmiManager.ClampModeForSource(CurrentProfile, acOnline);
+                await SetPowerModeAsync(clamped, showOsd: true, trigger: "power-change").ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: AC/Battery transition handler failed.", ex);
+        }
     }
+
+    public void RefreshNitroKeyInterception() => _inputEvents.RefreshNitroKeyInterception();
+
+    public void RegisterHotkeys() => _inputEvents.RegisterHotkeys();
 
     private void SchedulePostModeLighting(PowerProfile profile)
     {
@@ -1617,7 +1435,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
             return;
         }
         LoadSavedPreferences();
-        RegisterHotkeys();
+        _inputEvents.RegisterHotkeys();
+        _inputEvents.RefreshNitroKeyInterception();
         _appProfiles.RestartWatcher();
         StateChanged?.Invoke();
     }
@@ -1666,13 +1485,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
 
         // 3. Unhook events and detach anti-cheat coordinator
         AppEvents.SettingsImported -= OnSettingsImported;
-        if (!_previewMode)
-        {
-            FirmwareEvents.ModeKeyPressed -= OnFirmwareModeKeyPressed;
-            FirmwareEvents.Stop();
-            SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
-            AppEvents.HotkeysChanged -= RegisterHotkeys;
-        }
+        _inputEvents.UnhookEvents();
         _appProfiles.UnhookEvents();
         _antiCheat.Dispose();
 
@@ -1706,9 +1519,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IDisposable
         }
 
         _appProfiles.Dispose();
-        _micWatcher?.Dispose();
-        _hotkeyManager?.Dispose();
-        _nitroHook?.Dispose();
+        _inputEvents.Dispose();
         _gpuManager?.Dispose();
     }
 }
