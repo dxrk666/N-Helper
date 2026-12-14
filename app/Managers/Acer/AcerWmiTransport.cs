@@ -1,0 +1,763 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Management;
+using NHelper.Diagnostics;
+
+namespace NHelper.Managers.Acer;
+
+/// <summary>
+/// Default <see cref="IAcerWmiTransport"/> backed by <see cref="System.Management"/>.
+/// Caches WMI searchers, collections, and instances behind a single lock so sensor polling
+/// and control writes do not contend on WMI or leak COM handles.
+/// </summary>
+internal sealed class AcerWmiTransport : IAcerWmiTransport
+{
+    private readonly object _gate = new();
+
+    private ManagementObjectSearcher? _gamingSearcher;
+    private ManagementObjectCollection? _gamingCollection;
+    private ManagementObject? _gaming;
+
+    private ManagementObjectSearcher? _batterySearcher;
+    private ManagementObjectCollection? _batteryCollection;
+    private ManagementObject? _battery;
+
+    private ManagementObjectSearcher? _actionSearcher;
+    private ManagementObjectCollection? _actionCollection;
+    private ManagementObject? _action;
+
+    private bool? _hardwareSupported;
+    private readonly HashSet<string> _actionStatusLogged = new(StringComparer.Ordinal);
+
+    public void InvalidateConnections()
+    {
+        lock (_gate)
+        {
+            InvalidateGamingLocked();
+            InvalidateBatteryLocked();
+            InvalidateActionLocked();
+        }
+    }
+
+    public void InvalidateGaming()
+    {
+        lock (_gate)
+        {
+            InvalidateGamingLocked();
+        }
+    }
+
+    public void InvalidateBattery()
+    {
+        lock (_gate)
+        {
+            InvalidateBatteryLocked();
+        }
+    }
+
+    public T ExecuteLocked<T>(Func<T> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        lock (_gate)
+        {
+            return action();
+        }
+    }
+
+    public bool IsHardwareSupported()
+    {
+        lock (_gate)
+        {
+            if (_hardwareSupported.HasValue) return _hardwareSupported.Value;
+
+            try
+            {
+                _hardwareSupported = GetGamingInstanceLocked() != null;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("WMI: AcerGamingFunction is not available.", ex);
+                InvalidateGamingLocked();
+                _hardwareSupported = false;
+            }
+
+            if (_hardwareSupported == false)
+                Logger.Warn("WMI: Acer gaming WMI interface not found (unsupported model, or not elevated).");
+
+            return _hardwareSupported.Value;
+        }
+    }
+
+    public bool IsGamingAvailable()
+    {
+        lock (_gate)
+        {
+            return GetGamingInstanceLocked() != null;
+        }
+    }
+
+    public bool InvokeGaming(string methodName, ulong input)
+    {
+        lock (_gate)
+        {
+            return TryInvokeGamingCoreLocked(methodName, input.ToString(), readOutput: false, logFailure: true, out _);
+        }
+    }
+
+    public ulong? InvokeGamingRaw(string methodName, ulong input)
+    {
+        lock (_gate)
+        {
+            return TryInvokeGamingCoreLocked(methodName, input.ToString(), readOutput: true, logFailure: true, out var output)
+                ? output
+                : null;
+        }
+    }
+
+    public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true)
+    {
+        lock (_gate)
+        {
+            return TryInvokeGamingCoreLocked(methodName, input, readOutput: true, logFailure: logFailure, out var output)
+                ? output
+                : null;
+        }
+    }
+
+    public ulong? ReadGamingSensorRaw(uint address)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var instance = GetGamingInstanceLocked();
+                if (instance == null) return null;
+
+                using var inParams = instance.GetMethodParameters(AcerWmiProtocol.GetGamingSysInfo);
+                inParams["gmInput"] = address; // UInt32
+
+                using var outParams = instance.InvokeMethod(AcerWmiProtocol.GetGamingSysInfo, inParams, null);
+                var rawValue = ReadOutParamValue(outParams, "gmOutput", "outValue");
+                return rawValue == null ? null : Convert.ToUInt64(rawValue);
+            }
+            catch
+            {
+                // One sensor failing (e.g. a sleeping dGPU) must not discard the cached instance or others.
+                return null;
+            }
+        }
+    }
+
+    public ulong? ReadGamingScalar(string methodName, ulong input)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var instance = GetGamingInstanceLocked();
+                if (instance == null) return null;
+
+                using var inParams = instance.GetMethodParameters(methodName);
+                SetSingleInput(inParams, input);
+                using var outParams = instance.InvokeMethod(methodName, inParams, null);
+                var raw = ReadOutParamValue(outParams, "gmOutput", "outValue");
+                return raw == null ? null : Convert.ToUInt64(raw);
+            }
+            catch (Exception ex)
+            {
+                InvalidateGamingLocked();
+                Logger.Warn($"WMI: {methodName} could not be read.", ex);
+                return null;
+            }
+        }
+    }
+
+    public bool WriteGamingScalar(string methodName, ulong input)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var instance = GetGamingInstanceLocked();
+                if (instance == null) return false;
+
+                using var inParams = instance.GetMethodParameters(methodName);
+                SetSingleInput(inParams, input);
+                using var outParams = instance.InvokeMethod(methodName, inParams, null);
+                if (outParams == null) return false;
+
+                var raw = ReadOutParamValue(outParams, "gmOutput", "outValue");
+                return raw == null || (Convert.ToUInt64(raw) & 0xFF) == 0;
+            }
+            catch (Exception ex)
+            {
+                InvalidateGamingLocked();
+                Logger.Warn($"WMI: {methodName} failed.", ex);
+                return false;
+            }
+        }
+    }
+
+    public bool WriteGamingArray(string methodName, byte[] input)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var instance = GetGamingInstanceLocked();
+                if (instance == null) return false;
+
+                using var inParams = instance.GetMethodParameters(methodName);
+                var parameter = SingleInput(inParams);
+                if (parameter == null || !parameter.IsArray) return false;
+
+                inParams[parameter.Name] = input;
+                using var outParams = instance.InvokeMethod(methodName, inParams, null);
+                if (outParams == null) return false;
+
+                var raw = ReadOutParamValue(outParams, "gmOutput", "outValue");
+                return raw == null || raw is byte[] || (Convert.ToUInt64(raw) & 0xFF) == 0;
+            }
+            catch (Exception ex)
+            {
+                InvalidateGamingLocked();
+                Logger.Warn($"WMI: {methodName} failed.", ex);
+                return false;
+            }
+        }
+    }
+
+    public byte[]? ReadGamingArray(string methodName)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var instance = GetGamingInstanceLocked();
+                if (instance == null) return null;
+
+                using var inParams = instance.GetMethodParameters(methodName);
+                // Newer firmware takes an input here (PredatorSense passes 1); older declares none.
+                if (SingleInput(inParams) is { } declared && !declared.IsArray)
+                    SetSingleInput(inParams, 1);
+
+                using var outParams = instance.InvokeMethod(methodName, inParams, null);
+                return ReadOutParamValue(outParams, "gmOutput", "outValue") as byte[];
+            }
+            catch (Exception ex)
+            {
+                InvalidateGamingLocked();
+                Logger.Warn($"WMI: {methodName} could not be read.", ex);
+                return null;
+            }
+        }
+    }
+
+    public bool GamingInputIsArray(string methodName)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var instance = GetGamingInstanceLocked();
+                if (instance == null) return false;
+
+                using var inParams = instance.GetMethodParameters(methodName);
+                return SingleInput(inParams)?.IsArray == true;
+            }
+            catch (Exception ex)
+            {
+                InvalidateGamingLocked();
+                Logger.Warn($"WMI: {methodName} parameters could not be read.", ex);
+                return false;
+            }
+        }
+    }
+
+    public string GamingInputShape(string methodName)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var instance = GetGamingInstanceLocked();
+                if (instance == null) return "unavailable";
+
+                using var inParams = instance.GetMethodParameters(methodName);
+                if (SingleInput(inParams) is not { } parameter) return "none";
+                return parameter.IsArray ? $"{parameter.Type}[]" : parameter.Type.ToString();
+            }
+            catch (Exception ex)
+            {
+                InvalidateGamingLocked();
+                Logger.Warn($"WMI: {methodName} parameters could not be read.", ex);
+                return "unknown";
+            }
+        }
+    }
+
+    public bool TryReadActionFunction(uint input, out ulong value)
+    {
+        value = 0;
+
+        lock (_gate)
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var wasCached = _action != null;
+                try
+                {
+                    var instance = GetActionLocked();
+                    if (instance == null) return false;
+
+                    using var inParams = instance.GetMethodParameters("GetFunction");
+                    inParams["uiInput"] = input;
+                    using var outParams = instance.InvokeMethod("GetFunction", inParams, null);
+                    LogActionStatus("GetFunction", input, ActionStatus(outParams));
+
+                    var raw = ReadOutParamValue(outParams, "uiOutput");
+                    if (raw == null) return false;
+
+                    value = Convert.ToUInt64(raw);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    InvalidateActionLocked();
+                    if (wasCached && attempt == 0) continue;
+
+                    Logger.Warn($"WMI: GetFunction(0x{input:X}) failed.", ex);
+                    return false;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public bool TryWriteActionFunction(ulong value)
+    {
+        lock (_gate)
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var wasCached = _action != null;
+                try
+                {
+                    var instance = GetActionLocked();
+                    if (instance == null) return false;
+
+                    using var inParams = instance.GetMethodParameters("SetFunction");
+                    inParams["uiInput"] = value;
+                    using var outParams = instance.InvokeMethod("SetFunction", inParams, null);
+                    LogActionStatus("SetFunction", value, ActionStatus(outParams));
+                    return outParams != null;
+                }
+                catch (Exception ex)
+                {
+                    InvalidateActionLocked();
+                    if (wasCached && attempt == 0) continue;
+
+                    Logger.Warn($"WMI: SetFunction(0x{value:X16}) failed.", ex);
+                    return false;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public BatteryWriteResult TrySetBatteryHealthControl(byte batteryNo, byte functionMask, byte functionStatus)
+    {
+        lock (_gate)
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var wasCached = _battery != null;
+                try
+                {
+                    var instance = GetBatteryInstanceLocked();
+                    if (instance == null)
+                        return new BatteryWriteResult(false, false, null);
+
+                    using var inParams = instance.GetMethodParameters(AcerWmiProtocol.SetBatteryHealthControl);
+                    inParams["uBatteryNo"] = batteryNo;
+                    inParams["uFunctionMask"] = functionMask;
+                    inParams["uFunctionStatus"] = functionStatus;
+                    inParams["uReservedIn"] = new byte[] { 0, 0, 0, 0, 0 };
+
+                    using var outParams = instance.InvokeMethod(
+                        AcerWmiProtocol.SetBatteryHealthControl, inParams, null);
+                    var rawStatus = ReadOutParamValue(outParams, "uReturn");
+                    return new BatteryWriteResult(true, true, rawStatus);
+                }
+                catch (Exception ex)
+                {
+                    InvalidateBatteryLocked();
+                    if (wasCached && attempt == 0) continue;
+
+                    Logger.Warn("WMI: SetBatteryHealthControl failed.", ex);
+                    return new BatteryWriteResult(true, false, null);
+                }
+            }
+
+            return new BatteryWriteResult(true, false, null);
+        }
+    }
+
+    public BatteryCalibrationStatusRaw? GetBatteryHealthControlStatus(byte batteryNo, byte functionQuery)
+    {
+        lock (_gate)
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var wasCached = _battery != null;
+                try
+                {
+                    var instance = GetBatteryInstanceLocked();
+                    if (instance == null) return null;
+
+                    using var inParams = instance.GetMethodParameters(
+                        AcerWmiProtocol.GetBatteryHealthControlStatus);
+                    inParams["uBatteryNo"] = batteryNo;
+                    inParams["uFunctionQuery"] = functionQuery;
+                    inParams["uReserved"] = new byte[] { 0, 0 };
+
+                    using var outParams = instance.InvokeMethod(
+                        AcerWmiProtocol.GetBatteryHealthControlStatus, inParams, null);
+
+                    var list = ReadOutParamValue(outParams, "uFunctionList");
+                    if (list == null) return null;
+
+                    var statuses = ReadOutParamValue(outParams, "uFunctionStatus") as byte[];
+                    return new BatteryCalibrationStatusRaw(Convert.ToByte(list), statuses);
+                }
+                catch (Exception ex)
+                {
+                    InvalidateBatteryLocked();
+                    if (wasCached && attempt == 0) continue;
+
+                    Logger.Warn("WMI: could not read the battery health control status.", ex);
+                    return null;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    public WmiClassInfo ProbeGamingClass()
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var gaming = GetGamingInstanceLocked();
+                if (gaming == null)
+                    return new WmiClassInfo(false, null, Array.Empty<string>());
+
+                return new WmiClassInfo(
+                    true,
+                    gaming.ClassPath?.ToString(),
+                    GetClassMethods(AcerWmiProtocol.GamingClass));
+            }
+            catch
+            {
+                InvalidateGamingLocked();
+                throw;
+            }
+        }
+    }
+
+    public WmiClassInfo ProbeBatteryClass()
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var battery = GetBatteryInstanceLocked();
+                if (battery == null)
+                    return new WmiClassInfo(false, null, Array.Empty<string>());
+
+                return new WmiClassInfo(
+                    true,
+                    battery.ClassPath?.ToString(),
+                    GetClassMethods(AcerWmiProtocol.BatteryClass));
+            }
+            catch
+            {
+                InvalidateBatteryLocked();
+                throw;
+            }
+        }
+    }
+
+    public bool TryGetClassMethods(string className, out string[] methods)
+    {
+        try
+        {
+            using var managementClass = new ManagementClass(
+                AcerWmiProtocol.WmiNamespace, className, null);
+            methods = managementClass.Methods
+                .Cast<MethodData>()
+                .Select(method => method.Name)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            return true;
+        }
+        catch
+        {
+            methods = Array.Empty<string>();
+            return false;
+        }
+    }
+
+    public bool IsActionClassPresent()
+    {
+        try
+        {
+            using var actionClass = new ManagementClass(
+                AcerWmiProtocol.WmiNamespace, AcerWmiProtocol.ActionClass, null);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public string[] GetClassMethods(string className)
+    {
+        try
+        {
+            using var managementClass = new ManagementClass(
+                AcerWmiProtocol.WmiNamespace, className, null);
+            return managementClass.Methods
+                .Cast<MethodData>()
+                .Select(method => method.Name)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"WMI: could not enumerate methods for {className}.", ex);
+            return Array.Empty<string>();
+        }
+    }
+
+    private bool TryInvokeGamingCoreLocked(
+        string methodName,
+        object input,
+        bool readOutput,
+        bool logFailure,
+        out ulong? output)
+    {
+        output = null;
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                var instance = GetGamingInstanceLocked();
+                if (instance == null) return false;
+
+                using var inParams = instance.GetMethodParameters(methodName);
+                inParams["gmInput"] = input;
+                using var outParams = instance.InvokeMethod(methodName, inParams, null);
+                if (outParams == null) return false;
+
+                if (readOutput)
+                {
+                    var raw = ReadOutParamValue(outParams, "gmOutput", "outValue");
+                    output = raw == null ? null : Convert.ToUInt64(raw);
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                InvalidateGamingLocked();
+                if (attempt == 1 && logFailure)
+                    Logger.Warn($"WMI: {methodName} failed.", ex);
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The method's own return code, or 0 when the provider does not expose one. The indexer
+    /// throws <c>ManagementException: Not found</c> for a missing property, which must not be
+    /// mistaken for a failed call.
+    /// </summary>
+    private static uint ActionStatus(ManagementBaseObject? outParams)
+    {
+        if (outParams is null) return 0;
+
+        try
+        {
+            foreach (PropertyData property in outParams.Properties)
+            {
+                if (!string.Equals(property.Name, "ReturnValue", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                return property.Value is null ? 0u : Convert.ToUInt32(property.Value);
+            }
+        }
+        catch
+        {
+            // No status to report: the call itself still stands.
+        }
+
+        return 0;
+    }
+
+    /// <summary>Records a non-zero method status once, so a refusal is visible without spam.</summary>
+    private void LogActionStatus(string operation, ulong input, uint status)
+    {
+        if (status == 0) return;
+
+        lock (_actionStatusLogged)
+        {
+            if (!_actionStatusLogged.Add($"{operation}:{input:X16}:{status:X8}")) return;
+        }
+
+        Logger.Warn($"WMI: {operation}(0x{input:X16}) answered status 0x{status:X8}.");
+    }
+
+    /// <summary>
+    /// Safely reads the first matching output property without letting ManagementBaseObject's
+    /// property indexer throw "Not found" before fallback names can be checked.
+    /// </summary>
+    private static object? ReadOutParamValue(ManagementBaseObject? outParams, params string[] names)
+    {
+        if (outParams is null) return null;
+
+        foreach (var target in names)
+        {
+            foreach (PropertyData property in outParams.Properties)
+            {
+                if (string.Equals(property.Name, target, StringComparison.OrdinalIgnoreCase))
+                    return property.Value;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The method's one input parameter, skipping the return value.</summary>
+    private static PropertyData? SingleInput(ManagementBaseObject inParams) =>
+        inParams.Properties.Cast<PropertyData>().FirstOrDefault(p => p.Name != "ReturnValue");
+
+    /// <summary>Sets that parameter with the width the firmware declared, not as a string.</summary>
+    private static void SetSingleInput(ManagementBaseObject inParams, ulong value)
+    {
+        if (SingleInput(inParams) is not { } parameter) return;
+
+        inParams[parameter.Name] = parameter.Type switch
+        {
+            CimType.UInt8 => (byte)value,
+            CimType.UInt16 => (ushort)value,
+            CimType.UInt32 => (uint)value,
+            CimType.SInt32 => (int)value,
+            _ => (object)value
+        };
+    }
+
+    private ManagementObject? GetGamingInstanceLocked()
+    {
+        if (_gaming != null) return _gaming;
+
+        _gamingSearcher = new ManagementObjectSearcher(
+            AcerWmiProtocol.WmiNamespace,
+            $"SELECT * FROM {AcerWmiProtocol.GamingClass}");
+        _gamingCollection = _gamingSearcher.Get();
+
+        foreach (ManagementObject instance in _gamingCollection)
+        {
+            _gaming = instance;
+            break;
+        }
+
+        if (_gaming == null)
+        {
+            // No instance: release the empty searcher/collection so the next retry does not
+            // overwrite (and leak) them.
+            InvalidateGamingLocked();
+        }
+
+        return _gaming;
+    }
+
+    private ManagementObject? GetBatteryInstanceLocked()
+    {
+        if (_battery != null) return _battery;
+
+        _batterySearcher = new ManagementObjectSearcher(
+            AcerWmiProtocol.WmiNamespace,
+            $"SELECT * FROM {AcerWmiProtocol.BatteryClass}");
+        _batteryCollection = _batterySearcher.Get();
+
+        foreach (ManagementObject instance in _batteryCollection)
+        {
+            _battery = instance;
+            break;
+        }
+
+        if (_battery == null)
+            InvalidateBatteryLocked();
+
+        return _battery;
+    }
+
+    private ManagementObject? GetActionLocked()
+    {
+        if (_action != null) return _action;
+
+        _actionSearcher = new ManagementObjectSearcher(
+            AcerWmiProtocol.WmiNamespace,
+            $"SELECT * FROM {AcerWmiProtocol.ActionClass}");
+        _actionCollection = _actionSearcher.Get();
+
+        foreach (ManagementObject instance in _actionCollection)
+        {
+            _action = instance;
+            break;
+        }
+
+        if (_action == null)
+            InvalidateActionLocked();
+
+        return _action;
+    }
+
+    private void InvalidateGamingLocked()
+    {
+        try { _gaming?.Dispose(); } catch { }
+        try { _gamingCollection?.Dispose(); } catch { }
+        try { _gamingSearcher?.Dispose(); } catch { }
+        _gaming = null;
+        _gamingCollection = null;
+        _gamingSearcher = null;
+    }
+
+    private void InvalidateBatteryLocked()
+    {
+        try { _battery?.Dispose(); } catch { }
+        try { _batteryCollection?.Dispose(); } catch { }
+        try { _batterySearcher?.Dispose(); } catch { }
+        _battery = null;
+        _batteryCollection = null;
+        _batterySearcher = null;
+    }
+
+    private void InvalidateActionLocked()
+    {
+        try { _action?.Dispose(); } catch { }
+        try { _actionCollection?.Dispose(); } catch { }
+        try { _actionSearcher?.Dispose(); } catch { }
+        _action = null;
+        _actionCollection = null;
+        _actionSearcher = null;
+    }
+}
