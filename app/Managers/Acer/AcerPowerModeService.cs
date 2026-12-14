@@ -1,0 +1,289 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using NHelper.Diagnostics;
+using NHelper.Enums;
+
+namespace NHelper.Managers.Acer;
+
+internal sealed class AcerPowerModeService
+{
+    private readonly IAcerWmiTransport _transport;
+    private readonly Func<AcerCapabilities> _getCapabilities;
+    private readonly Func<AcerCapabilities> _refreshCapabilities;
+    private readonly Action _invalidateCapabilities;
+
+    public AcerPowerModeService(
+        IAcerWmiTransport transport,
+        Func<AcerCapabilities>? getCapabilities = null,
+        Func<AcerCapabilities>? refreshCapabilities = null,
+        Action? invalidateCapabilities = null)
+    {
+        _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+        _getCapabilities = getCapabilities ?? (() => AcerCapabilitiesProvider.Current);
+        _refreshCapabilities = refreshCapabilities ?? AcerCapabilitiesProvider.Refresh;
+        _invalidateCapabilities = invalidateCapabilities ?? AcerCapabilitiesProvider.Invalidate;
+    }
+
+    /// <summary>
+    /// Whether Turbo can be selected here. Asked of the capability probe, so it agrees with the
+    /// channel the mode write actually uses: the WMI mask alone hid Turbo on models whose
+    /// controller lists the mode but whose register does not advertise it.
+    /// </summary>
+    public bool IsTurboModeSupported()
+    {
+        try
+        {
+            var capabilities = _getCapabilities();
+            var supported =
+                (capabilities.PowerModeChannel is PowerModeChannel.EcHid or PowerModeChannel.Wmi) &&
+                capabilities.SupportsTurbo;
+
+            // An empty WMI mask is more often a read that failed once than a model with no modes,
+            // so ask again rather than caching "no Turbo" for the session.
+            if (!supported &&
+                capabilities.PowerModeChannel == PowerModeChannel.Wmi &&
+                capabilities.Wmi.SupportedProfiles.Count == 0)
+            {
+                supported = _refreshCapabilities().SupportsTurbo;
+            }
+
+            return supported;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Capabilities: could not determine whether Turbo is supported.", ex);
+            _invalidateCapabilities();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether Eco can be selected here, asked of the same channel the write uses. Eco is the fifth
+    /// mode on Acer's five-mode controller and bit 6 of the WMI supported-profiles mask.
+    /// </summary>
+    public bool IsEcoModeSupported()
+    {
+        try
+        {
+            var capabilities = _getCapabilities();
+            var supported =
+                (capabilities.PowerModeChannel is PowerModeChannel.EcHid or PowerModeChannel.Wmi) &&
+                capabilities.SupportsEco;
+
+            if (!supported &&
+                capabilities.PowerModeChannel == PowerModeChannel.Wmi &&
+                capabilities.Wmi.SupportedProfiles.Count == 0)
+            {
+                supported = _refreshCapabilities().SupportsEco;
+            }
+
+            return supported;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Capabilities: could not determine whether Eco is supported.", ex);
+            _invalidateCapabilities();
+            return false;
+        }
+    }
+
+    /// <summary>The power modes the UI offers, in Acer's order (Eco first, Turbo last where present).</summary>
+    public IReadOnlyList<PowerProfile> SupportedProfileChoices()
+    {
+        var choices = new List<PowerProfile>(5);
+        if (IsEcoModeSupported()) choices.Add(PowerProfile.Eco);
+        choices.Add(PowerProfile.Quiet);
+        choices.Add(PowerProfile.Balanced);
+        choices.Add(PowerProfile.Performance);
+        if (IsTurboModeSupported()) choices.Add(PowerProfile.Turbo);
+        return choices;
+    }
+
+    /// <summary>
+    /// The modes the current power source allows, in Acer's order. On battery that is Eco/Quiet/
+    /// Balanced (Quiet/Balanced where the controller's rules apply); on a limited AC supply it is
+    /// Quiet/Balanced; otherwise every mode the firmware lists.
+    /// </summary>
+    public IReadOnlyList<PowerProfile> AllowedProfileChoices(bool isOnline)
+    {
+        var allowed = _getCapabilities().AllowedModes(isOnline);
+        var order = new[]
+        {
+            PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced,
+            PowerProfile.Performance, PowerProfile.Turbo
+        };
+        return order.Where(allowed.Contains).ToArray();
+    }
+
+    public bool IsModeAllowed(PowerProfile profile, bool isOnline) =>
+        AllowedProfileChoices(isOnline).Contains(profile);
+
+    /// <summary>The profile to run on this source: an unlisted mode becomes Balanced (or Quiet).</summary>
+    public PowerProfile ClampModeForSource(PowerProfile profile, bool isOnline)
+    {
+        if (IsModeAllowed(profile, isOnline)) return profile;
+        var allowed = AllowedProfileChoices(isOnline);
+        return allowed.Contains(PowerProfile.Balanced) ? PowerProfile.Balanced : PowerProfile.Quiet;
+    }
+
+    /// <summary>Quiet and Eco keep the fans on Auto, as Acer's software does.</summary>
+    public bool FansLockedForMode(PowerProfile profile) =>
+        profile is PowerProfile.Quiet or PowerProfile.Eco;
+
+    public Task SetPowerModeAsync(PowerProfile profile)
+    {
+        return Task.Run(() =>
+        {
+            var capabilities = _getCapabilities();
+            var applied = false;
+
+            if (capabilities.PowerModeChannel == PowerModeChannel.EcHid &&
+                capabilities.EcHid is { Modes.Count: > 0 } ecHid &&
+                TrySetPowerModeViaEcHid(profile, ecHid))
+            {
+                applied = true;
+            }
+            else
+            {
+                applied = SetPowerModeViaWmi(profile, capabilities.Profile);
+            }
+
+            if (!applied)
+            {
+                if (capabilities.PowerModeChannel == PowerModeChannel.ActionFunction7)
+                {
+                    Logger.Warn(
+                        $"Power mode {profile} was not applied: this model keeps the mode on APGeAction " +
+                        "function 7, which N-Helper does not write yet.");
+                    return;
+                }
+
+                Logger.Warn($"WMI: failed to set power mode {profile}.");
+                return;
+            }
+        });
+    }
+
+    /// <summary>
+    /// The WMI fallback for models without the EC HID interface. Some firmware moves the mode
+    /// relative to the one in force and only Balanced resets the Intel DTT profile index, so on
+    /// those models the target has to go out from Balanced (see <see cref="AcerModelProfile"/>).
+    /// </summary>
+    internal bool SetPowerModeViaWmi(PowerProfile profile, AcerModelProfile model)
+    {
+        return _transport.ExecuteLocked(() =>
+        {
+            if (model.RequiresBalancedModeReset && profile != PowerProfile.Balanced &&
+                !_transport.InvokeGaming(
+                    AcerWmiProtocol.SetGamingMiscSetting,
+                    AcerWmiProtocol.PowerModePayload(PowerProfile.Balanced)))
+            {
+                return false;
+            }
+
+            return _transport.InvokeGaming(
+                AcerWmiProtocol.SetGamingMiscSetting,
+                AcerWmiProtocol.PowerModePayload(profile));
+        });
+    }
+
+    /// <summary>
+    /// The operating mode the EC's HID interface reports, or null when this model has none. Reading
+    /// never changes anything and never touches the GPU.
+    /// </summary>
+    public PowerProfile? GetEcPowerMode()
+    {
+        if (_getCapabilities().EcHid is not { Modes.Count: > 0 } info) return null;
+
+        try
+        {
+            using var hid = AcerEcHid.OpenWith(info.Modes);
+            return hid?.ReadMode();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("EC HID: could not read the power mode.", ex);
+            _invalidateCapabilities();
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// CoolBoost is offered only where APGeAction function 7's own marker says that function is
+    /// CoolBoost. On firmware where it is the operating mode instead, writing CoolBoost would
+    /// change the power mode, so the capability is the gate and an unknown answer means no.
+    /// </summary>
+    public bool CoolBoostSupported =>
+        _getCapabilities().Wmi.ActionFunction == AcerActionFunction.CoolBoost;
+
+    /// <summary>CoolBoost as the firmware holds it; null when this model does not have it.</summary>
+    public bool? GetCoolBoost()
+    {
+        if (!CoolBoostSupported) return null;
+        if (!_transport.TryReadActionFunction(AcerWmiProtocol.CoolBoostRead, out var raw)) return null;
+
+        return ((raw >> 8) & 0xFF) == 1;
+    }
+
+    /// <summary>
+    /// Turns CoolBoost on or off and confirms what the firmware kept. A write that reports success
+    /// but leaves the state unchanged is treated as a refusal, so the UI can revert truthfully.
+    /// </summary>
+    public bool SetCoolBoost(bool on)
+    {
+        if (!CoolBoostSupported) return false;
+
+        if (!_transport.TryWriteActionFunction(AcerWmiProtocol.CoolBoostWrite(on)))
+        {
+            Logger.Warn($"WMI: the CoolBoost write for {(on ? "on" : "off")} failed.");
+            return false;
+        }
+
+        var now = GetCoolBoost();
+        if (now is null) return true;
+        if (now == on) return true;
+
+        Logger.Warn($"WMI: CoolBoost accepted the write but still reads {(now == true ? "on" : "off")}.");
+        return false;
+    }
+
+    private bool TrySetPowerModeViaEcHid(PowerProfile profile, EcHidInfo info)
+    {
+        try
+        {
+            // The mode list came from the capability probe, so opening costs no extra exchanges.
+            using var hid = AcerEcHid.OpenWith(info.Modes);
+            if (hid == null)
+            {
+                _invalidateCapabilities();
+                return false;
+            }
+
+            if (!hid.WriteMode(profile))
+            {
+                Logger.Warn($"EC HID: the controller refused power mode {profile}.");
+                _invalidateCapabilities();
+                return false;
+            }
+
+            // Deliberately no WMI mirror write here. AcerQAAgent, which NitroSense drives, sends only
+            // the HID Mode report (captured 31 Oct): Mode Set, then Mode Get. The extra
+            // SetGamingMiscSetting(0x0B) write makes the controller acknowledge a second time with
+            // its own colour, which is why N-Helper flashed one colour for every profile while
+            // NitroSense showed the firmware's per-mode colour. The WMI register is informational
+            // and reads back stale, exactly as Acer's own software leaves it.
+
+            var readBack = hid.ReadMode();
+            Logger.Info($"EC HID: power mode set to {profile} (read back {readBack?.ToString() ?? "unknown"}).");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("EC HID: power mode write failed.", ex);
+            _invalidateCapabilities();
+            return false;
+        }
+    }
+}
