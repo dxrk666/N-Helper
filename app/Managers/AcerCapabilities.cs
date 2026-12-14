@@ -1,10 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Management;
 using NHelper.Diagnostics;
 using NHelper.Enums;
+using NHelper.Managers.Acer;
 
 namespace NHelper.Managers;
 
@@ -264,132 +264,89 @@ internal static class AcerCapabilitiesProvider
         return (manufacturer, model, bios);
     }
 
-    private static AcerWmiSurface ProbeWmi()
-    {
-        var gamingPresent = false;
-        var actionPresent = false;
-        var methods = new List<string>();
-        var profiles = new List<PowerProfile>();
-        var action = AcerActionFunction.Unknown;
+    private static AcerWmiSurface ProbeWmi() => ProbeWmi(AcerWmiManager.Transport);
 
-        try
-        {
-            using var gamingClass = new ManagementClass(
-                AcerWmiProtocol.WmiNamespace, AcerWmiProtocol.GamingClass, null);
-            gamingPresent = true;
-            methods.AddRange(gamingClass.Methods.Cast<MethodData>().Select(m => m.Name));
-        }
-        catch
-        {
-            gamingPresent = false;
-        }
+    internal static AcerWmiSurface ProbeWmi(IAcerWmiTransport transport)
+    {
+        var gamingPresent = transport.TryGetClassMethods(AcerWmiProtocol.GamingClass, out var gamingMethods);
+        var methods = gamingMethods ?? Array.Empty<string>();
+        IReadOnlyList<PowerProfile> profiles = Array.Empty<PowerProfile>();
+        var action = AcerActionFunction.Unknown;
 
         if (gamingPresent)
         {
-            profiles.AddRange(ReadSupportedProfiles());
+            var read = ReadSupportedProfiles(transport);
 
             // Older gaming firmware (AN515-55, gaming interface 2.77) does not implement the
             // supported-profiles query and answers raw 1, so the mask is empty. Acer's own
             // NitroSense then offers Quiet/Balanced/Performance and writes the mode with the same
             // SetGamingMiscSetting payload N-Helper uses, so assume that baseline rather than none.
-            if (profiles.Count == 0 &&
+            if (read.Count == 0 &&
                 methods.Contains(AcerWmiProtocol.SetGamingMiscSetting) &&
                 methods.Contains(AcerWmiProtocol.GetGamingMiscSetting))
             {
-                profiles.AddRange(new[]
+                profiles = new[]
                 {
                     PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance
-                });
+                };
                 Logger.Info(
                     "Capabilities: the firmware does not list operating modes; assuming the Nitro " +
                     "baseline (Quiet/Balanced/Performance).");
             }
+            else
+            {
+                profiles = read;
+            }
         }
 
-        try
-        {
-            using var actionClass = new ManagementClass(AcerWmiProtocol.WmiNamespace, "APGeAction", null);
-            actionPresent = true;
-            action = ReadActionFunction();
-        }
-        catch
-        {
-            actionPresent = false;
-        }
+        var actionPresent = transport.IsActionClassPresent();
+        if (actionPresent)
+            action = ReadActionFunction(transport);
 
         return new AcerWmiSurface(gamingPresent, actionPresent, methods, profiles, action);
     }
 
-    private static IReadOnlyList<PowerProfile> ReadSupportedProfiles()
+    internal static IReadOnlyList<PowerProfile> ReadSupportedProfiles(IAcerWmiTransport transport)
     {
         try
         {
-            using var searcher = new ManagementObjectSearcher(
-                AcerWmiProtocol.WmiNamespace,
-                $"SELECT * FROM {AcerWmiProtocol.GamingClass}");
-            using var results = searcher.Get();
+            var raw = transport.ReadGamingMethod(
+                AcerWmiProtocol.GetGamingMiscSetting,
+                AcerWmiProtocol.SupportedProfilesSetting,
+                logFailure: false);
+            if (raw is not { } value) return Array.Empty<PowerProfile>();
 
-            foreach (ManagementObject instance in results)
-            {
-                using (instance)
-                {
-                    using var inParams = instance.GetMethodParameters(AcerWmiProtocol.GetGamingMiscSetting);
-                    inParams["gmInput"] = AcerWmiProtocol.SupportedProfilesSetting;
-                    using var outParams = instance.InvokeMethod(
-                        AcerWmiProtocol.GetGamingMiscSetting, inParams, null);
-
-                    var raw = outParams?.Properties["gmOutput"]?.Value;
-                    if (raw == null) return Array.Empty<PowerProfile>();
-
-                    var mask = (int)((Convert.ToUInt64(raw, CultureInfo.InvariantCulture) >> 8) & 0xFF);
-                    return Enum.GetValues<PowerProfile>()
-                        .Where(profile => (mask & (1 << (int)profile)) != 0)
-                        .ToArray();
-                }
-            }
+            var mask = (int)((value >> 8) & 0xFF);
+            return Enum.GetValues<PowerProfile>()
+                .Where(profile => (mask & (1 << (int)profile)) != 0)
+                .ToArray();
         }
         catch (Exception ex)
         {
             Logger.Warn("Capabilities: could not read the supported power profiles.", ex);
+            return Array.Empty<PowerProfile>();
         }
-
-        return Array.Empty<PowerProfile>();
     }
 
-    private static AcerActionFunction ReadActionFunction()
+    internal static AcerActionFunction ReadActionFunction(IAcerWmiTransport transport)
     {
         try
         {
-            using var searcher = new ManagementObjectSearcher(
-                AcerWmiProtocol.WmiNamespace, "SELECT * FROM APGeAction");
-            using var results = searcher.Get();
+            if (!transport.TryReadActionFunction(0x0007u, out var raw))
+                return AcerActionFunction.Unknown;
 
-            foreach (ManagementObject instance in results)
+            return (byte)((raw >> 16) & 0xFF) switch
             {
-                using (instance)
-                {
-                    using var inParams = instance.GetMethodParameters("GetFunction");
-                    inParams["uiInput"] = 0x0007u; // sub-function 0: "what is function 7?"
-                    using var outParams = instance.InvokeMethod("GetFunction", inParams, null);
-
-                    var raw = outParams?.Properties["uiOutput"]?.Value;
-                    if (raw == null) return AcerActionFunction.Unknown;
-
-                    return (byte)((Convert.ToUInt64(raw, CultureInfo.InvariantCulture) >> 16) & 0xFF) switch
-                    {
-                        1 => AcerActionFunction.CoolBoost,
-                        6 => AcerActionFunction.OperatingMode,
-                        _ => AcerActionFunction.Unknown
-                    };
-                }
-            }
+                1 => AcerActionFunction.CoolBoost,
+                6 => AcerActionFunction.OperatingMode,
+                _ => AcerActionFunction.Unknown
+            };
         }
         catch (Exception ex)
         {
             Logger.Warn("Capabilities: could not read the APGeAction function.", ex);
+            return AcerActionFunction.Unknown;
         }
-
-        return AcerActionFunction.Unknown;
     }
 
     private static EcHidInfo? ProbeEcHid()
