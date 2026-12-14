@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Management;
+using System.Threading;
+using System.Threading.Tasks;
 using NHelper.Diagnostics;
 
 namespace NHelper.Managers.Acer;
@@ -10,6 +12,7 @@ namespace NHelper.Managers.Acer;
 /// Default <see cref="IAcerWmiTransport"/> backed by <see cref="System.Management"/>.
 /// Caches WMI searchers, collections, and instances behind a single lock so sensor polling
 /// and control writes do not contend on WMI or leak COM handles.
+/// All WMI COM operations are dispatched onto an MTA thread outside <see cref="_gate"/>.
 /// </summary>
 internal sealed class AcerWmiTransport : IAcerWmiTransport
 {
@@ -31,44 +34,65 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
     private bool? _hardwareSupported;
     private readonly HashSet<string> _actionStatusLogged = new(StringComparer.Ordinal);
 
-    public void InvalidateConnections()
+    internal static T EnsureMta<T>(Func<T> action)
     {
-        lock (_gate)
+        ArgumentNullException.ThrowIfNull(action);
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.MTA)
+            return action();
+
+        return Task.Run(action).GetAwaiter().GetResult();
+    }
+
+    internal static void EnsureMta(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.MTA)
+        {
+            action();
+            return;
+        }
+
+        Task.Run(action).GetAwaiter().GetResult();
+    }
+
+    private T RunLocked<T>(Func<T> action) =>
+        EnsureMta(() =>
+        {
+            lock (_gate)
+            {
+                return action();
+            }
+        });
+
+    private void RunLocked(Action action) =>
+        EnsureMta(() =>
+        {
+            lock (_gate)
+            {
+                action();
+            }
+        });
+
+    public void InvalidateConnections() =>
+        RunLocked(() =>
         {
             InvalidateGamingLocked();
             InvalidateBatteryLocked();
             InvalidateActionLocked();
-        }
-    }
+        });
 
-    public void InvalidateGaming()
-    {
-        lock (_gate)
-        {
-            InvalidateGamingLocked();
-        }
-    }
+    public void InvalidateGaming() => RunLocked(InvalidateGamingLocked);
 
-    public void InvalidateBattery()
-    {
-        lock (_gate)
-        {
-            InvalidateBatteryLocked();
-        }
-    }
+    public void InvalidateBattery() => RunLocked(InvalidateBatteryLocked);
 
     public T ExecuteLocked<T>(Func<T> action)
     {
         ArgumentNullException.ThrowIfNull(action);
-        lock (_gate)
-        {
-            return action();
-        }
+        return RunLocked(action);
     }
 
-    public bool IsHardwareSupported()
-    {
-        lock (_gate)
+    public bool IsHardwareSupported() =>
+        RunLocked(() =>
         {
             if (_hardwareSupported.HasValue) return _hardwareSupported.Value;
 
@@ -87,96 +111,72 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 Logger.Warn("WMI: Acer gaming WMI interface not found (unsupported model, or not elevated).");
 
             return _hardwareSupported.Value;
-        }
-    }
+        });
 
-    public bool IsGamingAvailable()
-    {
-        lock (_gate)
-        {
-            return GetGamingInstanceLocked() != null;
-        }
-    }
+    public bool IsGamingAvailable() =>
+        RunLocked(() => GetGamingInstanceLocked() != null);
 
-    public bool InvokeGaming(string methodName, ulong input)
-    {
-        lock (_gate)
-        {
-            return TryInvokeGamingCoreLocked(methodName, input.ToString(), readOutput: false, logFailure: true, out _);
-        }
-    }
+    public bool InvokeGaming(string methodName, ulong input) =>
+        RunLocked(() => TryInvokeGamingCoreLocked(methodName, input.ToString(), readOutput: false, logFailure: true, out _));
 
-    public ulong? InvokeGamingRaw(string methodName, ulong input)
-    {
-        lock (_gate)
-        {
-            return TryInvokeGamingCoreLocked(methodName, input.ToString(), readOutput: true, logFailure: true, out var output)
+    public ulong? InvokeGamingRaw(string methodName, ulong input) =>
+        RunLocked(() =>
+            TryInvokeGamingCoreLocked(methodName, input.ToString(), readOutput: true, logFailure: true, out var output)
                 ? output
-                : null;
-        }
-    }
+                : null);
 
-    public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true)
-    {
-        lock (_gate)
-        {
-            return TryInvokeGamingCoreLocked(methodName, input, readOutput: true, logFailure: logFailure, out var output)
+    public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true) =>
+        RunLocked(() =>
+            TryInvokeGamingCoreLocked(methodName, input, readOutput: true, logFailure: logFailure, out var output)
                 ? output
-                : null;
-        }
-    }
+                : null);
 
-    public ulong? ReadGamingSensorRaw(uint address)
-    {
-        lock (_gate)
+    public ulong? ReadGamingSensorRaw(uint address) =>
+        RunLocked(() =>
         {
             try
             {
                 var instance = GetGamingInstanceLocked();
-                if (instance == null) return null;
+                if (instance == null) return (ulong?)null;
 
                 using var inParams = instance.GetMethodParameters(AcerWmiProtocol.GetGamingSysInfo);
                 inParams["gmInput"] = address; // UInt32
 
                 using var outParams = instance.InvokeMethod(AcerWmiProtocol.GetGamingSysInfo, inParams, null);
                 var rawValue = ReadOutParamValue(outParams, "gmOutput", "outValue");
-                return rawValue == null ? null : Convert.ToUInt64(rawValue);
+                return rawValue == null ? (ulong?)null : Convert.ToUInt64(rawValue);
             }
             catch
             {
                 // One sensor failing (e.g. a sleeping dGPU) must not discard the cached instance or others.
-                return null;
+                return (ulong?)null;
             }
-        }
-    }
+        });
 
-    public ulong? ReadGamingScalar(string methodName, ulong input)
-    {
-        lock (_gate)
+    public ulong? ReadGamingScalar(string methodName, ulong input) =>
+        RunLocked(() =>
         {
             try
             {
                 var instance = GetGamingInstanceLocked();
-                if (instance == null) return null;
+                if (instance == null) return (ulong?)null;
 
                 using var inParams = instance.GetMethodParameters(methodName);
                 SetSingleInput(inParams, input);
                 using var outParams = instance.InvokeMethod(methodName, inParams, null);
                 var raw = ReadOutParamValue(outParams, "gmOutput", "outValue");
-                return raw == null ? null : Convert.ToUInt64(raw);
+                return raw == null ? (ulong?)null : Convert.ToUInt64(raw);
             }
             catch (Exception ex)
             {
                 InvalidateGamingLocked();
                 Logger.Warn($"WMI: {methodName} could not be read.", ex);
-                return null;
+                return (ulong?)null;
             }
-        }
-    }
+        });
 
-    public bool WriteGamingScalar(string methodName, ulong input)
-    {
-        lock (_gate)
+    public bool WriteGamingScalar(string methodName, ulong input) =>
+        RunLocked(() =>
         {
             try
             {
@@ -197,12 +197,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 Logger.Warn($"WMI: {methodName} failed.", ex);
                 return false;
             }
-        }
-    }
+        });
 
-    public bool WriteGamingArray(string methodName, byte[] input)
-    {
-        lock (_gate)
+    public bool WriteGamingArray(string methodName, byte[] input) =>
+        RunLocked(() =>
         {
             try
             {
@@ -226,12 +224,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 Logger.Warn($"WMI: {methodName} failed.", ex);
                 return false;
             }
-        }
-    }
+        });
 
-    public byte[]? ReadGamingArray(string methodName)
-    {
-        lock (_gate)
+    public byte[]? ReadGamingArray(string methodName) =>
+        RunLocked(() =>
         {
             try
             {
@@ -252,12 +248,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 Logger.Warn($"WMI: {methodName} could not be read.", ex);
                 return null;
             }
-        }
-    }
+        });
 
-    public bool GamingInputIsArray(string methodName)
-    {
-        lock (_gate)
+    public bool GamingInputIsArray(string methodName) =>
+        RunLocked(() =>
         {
             try
             {
@@ -273,12 +267,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 Logger.Warn($"WMI: {methodName} parameters could not be read.", ex);
                 return false;
             }
-        }
-    }
+        });
 
-    public string GamingInputShape(string methodName)
-    {
-        lock (_gate)
+    public string GamingInputShape(string methodName) =>
+        RunLocked(() =>
         {
             try
             {
@@ -295,14 +287,11 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 Logger.Warn($"WMI: {methodName} parameters could not be read.", ex);
                 return "unknown";
             }
-        }
-    }
+        });
 
     public bool TryReadActionFunction(uint input, out ulong value)
     {
-        value = 0;
-
-        lock (_gate)
+        var (ok, readValue) = RunLocked(() =>
         {
             for (var attempt = 0; attempt < 2; attempt++)
             {
@@ -310,7 +299,7 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 try
                 {
                     var instance = GetActionLocked();
-                    if (instance == null) return false;
+                    if (instance == null) return (false, 0UL);
 
                     using var inParams = instance.GetMethodParameters("GetFunction");
                     inParams["uiInput"] = input;
@@ -318,10 +307,9 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                     LogActionStatus("GetFunction", input, ActionStatus(outParams));
 
                     var raw = ReadOutParamValue(outParams, "uiOutput");
-                    if (raw == null) return false;
+                    if (raw == null) return (false, 0UL);
 
-                    value = Convert.ToUInt64(raw);
-                    return true;
+                    return (true, Convert.ToUInt64(raw));
                 }
                 catch (Exception ex)
                 {
@@ -329,17 +317,19 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                     if (wasCached && attempt == 0) continue;
 
                     Logger.Warn($"WMI: GetFunction(0x{input:X}) failed.", ex);
-                    return false;
+                    return (false, 0UL);
                 }
             }
 
-            return false;
-        }
+            return (false, 0UL);
+        });
+
+        value = readValue;
+        return ok;
     }
 
-    public bool TryWriteActionFunction(ulong value)
-    {
-        lock (_gate)
+    public bool TryWriteActionFunction(ulong value) =>
+        RunLocked(() =>
         {
             for (var attempt = 0; attempt < 2; attempt++)
             {
@@ -366,12 +356,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
             }
 
             return false;
-        }
-    }
+        });
 
-    public BatteryWriteResult TrySetBatteryHealthControl(byte batteryNo, byte functionMask, byte functionStatus)
-    {
-        lock (_gate)
+    public BatteryWriteResult TrySetBatteryHealthControl(byte batteryNo, byte functionMask, byte functionStatus) =>
+        RunLocked(() =>
         {
             for (var attempt = 0; attempt < 2; attempt++)
             {
@@ -404,12 +392,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
             }
 
             return new BatteryWriteResult(true, false, null);
-        }
-    }
+        });
 
-    public BatteryCalibrationStatusRaw? GetBatteryHealthControlStatus(byte batteryNo, byte functionQuery)
-    {
-        lock (_gate)
+    public BatteryCalibrationStatusRaw? GetBatteryHealthControlStatus(byte batteryNo, byte functionQuery) =>
+        RunLocked<BatteryCalibrationStatusRaw?>(() =>
         {
             for (var attempt = 0; attempt < 2; attempt++)
             {
@@ -445,12 +431,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
             }
 
             return null;
-        }
-    }
+        });
 
-    public WmiClassInfo ProbeGamingClass()
-    {
-        lock (_gate)
+    public WmiClassInfo ProbeGamingClass() =>
+        RunLocked(() =>
         {
             try
             {
@@ -468,12 +452,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 InvalidateGamingLocked();
                 throw;
             }
-        }
-    }
+        });
 
-    public WmiClassInfo ProbeBatteryClass()
-    {
-        lock (_gate)
+    public WmiClassInfo ProbeBatteryClass() =>
+        RunLocked(() =>
         {
             try
             {
@@ -491,62 +473,68 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 InvalidateBatteryLocked();
                 throw;
             }
-        }
-    }
+        });
 
     public bool TryGetClassMethods(string className, out string[] methods)
     {
-        try
+        var (ok, foundMethods) = EnsureMta(() =>
         {
-            using var managementClass = new ManagementClass(
-                AcerWmiProtocol.WmiNamespace, className, null);
-            methods = managementClass.Methods
-                .Cast<MethodData>()
-                .Select(method => method.Name)
-                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            return true;
-        }
-        catch
-        {
-            methods = Array.Empty<string>();
-            return false;
-        }
+            try
+            {
+                using var managementClass = new ManagementClass(
+                    AcerWmiProtocol.WmiNamespace, className, null);
+                var result = managementClass.Methods
+                    .Cast<MethodData>()
+                    .Select(method => method.Name)
+                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                return (true, result);
+            }
+            catch
+            {
+                return (false, Array.Empty<string>());
+            }
+        });
+
+        methods = foundMethods;
+        return ok;
     }
 
-    public bool IsActionClassPresent()
-    {
-        try
+    public bool IsActionClassPresent() =>
+        EnsureMta(() =>
         {
-            using var actionClass = new ManagementClass(
-                AcerWmiProtocol.WmiNamespace, AcerWmiProtocol.ActionClass, null);
-            actionClass.Get();
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+            try
+            {
+                using var actionClass = new ManagementClass(
+                    AcerWmiProtocol.WmiNamespace, AcerWmiProtocol.ActionClass, null);
+                actionClass.Get();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        });
 
-    public string[] GetClassMethods(string className)
-    {
-        try
+    public string[] GetClassMethods(string className) =>
+        EnsureMta(() =>
         {
-            using var managementClass = new ManagementClass(
-                AcerWmiProtocol.WmiNamespace, className, null);
-            return managementClass.Methods
-                .Cast<MethodData>()
-                .Select(method => method.Name)
-                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"WMI: could not enumerate methods for {className}.", ex);
-            return Array.Empty<string>();
-        }
-    }
+            try
+            {
+                using var managementClass = new ManagementClass(
+                    AcerWmiProtocol.WmiNamespace, className, null);
+                return managementClass.Methods
+                    .Cast<MethodData>()
+                    .Select(method => method.Name)
+                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"WMI: could not enumerate methods for {className}.", ex);
+                return Array.Empty<string>();
+            }
+        });
 
     private bool TryInvokeGamingCoreLocked(
         string methodName,

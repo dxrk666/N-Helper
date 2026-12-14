@@ -591,6 +591,202 @@ public class UiHardeningTests
         Assert.Equal(0, stateChanged);
     }
 
+    [Fact]
+    public void ExtraForm_UsbCharging_RapidToggleAndFloorChange_CoalescesAndKeepsControlsEnabled()
+    {
+        RunOnSta(() =>
+        {
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+            using var extra = new ExtraForm(engine, () => { });
+
+            var tgl = GetPrivateField<NToggle>(extra, "_tglUsbCharge");
+            var cmb = GetPrivateField<NComboBox>(extra, "_cmbUsbFloor");
+            Assert.True(tgl.Enabled);
+            Assert.True(cmb.Enabled);
+
+            using var write1Started = new ManualResetEventSlim();
+            using var allowWrite1Finish = new ManualResetEventSlim();
+            var gate = new object();
+            var writes = new List<(bool Enabled, int Floor)>();
+            int activeWrites = 0;
+            int maxConcurrency = 0;
+
+            extra.UsbChargingWriterOverride = (enabled, floor) =>
+            {
+                int current = Interlocked.Increment(ref activeWrites);
+                int writeIndex;
+                lock (gate)
+                {
+                    if (current > maxConcurrency) maxConcurrency = current;
+                    writes.Add((enabled, floor));
+                    writeIndex = writes.Count;
+                }
+
+                try
+                {
+                    if (writeIndex == 1)
+                    {
+                        write1Started.Set();
+                        Assert.True(allowWrite1Finish.Wait(TimeSpan.FromSeconds(5)));
+                    }
+                    return true;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref activeWrites);
+                }
+            };
+
+            var firstTask = extra.ApplyUsbChargingCoreAsync(false, 20);
+            Assert.True(write1Started.Wait(TimeSpan.FromSeconds(5)));
+
+            // Controls must never be disabled while a write is in flight.
+            Assert.True(tgl.Enabled);
+            Assert.True(cmb.Enabled);
+
+            // Intermediate value (false, 10) is superseded by (false, 30) while write #1 is blocked.
+            var secondTask = extra.ApplyUsbChargingCoreAsync(false, 10);
+            var thirdTask = extra.ApplyUsbChargingCoreAsync(false, 30);
+            Assert.True(secondTask.IsCompleted);
+            Assert.True(thirdTask.IsCompleted);
+            Assert.True(tgl.Enabled);
+            Assert.True(cmb.Enabled);
+
+            allowWrite1Finish.Set();
+            PumpUntilCompleted(firstTask);
+
+            Assert.Equal(1, maxConcurrency);
+            Assert.Equal(new[] { (false, 20), (false, 30) }, writes);
+            Assert.True(tgl.Enabled);
+            Assert.True(cmb.Enabled);
+
+            extra.SyncUsbChargingControlsFromEngine();
+            Assert.True(tgl.Enabled);
+            Assert.True(cmb.Enabled);
+        });
+    }
+
+    [Fact]
+    public void ExtraForm_UsbCharging_LastWriteFails_RollsBackControlsUnderSuppressUi()
+    {
+        RunOnSta(() =>
+        {
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+            using var extra = new ExtraForm(engine, () => { });
+
+            var tgl = GetPrivateField<NToggle>(extra, "_tglUsbCharge");
+            var cmb = GetPrivateField<NComboBox>(extra, "_cmbUsbFloor");
+            var suppressField = typeof(ExtraForm).GetField("_suppressUi", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(suppressField);
+
+            // Engine starts at Enabled=true, Floor=20 (index 1). Move UI controls to mismatched state without firing writes yet.
+            suppressField!.SetValue(extra, true);
+            try
+            {
+                tgl.Checked = false;
+                cmb.SelectedIndex = 0; // 10%
+            }
+            finally
+            {
+                suppressField.SetValue(extra, false);
+            }
+
+            int writeCount = 0;
+            extra.UsbChargingWriterOverride = (_, _) =>
+            {
+                Interlocked.Increment(ref writeCount);
+                return false;
+            };
+
+            var task = extra.ApplyUsbChargingCoreAsync(false, 10);
+            PumpUntilCompleted(task);
+
+            // Rolled back to engine state (true, 20 -> index 1) without triggering a second write.
+            Assert.Equal(1, writeCount);
+            Assert.True(tgl.Checked);
+            Assert.Equal(1, cmb.SelectedIndex);
+            Assert.True(tgl.Enabled);
+            Assert.True(cmb.Enabled);
+        });
+    }
+
+    [Fact]
+    public void ExtraForm_UsbCharging_SupersededFailure_DoesNotRollBackControls()
+    {
+        RunOnSta(() =>
+        {
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+            using var extra = new ExtraForm(engine, () => { });
+
+            var tgl = GetPrivateField<NToggle>(extra, "_tglUsbCharge");
+            var cmb = GetPrivateField<NComboBox>(extra, "_cmbUsbFloor");
+            var suppressField = typeof(ExtraForm).GetField("_suppressUi", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(suppressField);
+
+            // Engine stays at Enabled=true, Floor=20 (index 1); UI reflects user's latest choice (false, 30% -> index 2).
+            suppressField!.SetValue(extra, true);
+            try
+            {
+                tgl.Checked = false;
+                cmb.SelectedIndex = 2; // 30%
+            }
+            finally
+            {
+                suppressField.SetValue(extra, false);
+            }
+
+            using var write1Started = new ManualResetEventSlim();
+            using var allowWrite1Finish = new ManualResetEventSlim();
+            var writes = new List<(bool Enabled, int Floor)>();
+            var gate = new object();
+
+            extra.UsbChargingWriterOverride = (enabled, floor) =>
+            {
+                int index;
+                lock (gate)
+                {
+                    writes.Add((enabled, floor));
+                    index = writes.Count;
+                }
+
+                if (index == 1)
+                {
+                    write1Started.Set();
+                    Assert.True(allowWrite1Finish.Wait(TimeSpan.FromSeconds(5)));
+                    return false;
+                }
+
+                return true;
+            };
+
+            var firstTask = extra.ApplyUsbChargingCoreAsync(false, 20);
+            Assert.True(write1Started.Wait(TimeSpan.FromSeconds(5)));
+
+            var secondTask = extra.ApplyUsbChargingCoreAsync(false, 30);
+            Assert.True(secondTask.IsCompleted);
+
+            allowWrite1Finish.Set();
+            PumpUntilCompleted(firstTask);
+
+            Assert.Equal(new[] { (false, 20), (false, 30) }, writes);
+            Assert.False(tgl.Checked);
+            Assert.Equal(2, cmb.SelectedIndex);
+        });
+    }
+
+    private static void PumpUntilCompleted(Task task, int timeoutMs = 5000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (!task.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            Application.DoEvents();
+            Thread.Sleep(10);
+        }
+
+        Assert.True(task.IsCompleted, "Timed out waiting for async UI task to complete.");
+        task.GetAwaiter().GetResult();
+    }
+
     private sealed class RegistryValueGuard : IDisposable
     {
         private readonly bool _accessible;

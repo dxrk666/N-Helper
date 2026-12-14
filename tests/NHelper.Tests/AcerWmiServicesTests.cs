@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
+using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Enums;
 using NHelper.Managers;
@@ -554,6 +556,126 @@ public class AcerWmiServicesTests
             [PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance],
             surface.SupportedProfiles);
         Assert.Equal(AcerActionFunction.Unknown, surface.ActionFunction);
+    }
+
+    [Fact]
+    public void Transport_EnsureMta_FromStaThread_HopsToMtaThreadAndPropagatesValuesAndExceptions()
+    {
+        RunWithApartment(ApartmentState.STA, () =>
+        {
+            int callerThreadId = Thread.CurrentThread.ManagedThreadId;
+            Assert.Equal(ApartmentState.STA, Thread.CurrentThread.GetApartmentState());
+
+            var funcResult = AcerWmiTransport.EnsureMta(() =>
+                (ThreadId: Thread.CurrentThread.ManagedThreadId,
+                 Apartment: Thread.CurrentThread.GetApartmentState(),
+                 Value: 42));
+
+            Assert.NotEqual(callerThreadId, funcResult.ThreadId);
+            Assert.Equal(ApartmentState.MTA, funcResult.Apartment);
+            Assert.Equal(42, funcResult.Value);
+
+            int actionThreadId = -1;
+            ApartmentState actionApartment = ApartmentState.Unknown;
+            AcerWmiTransport.EnsureMta(() =>
+            {
+                actionThreadId = Thread.CurrentThread.ManagedThreadId;
+                actionApartment = Thread.CurrentThread.GetApartmentState();
+            });
+
+            Assert.NotEqual(callerThreadId, actionThreadId);
+            Assert.Equal(ApartmentState.MTA, actionApartment);
+
+            var funcEx = Assert.Throws<InvalidOperationException>(() =>
+                AcerWmiTransport.EnsureMta<int>(() => throw new InvalidOperationException("func-boom")));
+            Assert.Equal("func-boom", funcEx.Message);
+
+            var actionEx = Assert.Throws<InvalidOperationException>(() =>
+                AcerWmiTransport.EnsureMta(() => throw new InvalidOperationException("action-boom")));
+            Assert.Equal("action-boom", actionEx.Message);
+        });
+    }
+
+    [Fact]
+    public void Transport_EnsureMta_FromMtaThread_RunsInlineOnSameThread()
+    {
+        RunWithApartment(ApartmentState.MTA, () =>
+        {
+            int callerThreadId = Thread.CurrentThread.ManagedThreadId;
+            Assert.Equal(ApartmentState.MTA, Thread.CurrentThread.GetApartmentState());
+
+            var funcResult = AcerWmiTransport.EnsureMta(() =>
+                (ThreadId: Thread.CurrentThread.ManagedThreadId,
+                 Apartment: Thread.CurrentThread.GetApartmentState(),
+                 Value: "inline"));
+
+            Assert.Equal(callerThreadId, funcResult.ThreadId);
+            Assert.Equal(ApartmentState.MTA, funcResult.Apartment);
+            Assert.Equal("inline", funcResult.Value);
+
+            int actionThreadId = -1;
+            ApartmentState actionApartment = ApartmentState.Unknown;
+            AcerWmiTransport.EnsureMta(() =>
+            {
+                actionThreadId = Thread.CurrentThread.ManagedThreadId;
+                actionApartment = Thread.CurrentThread.GetApartmentState();
+            });
+
+            Assert.Equal(callerThreadId, actionThreadId);
+            Assert.Equal(ApartmentState.MTA, actionApartment);
+        });
+    }
+
+    [Fact]
+    public void Transport_ExecuteLocked_FromStaThread_RunsOnMtaAndSupportsReentrantCallsWithoutDeadlock()
+    {
+        var transport = new AcerWmiTransport();
+
+        RunWithApartment(ApartmentState.STA, () =>
+        {
+            int callerThreadId = Thread.CurrentThread.ManagedThreadId;
+            Assert.Equal(ApartmentState.STA, Thread.CurrentThread.GetApartmentState());
+
+            var result = transport.ExecuteLocked(() =>
+            {
+                int outerThreadId = Thread.CurrentThread.ManagedThreadId;
+                var outerApartment = Thread.CurrentThread.GetApartmentState();
+
+                var inner = transport.ExecuteLocked(() =>
+                    (ThreadId: Thread.CurrentThread.ManagedThreadId,
+                     Apartment: Thread.CurrentThread.GetApartmentState(),
+                     Sum: 7 + 8));
+
+                return (outerThreadId, outerApartment, inner);
+            });
+
+            Assert.NotEqual(callerThreadId, result.outerThreadId);
+            Assert.Equal(ApartmentState.MTA, result.outerApartment);
+            Assert.Equal(result.outerThreadId, result.inner.ThreadId);
+            Assert.Equal(ApartmentState.MTA, result.inner.Apartment);
+            Assert.Equal(15, result.inner.Sum);
+        });
+    }
+
+    private static void RunWithApartment(ApartmentState apartment, Action action)
+    {
+        Exception? caught = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                caught = ex;
+            }
+        });
+        thread.SetApartmentState(apartment);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(10)), $"Timed out waiting for {apartment} test thread.");
+        if (caught != null)
+            ExceptionDispatchInfo.Capture(caught).Throw();
     }
 
     private static (FakeAcerWmiTransport Transport, AcerKeyboardBacklightService Service, List<int> Sleeps)

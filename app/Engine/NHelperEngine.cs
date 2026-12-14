@@ -349,57 +349,59 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     {
         try
         {
-            var ecMode = AcerWmiManager.GetEcPowerMode();
-            if (ecMode.HasValue)
-                CurrentProfile = AcerWmiManager.ClampModeForSource(ecMode.Value, IsAcPower);
-        }
-        catch { }
-
-        try
-        {
             CurrentRefreshMode = DisplayManager.GetMode();
             CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
         }
         catch { }
 
-        try
-        {
-            var od = AcerWmiManager.GetLcdOverdrive();
-            if (od.HasValue)
-            {
-                LcdOverdriveSupported = od.Value.Supported;
-                LcdOverdriveEnabled = od.Value.On;
-            }
-        }
-        catch { }
-
-        try
-        {
-            var kbd = AcerWmiManager.GetWmiKeyboardBacklight();
-            if (kbd.HasValue)
-            {
-                KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(kbd.Value.Brightness);
-                KeyboardAutoOff = kbd.Value.TimeoutSeconds > 0;
-            }
-        }
-        catch { }
-
-        try
-        {
-            var cb = AcerWmiManager.GetCoolBoost();
-            if (cb.HasValue) CoolBoostEnabled = cb.Value;
-        }
-        catch { }
-
-        try
-        {
-            var cal = AcerWmiManager.GetBatteryCalibration();
-            CalibrationSupported = cal is { Supported: true };
-        }
-        catch { CalibrationSupported = false; }
-
         _ = Task.Run(async () =>
         {
+            if (IsDisposed || _stopToken.IsCancellationRequested) return;
+
+            try
+            {
+                var ecMode = AcerWmiManager.GetEcPowerMode();
+                if (ecMode.HasValue)
+                    CurrentProfile = AcerWmiManager.ClampModeForSource(ecMode.Value, IsAcPower);
+            }
+            catch { }
+
+            try
+            {
+                var od = AcerWmiManager.GetLcdOverdrive();
+                if (od.HasValue)
+                {
+                    LcdOverdriveSupported = od.Value.Supported;
+                    LcdOverdriveEnabled = od.Value.On;
+                }
+            }
+            catch { }
+
+            try
+            {
+                var kbd = AcerWmiManager.GetWmiKeyboardBacklight();
+                if (kbd.HasValue)
+                {
+                    KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(kbd.Value.Brightness);
+                    KeyboardAutoOff = kbd.Value.TimeoutSeconds > 0;
+                }
+            }
+            catch { }
+
+            try
+            {
+                var cb = AcerWmiManager.GetCoolBoost();
+                if (cb.HasValue) CoolBoostEnabled = cb.Value;
+            }
+            catch { }
+
+            try
+            {
+                var cal = AcerWmiManager.GetBatteryCalibration();
+                CalibrationSupported = cal is { Supported: true };
+            }
+            catch { CalibrationSupported = false; }
+
             if (HasNvidiaGpu)
             {
                 try
@@ -463,7 +465,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             }
             catch { }
 
-            StateChanged?.Invoke();
+            if (!IsDisposed && !_stopToken.IsCancellationRequested)
+                StateChanged?.Invoke();
         });
     }
 

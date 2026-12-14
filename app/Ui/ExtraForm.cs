@@ -27,7 +27,11 @@ public sealed class ExtraForm : NForm
     private readonly NHelperEngine _engine;
     private readonly Action _testOsdCallback;
     private bool _suppressUi;
+    private readonly object _usbChargingGate = new();
+    private (bool Enabled, int Floor)? _pendingUsbCharging;
     private bool _usbChargingInFlight;
+    private long _usbChargingVersion;
+    internal Func<bool, int, bool>? UsbChargingWriterOverride { get; set; }
     private bool _micPinInFlight;
     private int _activeTabIndex;
     private int _acerStateLoadVersion;
@@ -1489,7 +1493,7 @@ public sealed class ExtraForm : NForm
         _suppressUi = true;
         try
         {
-            bool canEdit = _engine.UsbChargingSupported && !_usbChargingInFlight;
+            bool canEdit = _engine.UsbChargingSupported;
             _tglUsbCharge.Enabled = canEdit;
             _cmbUsbFloor.Enabled = canEdit;
             _tglUsbCharge.Checked = _engine.UsbChargingEnabled;
@@ -1501,32 +1505,119 @@ public sealed class ExtraForm : NForm
         }
     }
 
-    private async void ApplyUsbChargingFromUi(bool enabled, int floor)
+    internal Task<(bool LastOk, long AppliedVersion)>? EnqueueUsbChargingWrite(bool enabled, int floor)
     {
-        if (_engine.IsPreviewMode)
+        if (IsDisposed) return null;
+
+        lock (_usbChargingGate)
+        {
+            _pendingUsbCharging = (enabled, floor);
+            _usbChargingVersion++;
+            if (_usbChargingInFlight)
+                return null;
+
+            _usbChargingInFlight = true;
+            try
+            {
+                return Task.Run(DrainUsbChargingQueue);
+            }
+            catch
+            {
+                _usbChargingInFlight = false;
+                throw;
+            }
+        }
+    }
+
+    private (bool LastOk, long AppliedVersion) DrainUsbChargingQueue()
+    {
+        bool lastOk = true;
+        long appliedVersion = 0;
+        bool clearedInFlight = false;
+        try
+        {
+            while (true)
+            {
+                (bool Enabled, int Floor) request;
+                long version;
+                lock (_usbChargingGate)
+                {
+                    if (_pendingUsbCharging is not { } next)
+                    {
+                        _usbChargingInFlight = false;
+                        clearedInFlight = true;
+                        return (lastOk, appliedVersion);
+                    }
+
+                    request = next;
+                    version = _usbChargingVersion;
+                    _pendingUsbCharging = null;
+                }
+
+                appliedVersion = version;
+                try
+                {
+                    var writer = UsbChargingWriterOverride ?? _engine.SetUsbCharging;
+                    lastOk = writer(request.Enabled, request.Floor);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn("UI: SetUsbCharging failed.", ex);
+                    lastOk = false;
+                }
+            }
+        }
+        finally
+        {
+            if (!clearedInFlight)
+            {
+                lock (_usbChargingGate)
+                {
+                    _usbChargingInFlight = false;
+                }
+            }
+        }
+    }
+
+    internal async Task ApplyUsbChargingCoreAsync(bool enabled, int floor)
+    {
+        if (_engine.IsPreviewMode && UsbChargingWriterOverride == null)
         {
             _engine.SetUsbCharging(enabled, floor);
             SyncUsbChargingControlsFromEngine();
             return;
         }
 
-        if (_usbChargingInFlight || IsDisposed) return;
-        _usbChargingInFlight = true;
-        _tglUsbCharge.Enabled = false;
-        _cmbUsbFloor.Enabled = false;
+        if (IsDisposed) return;
+
+        var drainTask = EnqueueUsbChargingWrite(enabled, floor);
+        if (drainTask == null) return;
+
+        var (lastOk, appliedVersion) = await drainTask;
+        if (IsDisposed) return;
+
+        bool shouldRollback;
+        lock (_usbChargingGate)
+        {
+            shouldRollback = !lastOk
+                && !_pendingUsbCharging.HasValue
+                && !_usbChargingInFlight
+                && appliedVersion == _usbChargingVersion;
+        }
+
+        if (shouldRollback)
+            SyncUsbChargingControlsFromEngine();
+    }
+
+    private async void ApplyUsbChargingFromUi(bool enabled, int floor)
+    {
         try
         {
-            await Task.Run(() => _engine.SetUsbCharging(enabled, floor));
+            await ApplyUsbChargingCoreAsync(enabled, floor);
         }
         catch (Exception ex)
         {
-            Logger.Warn("UI: SetUsbCharging failed.", ex);
-        }
-        finally
-        {
-            _usbChargingInFlight = false;
-            if (!IsDisposed)
-                SyncUsbChargingControlsFromEngine();
+            Logger.Warn("UI: ApplyUsbChargingFromUi failed.", ex);
         }
     }
 
