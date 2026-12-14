@@ -519,6 +519,7 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
         {
             using var actionClass = new ManagementClass(
                 AcerWmiProtocol.WmiNamespace, AcerWmiProtocol.ActionClass, null);
+            actionClass.Get();
             return true;
         }
         catch
@@ -668,24 +669,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
     {
         if (_gaming != null) return _gaming;
 
-        _gamingSearcher = new ManagementObjectSearcher(
-            AcerWmiProtocol.WmiNamespace,
-            $"SELECT * FROM {AcerWmiProtocol.GamingClass}");
-        _gamingCollection = _gamingSearcher.Get();
-
-        foreach (ManagementObject instance in _gamingCollection)
-        {
-            _gaming = instance;
-            break;
-        }
-
-        if (_gaming == null)
-        {
-            // No instance: release the empty searcher/collection so the next retry does not
-            // overwrite (and leak) them.
-            InvalidateGamingLocked();
-        }
-
+        _gaming = AcquireWmiInstance(
+            AcerWmiProtocol.GamingClass,
+            out _gamingSearcher,
+            out _gamingCollection);
         return _gaming;
     }
 
@@ -693,20 +680,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
     {
         if (_battery != null) return _battery;
 
-        _batterySearcher = new ManagementObjectSearcher(
-            AcerWmiProtocol.WmiNamespace,
-            $"SELECT * FROM {AcerWmiProtocol.BatteryClass}");
-        _batteryCollection = _batterySearcher.Get();
-
-        foreach (ManagementObject instance in _batteryCollection)
-        {
-            _battery = instance;
-            break;
-        }
-
-        if (_battery == null)
-            InvalidateBatteryLocked();
-
+        _battery = AcquireWmiInstance(
+            AcerWmiProtocol.BatteryClass,
+            out _batterySearcher,
+            out _batteryCollection);
         return _battery;
     }
 
@@ -714,21 +691,55 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
     {
         if (_action != null) return _action;
 
-        _actionSearcher = new ManagementObjectSearcher(
-            AcerWmiProtocol.WmiNamespace,
-            $"SELECT * FROM {AcerWmiProtocol.ActionClass}");
-        _actionCollection = _actionSearcher.Get();
+        _action = AcquireWmiInstance(
+            AcerWmiProtocol.ActionClass,
+            out _actionSearcher,
+            out _actionCollection);
+        return _action;
+    }
 
-        foreach (ManagementObject instance in _actionCollection)
+    private static ManagementObject? AcquireWmiInstance(
+        string className,
+        out ManagementObjectSearcher? searcherOut,
+        out ManagementObjectCollection? collectionOut)
+    {
+        ManagementObjectSearcher? searcher = null;
+        ManagementObjectCollection? collection = null;
+        ManagementObject? found = null;
+        try
         {
-            _action = instance;
-            break;
+            searcher = new ManagementObjectSearcher(
+                AcerWmiProtocol.WmiNamespace,
+                $"SELECT * FROM {className}");
+            collection = searcher.Get();
+
+            foreach (ManagementObject instance in collection)
+            {
+                found = instance;
+                break;
+            }
+        }
+        finally
+        {
+            if (found == null)
+            {
+                // Release local WMI handles on both empty result and exception so
+                // callers do not need to call Invalidate*Locked() after a failed lookup.
+                try { collection?.Dispose(); } catch { }
+                try { searcher?.Dispose(); } catch { }
+            }
         }
 
-        if (_action == null)
-            InvalidateActionLocked();
+        if (found == null)
+        {
+            searcherOut = null;
+            collectionOut = null;
+            return null;
+        }
 
-        return _action;
+        searcherOut = searcher;
+        collectionOut = collection;
+        return found;
     }
 
     private void InvalidateGamingLocked()
