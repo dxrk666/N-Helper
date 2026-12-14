@@ -616,6 +616,7 @@ public sealed class ExtraForm : NForm
         _btnSaveAcList.Click += (_, _) =>
         {
             AutoAntiCheatManager.ProcessList = _txtAcList.Text.Trim();
+            AppEvents.RaiseAutoAntiCheatChanged();
         };
         p.Controls.Add(_txtAcList);
         p.Controls.Add(_btnSaveAcList);

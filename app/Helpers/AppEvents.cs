@@ -16,6 +16,7 @@ public static class AppEvents
     public static event Action? LanguageChanged;
     public static event Action? PawnIoStateChanged;
     public static event Action? SettingsImported;
+    public static event Action? AutoAntiCheatChanged;
 
     public static void RaiseHotkeysChanged() => SafeInvoke(HotkeysChanged, nameof(HotkeysChanged));
     public static void RaiseAppProfilesChanged() => SafeInvoke(AppProfilesChanged, nameof(AppProfilesChanged));
@@ -23,6 +24,7 @@ public static class AppEvents
     public static void RaiseLanguageChanged() => SafeInvoke(LanguageChanged, nameof(LanguageChanged));
     public static void RaisePawnIoStateChanged() => SafeInvoke(PawnIoStateChanged, nameof(PawnIoStateChanged));
     public static void RaiseSettingsImported() => SafeInvoke(SettingsImported, nameof(SettingsImported));
+    public static void RaiseAutoAntiCheatChanged() => SafeInvoke(AutoAntiCheatChanged, nameof(AutoAntiCheatChanged));
 
     private static void SafeInvoke(Action? handler, string name)
     {

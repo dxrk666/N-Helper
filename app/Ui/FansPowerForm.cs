@@ -602,7 +602,11 @@ public sealed class FansPowerForm : NForm
         _tglAutoAc = new NToggle { Location = new Point(w - S(42), y + S(4)), Size = new Size(S(40), S(22)) };
         _tglAutoAc.CheckedChanged += (_, _) =>
         {
-            if (!_suppressUi) AutoAntiCheatManager.IsEnabled = _tglAutoAc.Checked;
+            if (!_suppressUi)
+            {
+                AutoAntiCheatManager.IsEnabled = _tglAutoAc.Checked;
+                AppEvents.RaiseAutoAntiCheatChanged();
+            }
         };
         _pnlPawn.Controls.Add(_lblAutoAc);
         _pnlPawn.Controls.Add(_tglAutoAc);

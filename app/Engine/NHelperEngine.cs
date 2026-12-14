@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Threading;
@@ -120,10 +119,10 @@ public sealed class NHelperEngine : IDisposable
     private NitroKeyHook? _nitroHook;
     private GlobalHotkeyManager? _hotkeyManager;
     private ProcessEventWatcher? _processWatcher;
+    private readonly AntiCheatCoordinator _antiCheat;
     private MicrophoneWatcher? _micWatcher;
     private NvidiaGpuManager? _gpuManager;
     private bool _lastAcOnline = true;
-    private bool _autoAntiCheatPausedByUs;
     private string? _activeAppRuleExe;
     private AppPreRuleSnapshot? _preAppSnapshot;
     private bool _appRuleTouchedRefresh;
@@ -134,6 +133,7 @@ public sealed class NHelperEngine : IDisposable
         _stopToken = _cts.Token;
         _previewMode = previewMode;
         _previewProfile = previewProfile;
+        _antiCheat = new AntiCheatCoordinator(_stopToken, () => StateChanged?.Invoke());
         AppEvents.SettingsImported += OnSettingsImported;
 
         if (previewMode)
@@ -347,6 +347,9 @@ public sealed class NHelperEngine : IDisposable
 
         // Start per-app process watcher
         RestartAppProfileWatcher();
+
+        // Start push-based Auto Anti-Cheat coordinator
+        _antiCheat.Start();
 
         // Start push-based microphone pin guard
         try
@@ -1425,10 +1428,6 @@ public sealed class NHelperEngine : IDisposable
             catch { }
         }
 
-        // Auto Anti-Cheat watcher every ~3 seconds
-        if (tick % 2 == 0)
-            await CheckAutoAntiCheatAsync().ConfigureAwait(false);
-
         var pawnState = PawnIoServiceController.GetState();
 
         Telemetry = new NTelemetrySnapshot(
@@ -1520,44 +1519,6 @@ public sealed class NHelperEngine : IDisposable
         }
 
         TelemetryUpdated?.Invoke(Telemetry);
-    }
-
-    private async Task CheckAutoAntiCheatAsync()
-    {
-        if (!AutoAntiCheatManager.IsEnabled) return;
-        try
-        {
-            var procs = Process.GetProcesses();
-            var names = new List<string>(procs.Length);
-            foreach (var p in procs)
-            {
-                try { names.Add(p.ProcessName); } catch { }
-                finally { p.Dispose(); }
-            }
-
-            var matched = AutoAntiCheatManager.FindActiveProcess(names, AutoAntiCheatManager.ProcessList);
-            if (!string.IsNullOrEmpty(matched))
-            {
-                if (!PawnIo.IsAntiCheatPaused)
-                {
-                    _autoAntiCheatPausedByUs = true;
-                    await PawnIoServiceController.PauseForAntiCheatAsync().ConfigureAwait(false);
-                    Logger.Info($"AutoAntiCheat: paused PawnIO because '{matched}' is running.");
-                    StateChanged?.Invoke();
-                }
-            }
-            else if (_autoAntiCheatPausedByUs && PawnIo.IsAntiCheatPaused)
-            {
-                _autoAntiCheatPausedByUs = false;
-                await PawnIoServiceController.ResumeDriverAsync().ConfigureAwait(false);
-                Logger.Info("AutoAntiCheat: resumed PawnIO after anti-cheat process exited.");
-                StateChanged?.Invoke();
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("AutoAntiCheat: poll check failed.", ex);
-        }
     }
 
     private void RestartAppProfileWatcher()
@@ -2055,7 +2016,7 @@ public sealed class NHelperEngine : IDisposable
 
         try { _cts.Cancel(); } catch { }
 
-        // 3. Unhook events
+        // 3. Unhook events and detach anti-cheat coordinator
         AppEvents.SettingsImported -= OnSettingsImported;
         if (!_previewMode)
         {
@@ -2065,6 +2026,7 @@ public sealed class NHelperEngine : IDisposable
             AppEvents.HotkeysChanged -= RegisterHotkeys;
             AppEvents.AppProfilesChanged -= RestartAppProfileWatcher;
         }
+        _antiCheat.Dispose();
 
         // 4. Restore Auto fans cleanly under _powerGate
         if (!_previewMode && (CurrentFanMode == AppFanMode.Custom || _antiThrottleOverridingAuto))
