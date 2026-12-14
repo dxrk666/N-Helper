@@ -26,9 +26,27 @@ public static class AcerWmiManager
     private static ManagementObjectCollection? _batteryCollection;
     private static ManagementObject? _battery;
 
+    private static ManagementObjectSearcher? _actionSearcher;
+    private static ManagementObjectCollection? _actionCollection;
+    private static ManagementObject? _action;
+
     private static bool? _hardwareSupported;
     private static bool _telemetryFailureLogged;
     private static bool _batteryFailureLogged;
+
+    /// <summary>
+    /// Drops all cached WMI searchers, collections, and instances so the next access
+    /// reconnects cleanly (for example, after system sleep/resume).
+    /// </summary>
+    public static void InvalidateConnections()
+    {
+        lock (Gate)
+        {
+            InvalidateGamingLocked();
+            InvalidateBatteryLocked();
+            InvalidateActionLocked();
+        }
+    }
 
     public static bool IsHardwareSupported()
     {
@@ -194,40 +212,6 @@ public static class AcerWmiManager
                 Logger.Warn($"WMI: failed to set power mode {profile}.");
                 return;
             }
-
-            // Only once the mode is confirmed. This tells nvtopps that a client asked for
-            // WhisperMode when the mode is Quiet or Eco, which is what the NVIDIA App reads before
-            // it offers its WhisperMode controls. It does not move the power cap: the EC owns that.
-            WhisperMode.Apply(profile is PowerProfile.Quiet or PowerProfile.Eco);
-
-            // The firmware lights the keyboard when the mode changes, even when the saved state is
-            // off (reported on an ANV16-41, BIOS V1.04), and on models with a controller the
-            // acknowledgement flash leaves its colour behind. Re-apply the saved lighting once that
-            // has settled. Detached: a mode change must not wait two seconds for cosmetics.
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(2000).ConfigureAwait(false);
-                Logger.Info($"Lighting: re-applying the saved preset after the mode change to {profile}.");
-                LightingSync.ReapplySavedPreset();
-            });
-
-            // The acknowledgement flash the OEM software plays on a mode change. Cosmetic only, so
-            // it is skipped when the mode did not actually move (the view model re-applies a mode
-            // on profile clicks and the tray re-applies on AC/DC changes). The last flashed mode is
-            // persisted because the dashboard and the tray are separate processes: the dashboard
-            // must not skip a flash just because the tray was the one that moved the mode.
-            var lastBlinked = SettingsManager.Get("LastBlinkedMode", "");
-            if (!string.Equals(lastBlinked, profile.ToString(), StringComparison.OrdinalIgnoreCase) &&
-                SettingsManager.Get("KbBlinkOnMode", true))
-            {
-                SettingsManager.Save("LastBlinkedMode", profile.ToString());
-
-                // Detached: the flash holds its worker for the visible duration, and the caller
-                // still has CPU and GPU profile work to do. It is cosmetic, so it must not delay
-                // that.
-                var flashed = profile;
-                _ = Task.Run(() => FlashForMode(flashed));
-            }
         });
     }
 
@@ -281,7 +265,7 @@ public static class AcerWmiManager
     /// themselves (see <see cref="ModeColor"/>). With the right values the blink is white, orange,
     /// red, violet and green exactly as NitroSense shows it, including the mode key.
     /// </summary>
-    private static void FlashForMode(PowerProfile profile)
+    internal static void FlashForMode(PowerProfile profile)
     {
         if (!AcerKeyboard.IsAvailable()) return;
 
@@ -392,16 +376,16 @@ public static class AcerWmiManager
     /// </summary>
     public static UsbChargingState? GetUsbCharging()
     {
-        try
+        lock (Gate)
         {
-            using var searcher = new ManagementObjectSearcher(
-                AcerWmiProtocol.WmiNamespace, $"SELECT * FROM {AcerWmiProtocol.ActionClass}");
-            using var results = searcher.Get();
-
-            foreach (ManagementObject instance in results)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                using (instance)
+                var wasCached = _action != null;
+                try
                 {
+                    var instance = GetActionLocked();
+                    if (instance == null) return null;
+
                     using var inParams = instance.GetMethodParameters("GetFunction");
                     inParams["uiInput"] = AcerWmiProtocol.UsbChargingQuery;
                     using var outParams = instance.InvokeMethod("GetFunction", inParams, null);
@@ -429,14 +413,18 @@ public static class AcerWmiManager
                         state == AcerWmiProtocol.UsbChargingOn,
                         AcerWmiProtocol.UsbChargingFloors.Contains(floor) ? floor : null);
                 }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("WMI: could not read USB charging.", ex);
-        }
+                catch (Exception ex)
+                {
+                    InvalidateActionLocked();
+                    if (wasCached && attempt == 0) continue;
 
-        return null;
+                    Logger.Warn("WMI: could not read USB charging.", ex);
+                    return null;
+                }
+            }
+
+            return null;
+        }
     }
 
     /// <summary>
@@ -772,16 +760,16 @@ public static class AcerWmiManager
     {
         value = 0;
 
-        try
+        lock (Gate)
         {
-            using var searcher = new ManagementObjectSearcher(
-                AcerWmiProtocol.WmiNamespace, $"SELECT * FROM {AcerWmiProtocol.ActionClass}");
-            using var results = searcher.Get();
-
-            foreach (ManagementObject instance in results)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                using (instance)
+                var wasCached = _action != null;
+                try
                 {
+                    var instance = GetActionLocked();
+                    if (instance == null) return false;
+
                     using var inParams = instance.GetMethodParameters("GetFunction");
                     inParams["uiInput"] = input;
                     using var outParams = instance.InvokeMethod("GetFunction", inParams, null);
@@ -793,42 +781,50 @@ public static class AcerWmiManager
                     value = Convert.ToUInt64(raw);
                     return true;
                 }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"WMI: GetFunction(0x{input:X}) failed.", ex);
-        }
+                catch (Exception ex)
+                {
+                    InvalidateActionLocked();
+                    if (wasCached && attempt == 0) continue;
 
-        return false;
+                    Logger.Warn($"WMI: GetFunction(0x{input:X}) failed.", ex);
+                    return false;
+                }
+            }
+
+            return false;
+        }
     }
 
     private static bool TryWriteActionFunction(ulong value)
     {
-        try
+        lock (Gate)
         {
-            using var searcher = new ManagementObjectSearcher(
-                AcerWmiProtocol.WmiNamespace, $"SELECT * FROM {AcerWmiProtocol.ActionClass}");
-            using var results = searcher.Get();
-
-            foreach (ManagementObject instance in results)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                using (instance)
+                var wasCached = _action != null;
+                try
                 {
+                    var instance = GetActionLocked();
+                    if (instance == null) return false;
+
                     using var inParams = instance.GetMethodParameters("SetFunction");
                     inParams["uiInput"] = value;
                     using var outParams = instance.InvokeMethod("SetFunction", inParams, null);
                     LogActionStatus("SetFunction", value, ActionStatus(outParams));
                     return outParams != null;
                 }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("WMI: SetFunction for the keyboard auto-off failed.", ex);
-        }
+                catch (Exception ex)
+                {
+                    InvalidateActionLocked();
+                    if (wasCached && attempt == 0) continue;
 
-        return false;
+                    Logger.Warn($"WMI: SetFunction(0x{value:X16}) failed.", ex);
+                    return false;
+                }
+            }
+
+            return false;
+        }
     }
 
     /// <summary>
@@ -877,29 +873,33 @@ public static class AcerWmiManager
     {
         if (!AcerWmiProtocol.UsbChargingFloors.Contains(floor)) return false;
 
-        try
+        lock (Gate)
         {
-            using var searcher = new ManagementObjectSearcher(
-                AcerWmiProtocol.WmiNamespace, $"SELECT * FROM {AcerWmiProtocol.ActionClass}");
-            using var results = searcher.Get();
-
-            foreach (ManagementObject instance in results)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                using (instance)
+                var wasCached = _action != null;
+                try
                 {
+                    var instance = GetActionLocked();
+                    if (instance == null) return false;
+
                     using var inParams = instance.GetMethodParameters("SetFunction");
                     inParams["uiInput"] = AcerWmiProtocol.UsbChargingPayload(on, floor);
                     using var outParams = instance.InvokeMethod("SetFunction", inParams, null);
                     return outParams != null;
                 }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("WMI: could not set USB charging.", ex);
-        }
+                catch (Exception ex)
+                {
+                    InvalidateActionLocked();
+                    if (wasCached && attempt == 0) continue;
 
-        return false;
+                    Logger.Warn("WMI: could not set USB charging.", ex);
+                    return false;
+                }
+            }
+
+            return false;
+        }
     }
 
     /// <summary>
@@ -1754,6 +1754,27 @@ public static class AcerWmiManager
         return _battery;
     }
 
+    private static ManagementObject? GetActionLocked()
+    {
+        if (_action != null) return _action;
+
+        _actionSearcher = new ManagementObjectSearcher(
+            AcerWmiProtocol.WmiNamespace,
+            $"SELECT * FROM {AcerWmiProtocol.ActionClass}");
+        _actionCollection = _actionSearcher.Get();
+
+        foreach (ManagementObject instance in _actionCollection)
+        {
+            _action = instance;
+            break;
+        }
+
+        if (_action == null)
+            InvalidateActionLocked();
+
+        return _action;
+    }
+
     private static void InvalidateGamingLocked()
     {
         try { _gaming?.Dispose(); } catch { }
@@ -1772,5 +1793,15 @@ public static class AcerWmiManager
         _battery = null;
         _batteryCollection = null;
         _batterySearcher = null;
+    }
+
+    private static void InvalidateActionLocked()
+    {
+        try { _action?.Dispose(); } catch { }
+        try { _actionCollection?.Dispose(); } catch { }
+        try { _actionSearcher?.Dispose(); } catch { }
+        _action = null;
+        _actionCollection = null;
+        _actionSearcher = null;
     }
 }
