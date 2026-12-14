@@ -15,6 +15,7 @@ public sealed class NTabStrip : Control, INThemedControl
     private readonly List<string> _tabs = new();
     private int _selectedIndex;
     private int _hoveredIndex = -1;
+    private Font? _ownedFont;
 
     public event EventHandler? SelectedIndexChanged;
 
@@ -28,7 +29,8 @@ public sealed class NTabStrip : Control, INThemedControl
             ControlStyles.Selectable,
             true);
         Cursor = Cursors.Hand;
-        Font = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+        _ownedFont = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+        Font = _ownedFont;
         Size = new Size(300, 34);
     }
 
@@ -151,6 +153,16 @@ public sealed class NTabStrip : Control, INThemedControl
                 FormatFlags = StringFormatFlags.NoWrap
             };
             g.DrawString(_tabs[i], font, fg, r, sf);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _ownedFont?.Dispose();
+            _ownedFont = null;
         }
     }
 }

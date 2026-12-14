@@ -33,6 +33,7 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
     private int _hoverIndex = -1;
     private int? _liveTempC;
     private int? _liveSpeedPct;
+    private Font? _ownedFont;
 
     public event EventHandler? CurveChanged;
     public event EventHandler? CurveCommitted;
@@ -45,7 +46,8 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
             ControlStyles.ResizeRedraw |
             ControlStyles.UserPaint,
             true);
-        Font = new Font("Segoe UI", 8.2f, FontStyle.Regular, GraphicsUnit.Point);
+        _ownedFont = new Font("Segoe UI", 8.2f, FontStyle.Regular, GraphicsUnit.Point);
+        Font = _ownedFont;
         Size = new Size(390, 195);
     }
 
@@ -385,6 +387,16 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
             using var tfg = new SolidBrush(p.TextPrimary);
             using var tsf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             g.DrawString(tip, tipFont, tfg, tipRect, tsf);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _ownedFont?.Dispose();
+            _ownedFont = null;
         }
     }
 }

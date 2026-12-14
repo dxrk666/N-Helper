@@ -41,6 +41,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly Control _uiMarshal;
     private readonly Font _menuBoldFont = new("Segoe UI", 9f, FontStyle.Bold);
     private volatile bool _exiting;
+    private bool _cleanedUp;
 
     public TrayApplicationContext(NHelperEngine engine)
     {
@@ -62,14 +63,14 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _engine.TelemetryUpdated += OnTelemetryUpdated;
         _engine.StateChanged += OnStateChanged;
-        _engine.ModeOsdRequested += (mode, sub) => RunOnUi(() => _osd.ShowMode(mode, sub));
-        _engine.StatusOsdRequested += (title, sub) => RunOnUi(() => _osd.ShowStatus(title, sub));
-        _engine.ToggleMainPopupRequested += () => RunOnUi(ToggleMainPopup);
-        _engine.ToggleOverlayRequested += enabled => RunOnUi(() => SetOverlayVisible(enabled));
-        _engine.KeepAwakeRequested += (disp, sys) => RunOnUi(() => KeepAwake.Apply(disp, sys));
+        _engine.ModeOsdRequested += OnModeOsdRequested;
+        _engine.StatusOsdRequested += OnStatusOsdRequested;
+        _engine.ToggleMainPopupRequested += OnToggleMainPopupRequested;
+        _engine.ToggleOverlayRequested += OnToggleOverlayRequested;
+        _engine.KeepAwakeRequested += OnKeepAwakeRequested;
 
-        AppEvents.AppearanceChanged += () => RunOnUi(RefreshTrayIconAndMenu);
-        AppEvents.LanguageChanged += () => RunOnUi(RebuildTrayMenu);
+        AppEvents.AppearanceChanged += OnAppearanceChanged;
+        AppEvents.LanguageChanged += OnLanguageChanged;
         SystemEvents.SessionEnded += OnSessionEnded;
 
         _engine.Start();
@@ -259,9 +260,19 @@ public sealed class TrayApplicationContext : ApplicationContext
         return menu;
     }
 
+    private static void ClearAndDisposeMenuItems(ContextMenuStrip menu)
+    {
+        if (menu.Items.Count == 0) return;
+        var oldItems = new ToolStripItem[menu.Items.Count];
+        menu.Items.CopyTo(oldItems, 0);
+        menu.Items.Clear();
+        foreach (var item in oldItems)
+            item.Dispose();
+    }
+
     private void RebuildTrayMenu()
     {
-        _trayMenu.Items.Clear();
+        ClearAndDisposeMenuItems(_trayMenu);
         PopulateMenu(_trayMenu);
         RefreshTrayIcon(force: true);
     }
@@ -368,6 +379,13 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void OnTelemetryUpdated(NTelemetrySnapshot snapshot) => RunOnUi(() => RefreshTrayIcon(force: false));
     private void OnStateChanged() => RunOnUi(RefreshTrayIconAndMenu);
+    private void OnModeOsdRequested(PowerProfile mode, string? sub) => RunOnUi(() => _osd.ShowMode(mode, sub));
+    private void OnStatusOsdRequested(string title, string? sub) => RunOnUi(() => _osd.ShowStatus(title, sub));
+    private void OnToggleMainPopupRequested() => RunOnUi(ToggleMainPopup);
+    private void OnToggleOverlayRequested(bool enabled) => RunOnUi(() => SetOverlayVisible(enabled));
+    private void OnKeepAwakeRequested(bool disp, bool sys) => RunOnUi(() => KeepAwake.Apply(disp, sys));
+    private void OnAppearanceChanged() => RunOnUi(RefreshTrayIconAndMenu);
+    private void OnLanguageChanged() => RunOnUi(RebuildTrayMenu);
 
     private void RunOnUi(Action action)
     {
@@ -388,20 +406,38 @@ public sealed class TrayApplicationContext : ApplicationContext
         try { CrashGuard.MarkAllClean(); } catch { }
     }
 
-    private void QuitApplication()
+    private void UnsubscribeEvents()
     {
-        if (_exiting) return;
+        _engine.TelemetryUpdated -= OnTelemetryUpdated;
+        _engine.StateChanged -= OnStateChanged;
+        _engine.ModeOsdRequested -= OnModeOsdRequested;
+        _engine.StatusOsdRequested -= OnStatusOsdRequested;
+        _engine.ToggleMainPopupRequested -= OnToggleMainPopupRequested;
+        _engine.ToggleOverlayRequested -= OnToggleOverlayRequested;
+        _engine.KeepAwakeRequested -= OnKeepAwakeRequested;
+
+        AppEvents.AppearanceChanged -= OnAppearanceChanged;
+        AppEvents.LanguageChanged -= OnLanguageChanged;
+        SystemEvents.SessionEnded -= OnSessionEnded;
+    }
+
+    private void CleanupResources()
+    {
+        if (_cleanedUp) return;
+        _cleanedUp = true;
         _exiting = true;
 
-        Logger.Info("Tray: exiting N-Helper cleanly.");
-        SystemEvents.SessionEnded -= OnSessionEnded;
+        UnsubscribeEvents();
         try { KeepAwake.Apply(false, false); } catch { }
         try { _showWaitReg?.Unregister(null); } catch { }
         try { _showEvent?.Dispose(); } catch { }
 
+        _trayIcon.MouseUp -= OnTrayMouseUp;
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         _currentTrayIcon?.Dispose();
+        _currentTrayIcon = null;
+        ClearAndDisposeMenuItems(_trayMenu);
         _trayMenu.Dispose();
         _menuBoldFont.Dispose();
 
@@ -412,8 +448,23 @@ public sealed class TrayApplicationContext : ApplicationContext
         _mainPopup?.Dispose();
         _engine.Dispose();
         _uiMarshal.Dispose();
+    }
+
+    private void QuitApplication()
+    {
+        if (_cleanedUp) return;
+
+        Logger.Info("Tray: exiting N-Helper cleanly.");
+        CleanupResources();
 
         ExitThread();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            CleanupResources();
+        base.Dispose(disposing);
     }
 
     [DllImport("user32.dll")]

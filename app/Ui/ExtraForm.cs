@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using NHelper.Diagnostics;
 using NHelper.Engine;
@@ -26,6 +27,11 @@ public sealed class ExtraForm : NForm
     private readonly NHelperEngine _engine;
     private readonly Action _testOsdCallback;
     private bool _suppressUi;
+    private int _acerStateLoadVersion;
+    private Font? _labelRegularFont;
+    private Font? _labelBoldFont;
+    private Font? _listFont;
+    private Font? _acListFont;
 
     private NTabStrip _tabs = null!;
     private readonly Panel[] _pages = new Panel[5];
@@ -245,7 +251,7 @@ public sealed class ExtraForm : NForm
         {
             Location = new Point(0, y),
             Size = new Size(w, S(96)),
-            Font = new Font("Segoe UI", 8.8f),
+            Font = _listFont ??= TrackFont(new Font("Segoe UI", 8.8f)),
             IntegralHeight = false
         };
         p.Controls.Add(_lstRules);
@@ -343,7 +349,7 @@ public sealed class ExtraForm : NForm
         {
             Location = new Point(0, y),
             Size = new Size(w, S(116)),
-            Font = new Font("Segoe UI", 8.8f),
+            Font = _listFont ??= TrackFont(new Font("Segoe UI", 8.8f)),
             IntegralHeight = false
         };
         p.Controls.Add(_lstScenes);
@@ -361,7 +367,14 @@ public sealed class ExtraForm : NForm
         _btnApplyScene.Click += async (_, _) =>
         {
             if (_lstScenes.SelectedIndex < 0 || _lstScenes.SelectedIndex >= _scenes.Count) return;
-            await _engine.ApplySceneAsync(_scenes[_lstScenes.SelectedIndex]);
+            try
+            {
+                await _engine.ApplySceneAsync(_scenes[_lstScenes.SelectedIndex]);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: ApplySceneAsync failed.", ex);
+            }
         };
 
         _btnEditScene = new NTileButton
@@ -570,8 +583,21 @@ public sealed class ExtraForm : NForm
         _btnAcerStop.Click += async (_, _) =>
         {
             if (_engine.IsPreviewMode) return;
-            var res = await AcerServiceManager.DisableAllAsync();
-            _lblAcerStatus.Text = res.Message;
+            _btnAcerStop.Enabled = false;
+            try
+            {
+                var res = await AcerServiceManager.DisableAllAsync();
+                if (IsDisposed) return;
+                _lblAcerStatus.Text = res.Message;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: AcerStop failed.", ex);
+            }
+            finally
+            {
+                if (!IsDisposed) _btnAcerStop.Enabled = true;
+            }
         };
 
         _btnAcerStart = new NTileButton
@@ -585,8 +611,21 @@ public sealed class ExtraForm : NForm
         _btnAcerStart.Click += async (_, _) =>
         {
             if (_engine.IsPreviewMode) return;
-            var res = await AcerServiceManager.RestoreAllAsync();
-            _lblAcerStatus.Text = res.Message;
+            _btnAcerStart.Enabled = false;
+            try
+            {
+                var res = await AcerServiceManager.RestoreAllAsync();
+                if (IsDisposed) return;
+                _lblAcerStatus.Text = res.Message;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: AcerStart failed.", ex);
+            }
+            finally
+            {
+                if (!IsDisposed) _btnAcerStart.Enabled = true;
+            }
         };
 
         p.Controls.Add(_btnAcerStop);
@@ -603,7 +642,7 @@ public sealed class ExtraForm : NForm
             Size = new Size(w - S(154), S(48)),
             Multiline = true,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font("Segoe UI", 8.4f)
+            Font = _acListFont ??= TrackFont(new Font("Segoe UI", 8.4f))
         };
         _btnSaveAcList = new NTileButton
         {
@@ -630,14 +669,18 @@ public sealed class ExtraForm : NForm
         {
             if (_suppressUi) return;
             int[] floors = { 10, 20, 30 };
-            _engine.SetUsbCharging(_tglUsbCharge.Checked, floors[Math.Clamp(_cmbUsbFloor.SelectedIndex, 0, 2)]);
+            bool enabled = _tglUsbCharge.Checked;
+            int floor = floors[Math.Clamp(_cmbUsbFloor.SelectedIndex, 0, 2)];
+            ApplyUsbChargingFromUi(enabled, floor);
         };
         _tglUsbCharge = new NToggle { Location = new Point(w - S(42), y + S(2)), Size = new Size(S(40), S(22)) };
         _tglUsbCharge.CheckedChanged += (_, _) =>
         {
             if (_suppressUi) return;
             int[] floors = { 10, 20, 30 };
-            _engine.SetUsbCharging(_tglUsbCharge.Checked, floors[Math.Clamp(_cmbUsbFloor.SelectedIndex, 0, 2)]);
+            bool enabled = _tglUsbCharge.Checked;
+            int floor = floors[Math.Clamp(_cmbUsbFloor.SelectedIndex, 0, 2)];
+            ApplyUsbChargingFromUi(enabled, floor);
         };
         p.Controls.Add(_lblUsbCharge);
         p.Controls.Add(_cmbUsbFloor);
@@ -851,6 +894,7 @@ public sealed class ExtraForm : NForm
         {
             _btnCheckUpdates.Enabled = false;
             try { await UpdateManager.CheckForUpdatesInteractiveAsync(this); }
+            catch (Exception ex) { Logger.Warn("UI: CheckForUpdatesInteractiveAsync failed.", ex); }
             finally { if (!IsDisposed) _btnCheckUpdates.Enabled = true; }
         };
 
@@ -868,11 +912,15 @@ public sealed class ExtraForm : NForm
         p.Controls.Add(_btnOpenGitHub);
     }
 
+    private Font GetLabelFont(bool bold) => bold
+        ? (_labelBoldFont ??= TrackFont(new Font("Segoe UI", 8.6f, FontStyle.Bold, GraphicsUnit.Point)))
+        : (_labelRegularFont ??= TrackFont(new Font("Segoe UI", 8.6f, FontStyle.Regular, GraphicsUnit.Point)));
+
     private Label MakeLabel(int x, int y, int w, int h, bool bold = false) => new()
     {
         Location = new Point(x, y),
         Size = new Size(w, h),
-        Font = new Font("Segoe UI", 8.6f, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point),
+        Font = GetLabelFont(bold),
         BackColor = Color.Transparent
     };
 
@@ -1080,12 +1128,9 @@ public sealed class ExtraForm : NForm
             }
             else
             {
-                var st = AcerServiceManager.GetState();
-                int running = st.Services.Count(s => s.NeedsStop);
-                _lblAcerStatus.Text = Loc.IsRussian
-                    ? $"Найдено служб Acer: {st.Services.Count}, запущено сейчас: {running}"
-                    : $"Acer services found: {st.Services.Count}, currently running: {running}";
                 _lblSystemSummary.Text = $"{_engine.ModelName} · {_engine.CpuName} · {_engine.GpuName} · v{AppVersion.Display}";
+                int version = ++_acerStateLoadVersion;
+                _ = RefreshAcerServiceStatusAsync(version);
             }
 
             // Look & Backup
@@ -1359,6 +1404,38 @@ public sealed class ExtraForm : NForm
         _engine.RefreshMicWatcher();
     }
 
+    private async Task RefreshAcerServiceStatusAsync(int version)
+    {
+        try
+        {
+            var st = await Task.Run(AcerServiceManager.GetState);
+            if (IsDisposed || version != _acerStateLoadVersion) return;
+
+            int running = st.Services.Count(s => s.NeedsStop);
+            _lblAcerStatus.Text = Loc.IsRussian
+                ? $"Найдено служб Acer: {st.Services.Count}, запущено сейчас: {running}"
+                : $"Acer services found: {st.Services.Count}, currently running: {running}";
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: RefreshAcerServiceStatusAsync failed.", ex);
+        }
+    }
+
+    private void ApplyUsbChargingFromUi(bool enabled, int floor)
+    {
+        if (_engine.IsPreviewMode)
+        {
+            _engine.SetUsbCharging(enabled, floor);
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            try { _engine.SetUsbCharging(enabled, floor); }
+            catch (Exception ex) { Logger.Warn("UI: SetUsbCharging failed.", ex); }
+        });
+    }
+
     private async void OnOpenBiosClick(object? sender, EventArgs e)
     {
         if (_engine.IsPreviewMode) return;
@@ -1366,6 +1443,7 @@ public sealed class ExtraForm : NForm
         try
         {
             var snap = await AcerBiosManager.ReadSettingsAsync();
+            if (IsDisposed) return;
             if (snap.Settings.Count == 0)
             {
                 MessageBox.Show(snap.StatusMessage ?? "BIOS WMI settings unavailable.", Loc.Get("NH_BiosSettings"), MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1374,48 +1452,80 @@ public sealed class ExtraForm : NForm
             using var dlg = new BiosEditorDialog(snap);
             dlg.ShowDialog(this);
         }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: OnOpenBiosClick failed.", ex);
+        }
         finally
         {
-            _btnBios.Enabled = true;
+            if (!IsDisposed) _btnBios.Enabled = true;
         }
     }
 
-    private void OnBootLogoClick(object? sender, EventArgs e)
+    private async void OnBootLogoClick(object? sender, EventArgs e)
     {
         if (_engine.IsPreviewMode) return;
-        var current = BootLogo.Read();
-        var prompt = current.HasValue
-            ? (Loc.IsRussian
-                ? $"Текущий кастомный логотип: {current.Value.Name}\n\nДа — выбрать новую картинку (JPG/PNG/GIF)\nНет — вернуть стандартный логотип Acer\nОтмена — закрыть"
-                : $"Active custom logo: {current.Value.Name}\n\nYes — choose new picture (JPG/PNG/GIF)\nNo — restore Acer default logo\nCancel — close")
-            : (Loc.IsRussian
-                ? "Установлен стандартный логотип Acer.\n\nДа — выбрать картинку загрузки (JPG/PNG/GIF)\nНет — восстановить настройки по умолчанию"
-                : "Default Acer boot logo is active.\n\nYes — choose custom boot image (JPG/PNG/GIF)\nNo — restore defaults");
-
-        var res = MessageBox.Show(prompt, "Boot Logo", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-        if (res == DialogResult.Cancel) return;
-
-        if (res == DialogResult.No)
+        _btnBootLogo.Enabled = false;
+        try
         {
-            bool ok = BootLogo.Restore(out var err);
-            MessageBox.Show(ok ? (Loc.IsRussian ? "Стандартный логотип Acer восстановлен." : "Acer default boot logo restored.") : err,
-                "Boot Logo", MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-            return;
+            var current = await Task.Run(BootLogo.Read);
+            if (IsDisposed) return;
+
+            var prompt = current.HasValue
+                ? (Loc.IsRussian
+                    ? $"Текущий кастомный логотип: {current.Value.Name}\n\nДа — выбрать новую картинку (JPG/PNG/GIF)\nНет — вернуть стандартный логотип Acer\nОтмена — закрыть"
+                    : $"Active custom logo: {current.Value.Name}\n\nYes — choose new picture (JPG/PNG/GIF)\nNo — restore Acer default logo\nCancel — close")
+                : (Loc.IsRussian
+                    ? "Установлен стандартный логотип Acer.\n\nДа — выбрать картинку загрузки (JPG/PNG/GIF)\nНет — восстановить настройки по умолчанию"
+                    : "Default Acer boot logo is active.\n\nYes — choose custom boot image (JPG/PNG/GIF)\nNo — restore defaults");
+
+            var res = MessageBox.Show(prompt, "Boot Logo", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (res == DialogResult.Cancel || IsDisposed) return;
+
+            if (res == DialogResult.No)
+            {
+                var restoreResult = await Task.Run(() =>
+                {
+                    bool ok = BootLogo.Restore(out var err);
+                    return (ok, err);
+                });
+                if (IsDisposed) return;
+
+                MessageBox.Show(
+                    restoreResult.ok ? (Loc.IsRussian ? "Стандартный логотип Acer восстановлен." : "Acer default boot logo restored.") : restoreResult.err,
+                    "Boot Logo", MessageBoxButtons.OK, restoreResult.ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                return;
+            }
+
+            using var ofd = new OpenFileDialog
+            {
+                Title = Loc.IsRussian ? "Выберите картинку для Boot Logo" : "Select Boot Logo image",
+                Filter = "Images (*.jpg;*.jpeg;*.png;*.bmp;*.gif)|*.jpg;*.jpeg;*.png;*.bmp;*.gif"
+            };
+            if (ofd.ShowDialog(this) != DialogResult.OK || IsDisposed) return;
+
+            string selectedFile = ofd.FileName;
+            var applyResult = await Task.Run(() =>
+            {
+                bool applied = BootLogo.Apply(selectedFile, out var applyErr);
+                return (applied, applyErr);
+            });
+            if (IsDisposed) return;
+
+            MessageBox.Show(
+                applyResult.applied ? (Loc.IsRussian ? "Новый Boot Logo записан в EFI-раздел! Применится при следующей перезагрузке." : "Boot Logo written to EFI partition! It will appear on next reboot.") : applyResult.applyErr,
+                "Boot Logo",
+                MessageBoxButtons.OK,
+                applyResult.applied ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
-
-        using var ofd = new OpenFileDialog
+        catch (Exception ex)
         {
-            Title = Loc.IsRussian ? "Выберите картинку для Boot Logo" : "Select Boot Logo image",
-            Filter = "Images (*.jpg;*.jpeg;*.png;*.bmp;*.gif)|*.jpg;*.jpeg;*.png;*.bmp;*.gif"
-        };
-        if (ofd.ShowDialog(this) != DialogResult.OK) return;
-
-        bool applied = BootLogo.Apply(ofd.FileName, out var applyErr);
-        MessageBox.Show(
-            applied ? (Loc.IsRussian ? "Новый Boot Logo записан в EFI-раздел! Применится при следующей перезагрузке." : "Boot Logo written to EFI partition! It will appear on next reboot.") : applyErr,
-            "Boot Logo",
-            MessageBoxButtons.OK,
-            applied ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            Logger.Warn("UI: OnBootLogoClick failed.", ex);
+        }
+        finally
+        {
+            if (!IsDisposed) _btnBootLogo.Enabled = true;
+        }
     }
 
     private async void OnExportDiagClick(object? sender, EventArgs e)
@@ -1427,9 +1537,10 @@ public sealed class ExtraForm : NForm
             var res = await DiagnosticsCollector.ExportAsync(
                 ct => _engine.GpuManager != null
                     ? _engine.GpuManager.GetDiagnosticsSnapshotAsync(ct)
-                    : System.Threading.Tasks.Task.FromResult(new Dictionary<string, object?>()),
+                    : Task.FromResult(new Dictionary<string, object?>()),
                 progress: null,
                 CancellationToken.None);
+            if (IsDisposed) return;
             MessageBox.Show(
                 Loc.IsRussian
                     ? $"Диагностика сохранена:\n{res.ZipPath}\nОшибок сбора: {res.ErrorCount}"
@@ -1438,9 +1549,13 @@ public sealed class ExtraForm : NForm
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
         }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: OnExportDiagClick failed.", ex);
+        }
         finally
         {
-            _btnDiag.Enabled = true;
+            if (!IsDisposed) _btnDiag.Enabled = true;
         }
     }
 
@@ -1476,6 +1591,7 @@ public sealed class ExtraForm : NForm
         {
             BeginInvoke(new Action(() =>
             {
+                if (IsDisposed) return;
                 ApplyLocalization();
                 ApplyTheme();
             }));

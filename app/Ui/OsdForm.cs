@@ -55,6 +55,9 @@ public sealed class OsdForm : Form
 
     protected override bool ShowWithoutActivation => true;
 
+    internal bool IsAnimTimerRunning => _animTimer.Enabled;
+    internal bool HasToastBitmap => _bitmap != null;
+
     protected override CreateParams CreateParams
     {
         get
@@ -189,6 +192,8 @@ public sealed class OsdForm : Form
             _showing = false;
             _animTimer.Stop();
             ShowWindow(Handle, SW_HIDE);
+            _bitmap?.Dispose();
+            _bitmap = null;
             return;
         }
 
@@ -213,7 +218,11 @@ public sealed class OsdForm : Form
         };
 
         IntPtr hBitmap = CreateDIBSection(IntPtr.Zero, ref info, 0, out IntPtr bits, IntPtr.Zero, 0);
-        if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero) return;
+        if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero)
+        {
+            if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
+            return;
+        }
 
         IntPtr memDc = IntPtr.Zero;
         IntPtr oldObj = IntPtr.Zero;
@@ -263,13 +272,22 @@ public sealed class OsdForm : Form
     protected override void OnPaintBackground(PaintEventArgs e) { }
     protected override void OnPaint(PaintEventArgs e) { }
 
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        _showing = false;
+        _animTimer.Stop();
+        base.OnFormClosed(e);
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            _showing = false;
             _animTimer.Stop();
             _animTimer.Dispose();
             _bitmap?.Dispose();
+            _bitmap = null;
         }
         base.Dispose(disposing);
     }

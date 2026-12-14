@@ -100,6 +100,7 @@ public sealed class TelemetryOverlayForm : Form
     }
 
     public bool IsOverlayActive => _isActive;
+    internal bool AreTimersRunning => _refreshTimer.Enabled || _settleTimer.Enabled;
 
     protected override bool ShowWithoutActivation => true;
 
@@ -741,7 +742,11 @@ public sealed class TelemetryOverlayForm : Form
         };
 
         var hBitmap = CreateDIBSection(IntPtr.Zero, ref info, 0, out var bits, IntPtr.Zero, 0);
-        if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero) return;
+        if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero)
+        {
+            if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
+            return;
+        }
 
         var memDc = IntPtr.Zero;
         var oldObj = IntPtr.Zero;
@@ -820,6 +825,15 @@ public sealed class TelemetryOverlayForm : Form
 
     protected override void OnPaintBackground(PaintEventArgs e) { }
     protected override void OnPaint(PaintEventArgs e) { }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        _isActive = false;
+        _refreshTimer.Stop();
+        _settleTimer.Stop();
+        UninstallForegroundHook();
+        base.OnFormClosed(e);
+    }
 
     protected override void Dispose(bool disposing)
     {

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
+using NHelper.Diagnostics;
 using NHelper.Localization;
 using NHelper.Managers;
 using NHelper.Ui.Controls;
@@ -49,7 +50,7 @@ public sealed class BiosEditorDialog : NForm
         {
             Location = new Point(pad, y),
             Size = new Size(cw, S(210)),
-            Font = new Font("Segoe UI", 8.8f),
+            Font = TrackFont(new Font("Segoe UI", 8.8f)),
             IntegralHeight = false
         };
         foreach (var s in _settings)
@@ -65,14 +66,14 @@ public sealed class BiosEditorDialog : NForm
         {
             Location = new Point(pad, y),
             Size = new Size(cw - S(110), S(20)),
-            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+            Font = TrackFont(new Font("Segoe UI", 9f, FontStyle.Bold)),
             BackColor = Color.Transparent
         };
         _lblRisk = new Label
         {
             Location = new Point(pad + cw - S(106), y),
             Size = new Size(S(106), S(20)),
-            Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
+            Font = TrackFont(new Font("Segoe UI", 8.2f, FontStyle.Bold)),
             TextAlign = ContentAlignment.MiddleRight,
             BackColor = Color.Transparent
         };
@@ -94,7 +95,7 @@ public sealed class BiosEditorDialog : NForm
             Location = new Point(pad, y + S(4)),
             Size = new Size(S(175), S(20)),
             Text = Loc.IsRussian ? "Пароль BIOS (если задан):" : "BIOS Password (optional):",
-            Font = new Font("Segoe UI", 8.5f),
+            Font = TrackFont(new Font("Segoe UI", 8.5f)),
             BackColor = Color.Transparent
         };
         _txtPassword = new TextBox
@@ -112,7 +113,7 @@ public sealed class BiosEditorDialog : NForm
             Location = new Point(pad, y),
             Size = new Size(cw, S(36)),
             Text = initialStatus,
-            Font = new Font("Segoe UI", 8.4f),
+            Font = TrackFont(new Font("Segoe UI", 8.4f)),
             BackColor = Color.Transparent
         };
         Controls.Add(_lblStatus);
@@ -200,6 +201,7 @@ public sealed class BiosEditorDialog : NForm
         try
         {
             var outcome = await AcerBiosManager.SetSettingAsync(s.Name, val, _txtPassword.Text);
+            if (IsDisposed) return;
             _lblStatus.Text = outcome.Message;
             _lblStatus.ForeColor = outcome.Succeeded ? NTheme.Current.Success : NTheme.Current.Warning;
             if (outcome.Succeeded)
@@ -209,9 +211,14 @@ public sealed class BiosEditorDialog : NForm
                 _list.Items[idx] = $"{s.Name}{tag}  =  {val}";
             }
         }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: BiosEditorDialog OnApplyClick failed.", ex);
+        }
         finally
         {
-            _btnApply.Enabled = true;
+            if (!IsDisposed)
+                _btnApply.Enabled = true;
         }
     }
 }

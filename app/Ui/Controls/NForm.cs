@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -10,10 +11,12 @@ namespace NHelper.Ui.Controls;
 /// </summary>
 public class NForm : Form
 {
+    private readonly List<Font> _ownedFonts = new();
+
     public NForm()
     {
         AutoScaleMode = AutoScaleMode.Dpi;
-        Font = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
+        Font = TrackFont(new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point));
         DoubleBuffered = true;
         KeyPreview = true;
         StartPosition = FormStartPosition.Manual;
@@ -21,6 +24,26 @@ public class NForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         ShowIcon = false;
+    }
+
+    internal int OwnedFontCount => _ownedFonts.Count;
+
+    protected Font TrackFont(Font font)
+    {
+        if (!_ownedFonts.Exists(f => ReferenceEquals(f, font)))
+            _ownedFonts.Add(font);
+        return font;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            foreach (var font in _ownedFonts)
+                font.Dispose();
+            _ownedFonts.Clear();
+        }
     }
 
     protected float DpiScale => DeviceDpi > 0 ? DeviceDpi / 96f : 1f;

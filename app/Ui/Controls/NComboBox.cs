@@ -18,6 +18,7 @@ public sealed class NComboBox : Control, INThemedControl
     private bool _hovered;
     private bool _menuOpen;
     private ContextMenuStrip? _menu;
+    private Font? _ownedFont;
 
     public event EventHandler? SelectedIndexChanged;
 
@@ -32,7 +33,8 @@ public sealed class NComboBox : Control, INThemedControl
             ControlStyles.Selectable,
             true);
         Cursor = Cursors.Hand;
-        Font = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+        _ownedFont = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+        Font = _ownedFont;
         Size = new Size(160, 28);
     }
 
@@ -215,8 +217,17 @@ public sealed class NComboBox : Control, INThemedControl
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _menu?.Dispose();
+        if (disposing)
+        {
+            _menu?.Dispose();
+            _menu = null;
+        }
         base.Dispose(disposing);
+        if (disposing)
+        {
+            _ownedFont?.Dispose();
+            _ownedFont = null;
+        }
     }
 
     public sealed class ItemList

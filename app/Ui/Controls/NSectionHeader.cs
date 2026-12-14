@@ -16,6 +16,7 @@ public sealed class NSectionHeader : Control, INThemedControl
     private string _rightText = string.Empty;
     private Color? _iconColor;
     private Color? _rightColor;
+    private Font? _ownedFont;
 
     public NSectionHeader()
     {
@@ -25,7 +26,8 @@ public sealed class NSectionHeader : Control, INThemedControl
             ControlStyles.ResizeRedraw |
             ControlStyles.UserPaint,
             true);
-        Font = new Font("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Point);
+        _ownedFont = new Font("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Point);
+        Font = _ownedFont;
         Size = new Size(380, 22);
     }
 
@@ -96,5 +98,15 @@ public sealed class NSectionHeader : Control, INThemedControl
 
         using var titleBrush = new SolidBrush(p.TextPrimary);
         g.DrawString(_title, Font, titleBrush, new RectangleF(x, 0, Math.Max(20f, Width - x - rightWidth - 4f * scale), Height), sfL);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _ownedFont?.Dispose();
+            _ownedFont = null;
+        }
     }
 }

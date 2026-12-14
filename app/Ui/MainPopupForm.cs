@@ -4,7 +4,9 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Forms;
+using NHelper.Diagnostics;
 using NHelper.Engine;
 using NHelper.Enums;
 using NHelper.Helpers;
@@ -30,6 +32,9 @@ public sealed class MainPopupForm : NForm
 
     private bool _pinned;
     private bool _suppressUiEvents;
+    private volatile bool _isVisible;
+    private bool? _cachedStartupChecked;
+    private bool _startupCheckInFlight;
     private DateTime _suppressAutoHideUntilUtc = DateTime.MinValue;
     private readonly ToolTip _toolTip = new();
 
@@ -177,6 +182,7 @@ public sealed class MainPopupForm : NForm
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
+        _isVisible = Visible;
         if (!Visible && !_engine.IsPreviewMode)
         {
             LastHiddenUtc = DateTime.UtcNow;
@@ -292,7 +298,11 @@ public sealed class MainPopupForm : NForm
         _btnGpuHybrid = MakeTile(NIconKind.Eco, NTheme.BalancedColor, NTileLayout.IconTop, OnGpuHybridClick);
         _btnGpuDiscrete = MakeTile(NIconKind.Gpu, NTheme.TurboColor, NTileLayout.IconTop, OnGpuDiscreteClick);
         _btnGpuOptimus = MakeTile(NIconKind.Spark, NTheme.BalancedColor, NTileLayout.IconTop, () => NvidiaTools.Open());
-        _btnWhisper = MakeTile(NIconKind.Quiet, NTheme.PerformanceColor, NTileLayout.IconTop, () => _engine.SetWhisperMode(!_engine.WhisperModeEnabled));
+        _btnWhisper = MakeTile(NIconKind.Quiet, NTheme.PerformanceColor, NTileLayout.IconTop, () =>
+        {
+            bool target = !_engine.WhisperModeEnabled;
+            RunEngineAction(() => _engine.SetWhisperMode(target));
+        });
 
         _secGpu.Controls.Add(_tblGpu);
         Controls.Add(_secGpu);
@@ -321,7 +331,11 @@ public sealed class MainPopupForm : NForm
         _btnScreenAuto = MakeTile(NIconKind.None, NTheme.BalancedColor, NTileLayout.TextOnly, () => _engine.SetRefreshAuto());
         _btnScreenLow = MakeTile(NIconKind.None, NTheme.EcoColor, NTileLayout.TextOnly, () => _engine.SetRefreshFixed(_lowRefreshHz));
         _btnScreenHigh = MakeTile(NIconKind.None, NTheme.PerformanceColor, NTileLayout.TextOnly, () => _engine.SetRefreshFixed(_highRefreshHz));
-        _btnOverdrive = MakeTile(NIconKind.Spark, NTheme.PerformanceColor, NTileLayout.IconLeft, () => _engine.SetLcdOverdrive(!_engine.LcdOverdriveEnabled));
+        _btnOverdrive = MakeTile(NIconKind.Spark, NTheme.PerformanceColor, NTileLayout.IconLeft, () =>
+        {
+            bool target = !_engine.LcdOverdriveEnabled;
+            RunEngineAction(() => _engine.SetLcdOverdrive(target));
+        });
 
         _secScreen.Controls.Add(_tblScreen);
         Controls.Add(_secScreen);
@@ -336,7 +350,7 @@ public sealed class MainPopupForm : NForm
         {
             Location = new Point(0, ky + S(5)),
             Size = new Size(S(78), S(20)),
-            Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point),
+            Font = TrackFont(new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point)),
             BackColor = Color.Transparent
         };
         _secKbdAudio.Controls.Add(_lblBacklight);
@@ -357,7 +371,10 @@ public sealed class MainPopupForm : NForm
             {
                 if (_suppressUiEvents || _cmbRgbEffect.SelectedIndex < 0) return;
                 HoldOpenBriefly(1200);
-                _engine.SetRgbKeyboard(RgbEffects[_cmbRgbEffect.SelectedIndex], _engine.CurrentRgbColor, _engine.RgbBrightness);
+                var effect = RgbEffects[_cmbRgbEffect.SelectedIndex];
+                var color = _engine.CurrentRgbColor;
+                int brightness = _engine.RgbBrightness;
+                RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, brightness));
             };
             _secKbdAudio.Controls.Add(_cmbRgbEffect);
 
@@ -386,7 +403,9 @@ public sealed class MainPopupForm : NForm
             {
                 HoldOpenBriefly(1200);
                 int next = _engine.RgbBrightness switch { <= 0 => 50, <= 60 => 100, _ => 0 };
-                _engine.SetRgbKeyboard(_engine.CurrentRgbEffect, _engine.CurrentRgbColor, next);
+                var effect = _engine.CurrentRgbEffect;
+                var color = _engine.CurrentRgbColor;
+                RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, next));
             };
             _secKbdAudio.Controls.Add(_btnRgbLevel);
         }
@@ -414,7 +433,11 @@ public sealed class MainPopupForm : NForm
                     CornerRadius = 6,
                     ActiveColor = NTheme.PerformanceColor
                 };
-                btn.Click += (_, _) => { HoldOpenBriefly(1200); _engine.SetKeyboardBrightness(lvl); };
+                btn.Click += (_, _) =>
+                {
+                    HoldOpenBriefly(1200);
+                    RunEngineAction(() => _engine.SetKeyboardBrightness(lvl));
+                };
                 _kbdSteps[i] = btn;
                 _secKbdAudio.Controls.Add(btn);
             }
@@ -429,7 +452,12 @@ public sealed class MainPopupForm : NForm
                 Secondary = true,
                 ActiveColor = NTheme.PerformanceColor
             };
-            _btnAutoOff.Click += (_, _) => { HoldOpenBriefly(1200); _engine.SetKeyboardAutoOff(!_engine.KeyboardAutoOff); };
+            _btnAutoOff.Click += (_, _) =>
+            {
+                HoldOpenBriefly(1200);
+                bool target = !_engine.KeyboardAutoOff;
+                RunEngineAction(() => _engine.SetKeyboardAutoOff(target));
+            };
             _secKbdAudio.Controls.Add(_btnAutoOff);
         }
 
@@ -440,7 +468,7 @@ public sealed class MainPopupForm : NForm
         {
             Location = new Point(0, ky + S(5)),
             Size = new Size(S(78), S(20)),
-            Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point),
+            Font = TrackFont(new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point)),
             BackColor = Color.Transparent
         };
         _secKbdAudio.Controls.Add(_lblDts);
@@ -496,7 +524,7 @@ public sealed class MainPopupForm : NForm
         {
             Location = new Point(S(10), S(11)),
             Size = new Size(S(195), S(20)),
-            Font = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point),
+            Font = TrackFont(new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point)),
             BackColor = Color.Transparent
         };
         _tglBat80 = new NToggle
@@ -539,7 +567,7 @@ public sealed class MainPopupForm : NForm
         {
             Location = new Point(0, fy + S(5)),
             Size = new Size(cw - S(172), S(20)),
-            Font = new Font("Segoe UI", 8.2f, FontStyle.Regular, GraphicsUnit.Point),
+            Font = TrackFont(new Font("Segoe UI", 8.2f, FontStyle.Regular, GraphicsUnit.Point)),
             BackColor = Color.Transparent,
             AutoEllipsis = true,
             Cursor = Cursors.Hand
@@ -579,21 +607,16 @@ public sealed class MainPopupForm : NForm
         {
             Location = new Point(0, fy + S(6)),
             Size = new Size(S(104), S(22)),
-            Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point),
+            Font = TrackFont(new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point)),
             AutoSize = false
         };
-        _chkStartup.CheckedChanged += (_, _) =>
-        {
-            if (_suppressUiEvents || _engine.IsPreviewMode) return;
-            var exe = Environment.ProcessPath ?? Application.ExecutablePath;
-            StartupManager.ToggleStartupTask(_chkStartup.Checked, exe);
-        };
+        _chkStartup.CheckedChanged += OnStartupCheckedChanged;
 
         _lblVersion = new Label
         {
             Location = new Point(S(106), fy + S(8)),
             Size = new Size(S(56), S(18)),
-            Font = new Font("Segoe UI", 7.8f, FontStyle.Underline, GraphicsUnit.Point),
+            Font = TrackFont(new Font("Segoe UI", 7.8f, FontStyle.Underline, GraphicsUnit.Point)),
             Text = $"v{AppVersion.Display}",
             BackColor = Color.Transparent,
             Cursor = Cursors.Hand
@@ -1020,7 +1043,16 @@ public sealed class MainPopupForm : NForm
             // Quick Strip + Startup
             _btnOsd.Active = _engine.OverlayEnabled;
             _btnWinLock.Active = _engine.WinKeyLocked;
-            _chkStartup.Checked = _engine.IsPreviewMode || StartupManager.CheckStartupTask();
+            if (_engine.IsPreviewMode)
+            {
+                _chkStartup.Checked = true;
+            }
+            else
+            {
+                if (_cachedStartupChecked.HasValue)
+                    _chkStartup.Checked = _cachedStartupChecked.Value;
+                RefreshStartupCheckedAsync();
+            }
 
             UpdateTelemetryLabels(_engine.Telemetry);
             _headerPanel.Invalidate();
@@ -1089,47 +1121,174 @@ public sealed class MainPopupForm : NForm
             FullOpen = true
         };
         if (dlg.ShowDialog(this) == DialogResult.OK)
-            _engine.SetRgbKeyboard(_engine.CurrentRgbEffect, dlg.Color, Math.Max(_engine.RgbBrightness, 50));
+        {
+            var effect = _engine.CurrentRgbEffect;
+            var color = dlg.Color;
+            int brightness = Math.Max(_engine.RgbBrightness, 50);
+            RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, brightness));
+        }
+    }
+
+    private void RunEngineAction(Action action)
+    {
+        if (_engine.IsPreviewMode)
+        {
+            action();
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            try { action(); }
+            catch (Exception ex) { Logger.Warn("UI: background engine action failed.", ex); }
+        });
+    }
+
+    private async void RefreshStartupCheckedAsync()
+    {
+        if (_startupCheckInFlight || IsDisposed) return;
+        _startupCheckInFlight = true;
+        try
+        {
+            bool isEnabled = await Task.Run(StartupManager.CheckStartupTask);
+            if (IsDisposed) return;
+            _cachedStartupChecked = isEnabled;
+            if (!_chkStartup.Enabled) return;
+
+            bool prevSuppress = _suppressUiEvents;
+            _suppressUiEvents = true;
+            try { _chkStartup.Checked = isEnabled; }
+            finally { _suppressUiEvents = prevSuppress; }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: RefreshStartupCheckedAsync failed.", ex);
+        }
+        finally
+        {
+            _startupCheckInFlight = false;
+        }
+    }
+
+    private async void OnStartupCheckedChanged(object? sender, EventArgs e)
+    {
+        if (_suppressUiEvents || _engine.IsPreviewMode) return;
+        bool target = _chkStartup.Checked;
+        _chkStartup.Enabled = false;
+        try
+        {
+            var exe = Environment.ProcessPath ?? Application.ExecutablePath;
+            bool ok = await Task.Run(() => StartupManager.ToggleStartupTask(target, exe));
+            if (IsDisposed) return;
+
+            if (ok)
+            {
+                _cachedStartupChecked = target;
+            }
+            else
+            {
+                bool prevSuppress = _suppressUiEvents;
+                _suppressUiEvents = true;
+                try { _chkStartup.Checked = !target; }
+                finally { _suppressUiEvents = prevSuppress; }
+                _cachedStartupChecked = !target;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: OnStartupCheckedChanged failed.", ex);
+            if (!IsDisposed)
+            {
+                bool prevSuppress = _suppressUiEvents;
+                _suppressUiEvents = true;
+                try { _chkStartup.Checked = !target; }
+                finally { _suppressUiEvents = prevSuppress; }
+                _cachedStartupChecked = !target;
+            }
+        }
+        finally
+        {
+            if (!IsDisposed)
+                _chkStartup.Enabled = true;
+        }
     }
 
     private async void OnGpuHybridClick()
     {
-        if (_engine.CurrentMuxMode == GpuMuxMode.Hybrid) return;
-        var res = await _engine.SetGpuMuxAsync(GpuMuxMode.Hybrid);
-        if (res.Ok)
-            MessageBox.Show(Loc.Get("NH_MuxRebootPrompt"), AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
-        else
-            MessageBox.Show(res.Message, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        try
+        {
+            if (_engine.CurrentMuxMode == GpuMuxMode.Hybrid) return;
+            var res = await _engine.SetGpuMuxAsync(GpuMuxMode.Hybrid);
+            if (IsDisposed) return;
+            if (res.Ok)
+                MessageBox.Show(Loc.Get("NH_MuxRebootPrompt"), AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            else
+                MessageBox.Show(res.Message, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: OnGpuHybridClick failed.", ex);
+        }
     }
 
     private async void OnGpuDiscreteClick()
     {
-        if (_engine.CurrentMuxMode == GpuMuxMode.Discrete) return;
-        var res = await _engine.SetGpuMuxAsync(GpuMuxMode.Discrete);
-        if (res.Ok)
-            MessageBox.Show(Loc.Get("NH_MuxRebootPrompt"), AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
-        else
-            MessageBox.Show(res.Message, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        try
+        {
+            if (_engine.CurrentMuxMode == GpuMuxMode.Discrete) return;
+            var res = await _engine.SetGpuMuxAsync(GpuMuxMode.Discrete);
+            if (IsDisposed) return;
+            if (res.Ok)
+                MessageBox.Show(Loc.Get("NH_MuxRebootPrompt"), AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            else
+                MessageBox.Show(res.Message, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: OnGpuDiscreteClick failed.", ex);
+        }
     }
 
     private async void OnCalibrateClick(object? sender, EventArgs e)
     {
-        HoldOpenBriefly(2000);
-        var (ok, msg) = await _engine.ToggleBatteryCalibrationAsync();
-        if (!ok && !string.IsNullOrWhiteSpace(msg))
-            MessageBox.Show(msg, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        RefreshFromEngine();
+        try
+        {
+            HoldOpenBriefly(2000);
+            var (ok, msg) = await _engine.ToggleBatteryCalibrationAsync();
+            if (IsDisposed) return;
+            if (!ok && !string.IsNullOrWhiteSpace(msg))
+                MessageBox.Show(msg, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            RefreshFromEngine();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: OnCalibrateClick failed.", ex);
+        }
     }
 
     private void OnEngineTelemetryUpdated(NTelemetrySnapshot snapshot)
     {
-        if (IsDisposed || !Visible) return;
-        try { BeginInvoke(new Action(() => UpdateTelemetryLabels(snapshot))); } catch { }
+        if (IsDisposed || !_isVisible) return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed || !Visible) return;
+                UpdateTelemetryLabels(snapshot);
+            }));
+        }
+        catch { }
     }
 
     private void OnEngineStateChanged()
     {
-        if (Visible) HoldOpenBriefly(800);
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action(OnEngineStateChanged)); } catch { }
+            return;
+        }
+        if (IsDisposed || !Visible) return;
+        HoldOpenBriefly(800);
         RefreshFromEngine();
     }
 
@@ -1140,6 +1299,7 @@ public sealed class MainPopupForm : NForm
         {
             BeginInvoke(new Action(() =>
             {
+                if (IsDisposed) return;
                 ApplyLocalization();
                 ApplyTheme();
             }));
@@ -1156,6 +1316,18 @@ public sealed class MainPopupForm : NForm
             AppEvents.AppearanceChanged -= OnAppearanceOrLangChanged;
             AppEvents.LanguageChanged -= OnAppearanceOrLangChanged;
             _toolTip.Dispose();
+
+            NTileButton?[] dynamicTiles =
+            {
+                _btnEco, _btnQuiet, _btnBalanced, _btnPerf, _btnTurbo, _btnFansPower,
+                _btnGpuHybrid, _btnGpuDiscrete, _btnGpuOptimus, _btnWhisper,
+                _btnScreenAuto, _btnScreenLow, _btnScreenHigh, _btnOverdrive
+            };
+            foreach (var tile in dynamicTiles)
+            {
+                if (tile is { Parent: null, IsDisposed: false })
+                    tile.Dispose();
+            }
         }
         base.Dispose(disposing);
     }

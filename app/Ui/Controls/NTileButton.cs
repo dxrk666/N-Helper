@@ -31,6 +31,7 @@ public sealed class NTileButton : Control, INThemedControl
     private NTileLayout _layout = NTileLayout.IconTop;
     private string? _subText;
     private int _cornerRadius = 8;
+    private Font? _ownedFont;
 
     public NTileButton()
     {
@@ -42,7 +43,8 @@ public sealed class NTileButton : Control, INThemedControl
             ControlStyles.Selectable,
             true);
         Cursor = Cursors.Hand;
-        Font = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+        _ownedFont = new Font("Segoe UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+        Font = _ownedFont;
         Size = new Size(88, 60);
     }
 
@@ -345,6 +347,16 @@ public sealed class NTileButton : Control, INThemedControl
             var dotCol = (_dotColor.IsEmpty || _dotColor == NTheme.PerformanceColor) ? p.Accent : _dotColor;
             using var db = new SolidBrush(dotCol);
             g.FillEllipse(db, Width - dotSz - 6f * scale, 6f * scale, dotSz, dotSz);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _ownedFont?.Dispose();
+            _ownedFont = null;
         }
     }
 }

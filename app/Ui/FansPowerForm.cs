@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Forms;
+using NHelper.Diagnostics;
 using NHelper.Engine;
 using NHelper.Enums;
 using NHelper.Helpers;
@@ -22,6 +24,11 @@ public sealed class FansPowerForm : NForm
 {
     private readonly NHelperEngine _engine;
     private bool _suppressUi;
+    private volatile bool _isVisible;
+    private int _intelCapLoadVersion;
+    private Font? _labelRegularFont;
+    private Font? _labelBoldFont;
+    private Font? _cpuTelemetryFont;
     private PowerProfile _editingProfile;
 
     // Left Column
@@ -157,6 +164,12 @@ public sealed class FansPowerForm : NForm
         if (x < wa.Left + S(8)) x = wa.Left + S(8);
         int y = Math.Clamp(anchor.Bottom - Height, wa.Top + S(8), Math.Max(wa.Top + S(8), wa.Bottom - Height - S(8)));
         Location = new Point(x, y);
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        _isVisible = Visible;
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -309,7 +322,14 @@ public sealed class FansPowerForm : NForm
         };
         _btnApplyCurves.Click += async (_, _) =>
         {
-            await _engine.SaveAndApplyCurvesAsync(_editingProfile, _cpuCanvas.Points, _gpuCanvas.Points, activateCustom: true);
+            try
+            {
+                await _engine.SaveAndApplyCurvesAsync(_editingProfile, _cpuCanvas.Points, _gpuCanvas.Points, activateCustom: true);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: SaveAndApplyCurvesAsync failed.", ex);
+            }
         };
 
         Controls.Add(_btnResetCurves);
@@ -323,7 +343,7 @@ public sealed class FansPowerForm : NForm
         {
             Location = new Point(0, y),
             Size = new Size(w, S(28)),
-            Font = new Font("Segoe UI", 7.9f, FontStyle.Bold, GraphicsUnit.Point),
+            Font = _cpuTelemetryFont ??= TrackFont(new Font("Segoe UI", 7.9f, FontStyle.Bold, GraphicsUnit.Point)),
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(S(8), 0, S(6), 0),
             Tag = "card"
@@ -476,7 +496,7 @@ public sealed class FansPowerForm : NForm
         {
             Location = new Point(0, y),
             Size = new Size(w, S(38)),
-            Font = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point),
+            Font = GetLabelFont(bold: true),
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(S(8), 0, S(8), 0),
             Tag = "card"
@@ -501,7 +521,20 @@ public sealed class FansPowerForm : NForm
         _tglGpuWhisper = new NToggle { Location = new Point(w - S(42), y), Size = new Size(S(40), S(22)) };
         _tglGpuWhisper.CheckedChanged += (_, _) =>
         {
-            if (!_suppressUi) _engine.SetWhisperMode(_tglGpuWhisper.Checked);
+            if (_suppressUi) return;
+            bool target = _tglGpuWhisper.Checked;
+            if (_engine.IsPreviewMode)
+            {
+                _engine.SetWhisperMode(target);
+            }
+            else
+            {
+                _ = Task.Run(() =>
+                {
+                    try { _engine.SetWhisperMode(target); }
+                    catch (Exception ex) { Logger.Warn("UI: SetWhisperMode failed.", ex); }
+                });
+            }
         };
         _pnlGpu.Controls.Add(_lblGpuWhisper);
         _pnlGpu.Controls.Add(_tglGpuWhisper);
@@ -559,9 +592,22 @@ public sealed class FansPowerForm : NForm
         _btnPawnStart.Click += async (_, _) =>
         {
             if (_engine.IsPreviewMode) return;
-            var res = await PawnIoServiceController.ResumeDriverAsync();
-            _lblPawnStatus.Text = res.Detail;
-            LoadStateFromEngine();
+            _btnPawnStart.Enabled = false;
+            try
+            {
+                var res = await PawnIoServiceController.ResumeDriverAsync();
+                if (IsDisposed) return;
+                _lblPawnStatus.Text = res.Detail;
+                LoadStateFromEngine();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: PawnStart failed.", ex);
+            }
+            finally
+            {
+                if (!IsDisposed) _btnPawnStart.Enabled = true;
+            }
         };
 
         _btnPawnStop = new NTileButton
@@ -575,9 +621,22 @@ public sealed class FansPowerForm : NForm
         _btnPawnStop.Click += async (_, _) =>
         {
             if (_engine.IsPreviewMode) return;
-            var res = await PawnIoServiceController.PauseForAntiCheatAsync();
-            _lblPawnStatus.Text = res.Detail;
-            LoadStateFromEngine();
+            _btnPawnStop.Enabled = false;
+            try
+            {
+                var res = await PawnIoServiceController.PauseForAntiCheatAsync();
+                if (IsDisposed) return;
+                _lblPawnStatus.Text = res.Detail;
+                LoadStateFromEngine();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: PawnStop failed.", ex);
+            }
+            finally
+            {
+                if (!IsDisposed) _btnPawnStop.Enabled = true;
+            }
         };
 
         _pnlPawn.Controls.Add(_btnPawnStart);
@@ -652,7 +711,7 @@ public sealed class FansPowerForm : NForm
         {
             Location = new Point(w - S(76), y),
             Size = new Size(S(76), S(18)),
-            Font = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point),
+            Font = GetLabelFont(bold: true),
             TextAlign = ContentAlignment.MiddleRight,
             BackColor = Color.Transparent
         };
@@ -674,11 +733,15 @@ public sealed class FansPowerForm : NForm
         return (lblTitle, lblVal, sld);
     }
 
+    private Font GetLabelFont(bool bold) => bold
+        ? (_labelBoldFont ??= TrackFont(new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point)))
+        : (_labelRegularFont ??= TrackFont(new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point)));
+
     private Label MakeLabel(int x, int y, int w, int h, bool bold = false) => new()
     {
         Location = new Point(x, y),
         Size = new Size(w, h),
-        Font = new Font("Segoe UI", 8.5f, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point),
+        Font = GetLabelFont(bold),
         BackColor = Color.Transparent
     };
 
@@ -712,77 +775,94 @@ public sealed class FansPowerForm : NForm
 
     private async void OnResetCpuClick(object? sender, EventArgs e)
     {
-        if (_engine.IsAmdCpu)
+        try
         {
-            var def = AmdRyzenSmuManager.GetDefaultLimits(_engine.CurrentProfile, !_engine.IsAcPower);
-            SetSmuSliders(def);
-            AmdRyzenSmuManager.ClearSavedFor(_engine.CurrentProfile, !_engine.IsAcPower);
-            _lblCpuFeedback.Text = Loc.IsRussian ? "Лимиты сброшены к заводским." : "Reset to stock limits.";
-            _lblCpuFeedback.ForeColor = NTheme.Current.TextSecondary;
-            return;
-        }
+            if (_engine.IsAmdCpu)
+            {
+                var def = AmdRyzenSmuManager.GetDefaultLimits(_engine.CurrentProfile, !_engine.IsAcPower);
+                SetSmuSliders(def);
+                AmdRyzenSmuManager.ClearSavedFor(_engine.CurrentProfile, !_engine.IsAcPower);
+                _lblCpuFeedback.Text = Loc.IsRussian ? "Лимиты сброшены к заводским." : "Reset to stock limits.";
+                _lblCpuFeedback.ForeColor = NTheme.Current.TextSecondary;
+                return;
+            }
 
-        if (_engine.IsIntelCpu && _btnResetCpu != null)
+            if (_engine.IsIntelCpu && _btnResetCpu != null)
+            {
+                _btnResetCpu.Enabled = false;
+                try
+                {
+                    var res = await _engine.ResetIntelPowerCapAsync(_engine.CurrentProfile);
+                    if (IsDisposed) return;
+                    _lblCpuFeedback.Text = res.Message;
+                    _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
+                    LoadStateFromEngine();
+                }
+                finally
+                {
+                    if (!IsDisposed) _btnResetCpu.Enabled = true;
+                }
+            }
+        }
+        catch (Exception ex)
         {
-            _btnResetCpu.Enabled = false;
-            try
-            {
-                var res = await _engine.ResetIntelPowerCapAsync(_engine.CurrentProfile);
-                _lblCpuFeedback.Text = res.Message;
-                _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
-                LoadStateFromEngine();
-            }
-            finally
-            {
-                _btnResetCpu.Enabled = true;
-            }
+            Logger.Warn("UI: OnResetCpuClick failed.", ex);
         }
     }
 
     private async void OnApplyCpuClick(object? sender, EventArgs e)
     {
-        if (_engine.IsAmdCpu && _sldStapm != null && _sldSlow != null && _sldFast != null && _sldCpuTemp != null)
+        try
         {
-            var limits = new AmdSmuLimits(_sldStapm.Value, _sldSlow.Value, _sldFast.Value, _sldCpuTemp.Value);
-            AmdRyzenSmuManager.SaveFor(_engine.CurrentProfile, !_engine.IsAcPower, limits);
-            SettingsManager.Save("ManageAmdSmu", 1);
-            if (_chkSmuAuto != null) _chkSmuAuto.Checked = true;
+            if (_engine.IsAmdCpu && _sldStapm != null && _sldSlow != null && _sldFast != null && _sldCpuTemp != null)
+            {
+                var limits = new AmdSmuLimits(_sldStapm.Value, _sldSlow.Value, _sldFast.Value, _sldCpuTemp.Value);
+                AmdRyzenSmuManager.SaveFor(_engine.CurrentProfile, !_engine.IsAcPower, limits);
+                SettingsManager.Save("ManageAmdSmu", 1);
+                if (_chkSmuAuto != null) _chkSmuAuto.Checked = true;
 
-            if (_engine.IsPreviewMode)
-            {
-                _lblCpuFeedback.Text = $"SMU Preview: {limits.StapmWatts}W / {limits.SlowPptWatts}W / {limits.FastPptWatts}W · {limits.TempLimitC}°C";
-                return;
-            }
+                if (_engine.IsPreviewMode)
+                {
+                    _lblCpuFeedback.Text = $"SMU Preview: {limits.StapmWatts}W / {limits.SlowPptWatts}W / {limits.FastPptWatts}W · {limits.TempLimitC}°C";
+                    return;
+                }
 
-            if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
-            try
-            {
-                var res = await AmdRyzenSmuManager.ApplyAsync(_engine.CurrentProfile, !_engine.IsAcPower, limits, "ui");
-                _lblCpuFeedback.Text = res.Message;
-                _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
+                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
+                try
+                {
+                    var res = await AmdRyzenSmuManager.ApplyAsync(_engine.CurrentProfile, !_engine.IsAcPower, limits, "ui");
+                    if (IsDisposed) return;
+                    _lblCpuFeedback.Text = res.Message;
+                    _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
+                }
+                finally
+                {
+                    if (!IsDisposed && _btnApplyCpu != null) _btnApplyCpu.Enabled = true;
+                }
             }
-            finally
+            else if (_engine.IsIntelCpu && _sldPl1 != null && _sldPl2 != null)
             {
-                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = true;
+                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
+                try
+                {
+                    var res = await _engine.ApplyIntelPowerCapAsync(_engine.CurrentProfile, _sldPl1.Value, _sldPl2.Value);
+                    if (IsDisposed) return;
+                    _lblCpuFeedback.Text = res.Message;
+                    _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
+                }
+                finally
+                {
+                    if (!IsDisposed && _btnApplyCpu != null) _btnApplyCpu.Enabled = true;
+                }
             }
         }
-        else if (_engine.IsIntelCpu && _sldPl1 != null && _sldPl2 != null)
+        catch (Exception ex)
         {
-            if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
-            try
-            {
-                var res = await _engine.ApplyIntelPowerCapAsync(_engine.CurrentProfile, _sldPl1.Value, _sldPl2.Value);
-                _lblCpuFeedback.Text = res.Message;
-                _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
-            }
-            finally
-            {
-                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = true;
-            }
+            Logger.Warn("UI: OnApplyCpuClick failed.", ex);
         }
     }
 
-    private void OnApplyGpuClick(object? sender, EventArgs e)
+    private async void OnApplyGpuClick(object? sender, EventArgs e)
     {
         if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
         int core = _sldCoreOc.Value;
@@ -803,16 +883,38 @@ public sealed class FansPowerForm : NForm
             return;
         }
 
-        string? err = null;
-        bool ok = _engine.GpuManager?.TrySetClocks(core, mem, out err, "ui") ?? false;
-        var tRes = GpuThermalTarget.Apply(temp);
-        var cRes = GpuClockLimit.Apply(cap > 0 ? cap : null, core);
+        if (_btnApplyGpu != null) _btnApplyGpu.Enabled = false;
+        if (_btnResetGpu != null) _btnResetGpu.Enabled = false;
+        try
+        {
+            var result = await Task.Run(() =>
+            {
+                string? err = null;
+                bool ok = _engine.GpuManager?.TrySetClocks(core, mem, out err, "ui") ?? false;
+                var tRes = GpuThermalTarget.Apply(temp);
+                var cRes = GpuClockLimit.Apply(cap > 0 ? cap : null, core);
+                return (ok, err, tRes, cRes);
+            });
+            if (IsDisposed) return;
 
-        _lblGpuFeedback!.Text = ok ? $"{tRes.Message}" : (err ?? cRes.Message);
-        _lblGpuFeedback.ForeColor = ok ? NTheme.Current.Success : NTheme.Current.Warning;
+            _lblGpuFeedback!.Text = result.ok ? $"{result.tRes.Message}" : (result.err ?? result.cRes.Message);
+            _lblGpuFeedback.ForeColor = result.ok ? NTheme.Current.Success : NTheme.Current.Warning;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: OnApplyGpuClick failed.", ex);
+        }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                if (_btnApplyGpu != null) _btnApplyGpu.Enabled = true;
+                if (_btnResetGpu != null) _btnResetGpu.Enabled = true;
+            }
+        }
     }
 
-    private void OnResetGpuClick(object? sender, EventArgs e)
+    private async void OnResetGpuClick(object? sender, EventArgs e)
     {
         if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
         _sldCoreOc.Value = 0;
@@ -822,13 +924,35 @@ public sealed class FansPowerForm : NForm
         UpdateGpuSliderLabels();
 
         SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, 0);
-        if (!_engine.IsPreviewMode)
+        if (_engine.IsPreviewMode) return;
+
+        if (_btnApplyGpu != null) _btnApplyGpu.Enabled = false;
+        if (_btnResetGpu != null) _btnResetGpu.Enabled = false;
+        try
         {
-            string? msg = null;
-            _engine.GpuManager?.TryClearAppliedOffsets(out msg);
-            GpuThermalTarget.Apply(null);
-            GpuClockLimit.Apply(null, 0);
+            string? msg = await Task.Run(() =>
+            {
+                string? clearedMsg = null;
+                _engine.GpuManager?.TryClearAppliedOffsets(out clearedMsg);
+                GpuThermalTarget.Apply(null);
+                GpuClockLimit.Apply(null, 0);
+                return clearedMsg;
+            });
+            if (IsDisposed) return;
+
             if (_lblGpuFeedback != null) _lblGpuFeedback.Text = msg ?? "Reset";
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: OnResetGpuClick failed.", ex);
+        }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                if (_btnApplyGpu != null) _btnApplyGpu.Enabled = true;
+                if (_btnResetGpu != null) _btnResetGpu.Enabled = true;
+            }
         }
     }
 
@@ -1039,60 +1163,101 @@ public sealed class FansPowerForm : NForm
     {
         if (_sldPl1 == null || _sldPl2 == null || _lblIntelHint == null) return;
 
-        int maxPl1 = 65;
-        int maxPl2 = 115;
-        int curPl1 = 45;
-        int curPl2 = 80;
-        bool writable = true;
+        int version = ++_intelCapLoadVersion;
 
         if (_engine.IsPreviewMode)
         {
-            maxPl1 = _engine.Telemetry.IntelAskPl1W ?? 65;
-            maxPl2 = _engine.Telemetry.IntelAskPl2W ?? 115;
-            curPl1 = _engine.Telemetry.IntelPl1W ?? 45;
-            curPl2 = _engine.Telemetry.IntelPl2W ?? 80;
-            _lblIntelHint.Text = Loc.IsRussian
+            int maxPl1 = _engine.Telemetry.IntelAskPl1W ?? 65;
+            int maxPl2 = _engine.Telemetry.IntelAskPl2W ?? 115;
+            int curPl1 = _engine.Telemetry.IntelPl1W ?? 45;
+            int curPl2 = _engine.Telemetry.IntelPl2W ?? 80;
+            string hint = Loc.IsRussian
                 ? $"Потолок прошивки для {profile}: PL1 {maxPl1}W / PL2 {maxPl2}W (безопасное снижение)."
                 : $"Firmware ceiling for {profile}: PL1 {maxPl1}W / PL2 {maxPl2}W (lower-only safe cap).";
+            ApplyIntelCapUi(maxPl1, maxPl2, curPl1, curPl2, writable: true, hint);
+            return;
         }
-        else if (!PawnIo.Answers)
+
+        _ = LoadIntelCapStateHardwareAsync(profile, version);
+    }
+
+    private async Task LoadIntelCapStateHardwareAsync(PowerProfile profile, int version)
+    {
+        try
         {
-            writable = false;
-            _lblIntelHint.Text = Loc.Get("NH_IntelNoPawnHint");
-        }
-        else if (!CpuPowerCap.IsWritable())
-        {
-            writable = false;
-            _lblIntelHint.Text = Loc.Get("NH_IntelMsrLocked");
-        }
-        else
-        {
-            var ceilings = CpuPowerCap.Ceilings(profile);
-            if (ceilings is { Pl1: >= CpuPowerCap.FloorWatts, Pl2: >= CpuPowerCap.FloorWatts } c)
+            var result = await Task.Run(() =>
             {
-                maxPl1 = c.Pl1;
-                maxPl2 = c.Pl2;
-            }
-            var saved = CpuPowerCap.SavedFor(profile);
-            var applied = CpuPowerCap.Applied();
-            curPl1 = saved.Pl1 > 0 ? saved.Pl1 : applied?.Pl1 ?? maxPl1;
-            curPl2 = saved.Pl2 > 0 ? saved.Pl2 : applied?.Pl2 ?? maxPl2;
-            _lblIntelHint.Text = Loc.IsRussian
-                ? $"Потолок прошивки: PL1 {maxPl1}W / PL2 {maxPl2}W. Лимиты ограничены сверху запросом EC."
-                : $"Firmware ceiling: PL1 {maxPl1}W / PL2 {maxPl2}W. Caps never exceed firmware limits.";
+                int maxPl1 = 65;
+                int maxPl2 = 115;
+                int curPl1 = 45;
+                int curPl2 = 80;
+                bool writable = true;
+                string hint;
+
+                if (!PawnIo.Answers)
+                {
+                    writable = false;
+                    hint = Loc.Get("NH_IntelNoPawnHint");
+                }
+                else if (!CpuPowerCap.IsWritable())
+                {
+                    writable = false;
+                    hint = Loc.Get("NH_IntelMsrLocked");
+                }
+                else
+                {
+                    var ceilings = CpuPowerCap.Ceilings(profile);
+                    if (ceilings is { Pl1: >= CpuPowerCap.FloorWatts, Pl2: >= CpuPowerCap.FloorWatts } c)
+                    {
+                        maxPl1 = c.Pl1;
+                        maxPl2 = c.Pl2;
+                    }
+                    var saved = CpuPowerCap.SavedFor(profile);
+                    var applied = CpuPowerCap.Applied();
+                    curPl1 = saved.Pl1 > 0 ? saved.Pl1 : applied?.Pl1 ?? maxPl1;
+                    curPl2 = saved.Pl2 > 0 ? saved.Pl2 : applied?.Pl2 ?? maxPl2;
+                    hint = Loc.IsRussian
+                        ? $"Потолок прошивки: PL1 {maxPl1}W / PL2 {maxPl2}W. Лимиты ограничены сверху запросом EC."
+                        : $"Firmware ceiling: PL1 {maxPl1}W / PL2 {maxPl2}W. Caps never exceed firmware limits.";
+                }
+
+                return (maxPl1, maxPl2, curPl1, curPl2, writable, hint);
+            });
+
+            if (IsDisposed || version != _intelCapLoadVersion) return;
+            ApplyIntelCapUi(result.maxPl1, result.maxPl2, result.curPl1, result.curPl2, result.writable, result.hint);
         }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: LoadIntelCapStateHardwareAsync failed.", ex);
+        }
+    }
 
-        _sldPl1.Maximum = Math.Max(CpuPowerCap.FloorWatts + 5, maxPl1);
-        _sldPl2.Maximum = Math.Max(CpuPowerCap.FloorWatts + 5, maxPl2);
-        _sldPl1.Value = Math.Clamp(curPl1, _sldPl1.Minimum, _sldPl1.Maximum);
-        _sldPl2.Value = Math.Clamp(curPl2, _sldPl2.Minimum, _sldPl2.Maximum);
-        _lblPl1Val!.Text = $"{_sldPl1.Value} W";
-        _lblPl2Val!.Text = $"{_sldPl2.Value} W";
+    private void ApplyIntelCapUi(int maxPl1, int maxPl2, int curPl1, int curPl2, bool writable, string hint)
+    {
+        if (_sldPl1 == null || _sldPl2 == null || _lblIntelHint == null) return;
 
-        _sldPl1.Enabled = writable;
-        _sldPl2.Enabled = writable;
-        if (_btnApplyCpu != null) _btnApplyCpu.Enabled = writable;
-        if (_btnResetCpu != null) _btnResetCpu.Enabled = writable;
+        bool prevSuppress = _suppressUi;
+        _suppressUi = true;
+        try
+        {
+            _lblIntelHint.Text = hint;
+            _sldPl1.Maximum = Math.Max(CpuPowerCap.FloorWatts + 5, maxPl1);
+            _sldPl2.Maximum = Math.Max(CpuPowerCap.FloorWatts + 5, maxPl2);
+            _sldPl1.Value = Math.Clamp(curPl1, _sldPl1.Minimum, _sldPl1.Maximum);
+            _sldPl2.Value = Math.Clamp(curPl2, _sldPl2.Minimum, _sldPl2.Maximum);
+            _lblPl1Val!.Text = $"{_sldPl1.Value} W";
+            _lblPl2Val!.Text = $"{_sldPl2.Value} W";
+
+            _sldPl1.Enabled = writable;
+            _sldPl2.Enabled = writable;
+            if (_btnApplyCpu != null) _btnApplyCpu.Enabled = writable;
+            if (_btnResetCpu != null) _btnResetCpu.Enabled = writable;
+        }
+        finally
+        {
+            _suppressUi = prevSuppress;
+        }
     }
 
     private void LoadCurvesFor(PowerProfile profile)
@@ -1150,8 +1315,16 @@ public sealed class FansPowerForm : NForm
 
     private void OnTelemetryUpdated(NTelemetrySnapshot t)
     {
-        if (IsDisposed || !Visible) return;
-        try { BeginInvoke(new Action(() => UpdateTelemetry(t))); } catch { }
+        if (IsDisposed || !_isVisible) return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed || !Visible) return;
+                UpdateTelemetry(t);
+            }));
+        }
+        catch { }
     }
 
     private void OnStateChanged() => LoadStateFromEngine();
@@ -1163,6 +1336,7 @@ public sealed class FansPowerForm : NForm
         {
             BeginInvoke(new Action(() =>
             {
+                if (IsDisposed) return;
                 ApplyLocalization();
                 ApplyTheme();
                 LoadStateFromEngine();
