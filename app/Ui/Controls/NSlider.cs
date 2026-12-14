@@ -38,13 +38,27 @@ public sealed class NSlider : Control, INThemedControl
     public int Minimum
     {
         get => _minimum;
-        set { _minimum = value; if (_maximum < _minimum) _maximum = _minimum; SetValueInternal(_value, false); Invalidate(); }
+        set
+        {
+            if (_minimum == value) return;
+            _minimum = value;
+            if (_maximum < _minimum) _maximum = _minimum;
+            SetValueInternal(_value, false);
+            Invalidate();
+        }
     }
 
     public int Maximum
     {
         get => _maximum;
-        set { _maximum = Math.Max(value, _minimum); SetValueInternal(_value, false); Invalidate(); }
+        set
+        {
+            int next = Math.Max(value, _minimum);
+            if (_maximum == next) return;
+            _maximum = next;
+            SetValueInternal(_value, false);
+            Invalidate();
+        }
     }
 
     public int Step
@@ -62,7 +76,7 @@ public sealed class NSlider : Control, INThemedControl
     public Color? AccentOverride
     {
         get => _accentOverride;
-        set { _accentOverride = value; Invalidate(); }
+        set { if (_accentOverride != value) { _accentOverride = value; Invalidate(); } }
     }
 
     public void ApplyTheme(NPalette palette) => Invalidate();

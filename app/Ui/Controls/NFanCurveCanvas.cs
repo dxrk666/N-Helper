@@ -54,7 +54,7 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
     public string Title
     {
         get => _title;
-        set { _title = value; Invalidate(); }
+        set { if (_title != value) { _title = value; Invalidate(); } }
     }
 
     public string StatusText
@@ -66,7 +66,7 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
     public Color LineColor
     {
         get => _lineColor;
-        set { _lineColor = value; Invalidate(); }
+        set { if (_lineColor != value) { _lineColor = value; Invalidate(); } }
     }
 
     public bool Interactive
@@ -89,22 +89,37 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
 
     public void SetPoints(IEnumerable<FanPoint> points)
     {
-        _points = points
+        var normalized = points
             .OrderBy(p => p.TempC)
             .Select(p => new FanPoint(Math.Clamp(p.TempC, MinTemp, MaxTemp), FanSafety.Clamp(p.SpeedPct)))
             .ToList();
-        if (_points.Count < 2)
-            _points = new List<FanPoint> { new(30, 25), new(100, 100) };
+        if (normalized.Count < 2)
+            normalized = new List<FanPoint> { new(30, 25), new(100, 100) };
+
+        if (normalized.SequenceEqual(_points))
+            return;
+
+        _points = normalized;
         Invalidate();
     }
 
     public void UpdateLiveSensor(int? tempC, int? rpmOrNull, int? estimatedPct = null)
     {
-        _liveTempC = tempC;
-        _liveSpeedPct = estimatedPct ?? (tempC is > 0 ? FanCurveHelper.InterpolateSpeed(_points, tempC.Value) : null);
-        _statusText = tempC is > 0
+        int? nextSpeed = estimatedPct ?? (tempC is > 0 ? FanCurveHelper.InterpolateSpeed(_points, tempC.Value) : null);
+        string nextStatus = tempC is > 0
             ? (rpmOrNull is > 0 ? $"{tempC}°C · {rpmOrNull} RPM" : $"{tempC}°C")
             : "";
+
+        if (_liveTempC == tempC &&
+            _liveSpeedPct == nextSpeed &&
+            string.Equals(_statusText, nextStatus, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _liveTempC = tempC;
+        _liveSpeedPct = nextSpeed;
+        _statusText = nextStatus;
         Invalidate();
     }
 

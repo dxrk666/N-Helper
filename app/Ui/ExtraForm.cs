@@ -27,6 +27,9 @@ public sealed class ExtraForm : NForm
     private readonly NHelperEngine _engine;
     private readonly Action _testOsdCallback;
     private bool _suppressUi;
+    private bool _usbChargingInFlight;
+    private bool _micPinInFlight;
+    private int _activeTabIndex;
     private int _acerStateLoadVersion;
     private Font? _labelRegularFont;
     private Font? _labelBoldFont;
@@ -160,7 +163,9 @@ public sealed class ExtraForm : NForm
         int x = anchor.Left - Width - S(8);
         if (x < wa.Left + S(8)) x = wa.Left + (wa.Width - Width) / 2;
         int y = Math.Clamp(anchor.Bottom - Height, wa.Top + S(8), Math.Max(wa.Top + S(8), wa.Bottom - Height - S(8)));
-        Location = new Point(x, y);
+        var target = new Point(x, y);
+        if (Location != target)
+            Location = target;
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -212,7 +217,7 @@ public sealed class ExtraForm : NForm
         var pageRect = new Rectangle(pad, pad + S(44), cw, h - pad * 2 - S(44));
         for (int i = 0; i < _pages.Length; i++)
         {
-            _pages[i] = new Panel { Bounds = pageRect, BackColor = Color.Transparent, Visible = i == 0 };
+            _pages[i] = new NBufferedPanel { Bounds = pageRect, BackColor = Color.Transparent, Visible = i == 0 };
             Controls.Add(_pages[i]);
         }
 
@@ -225,9 +230,20 @@ public sealed class ExtraForm : NForm
 
     private void ShowTab(int index)
     {
+        index = Math.Clamp(index, 0, _pages.Length - 1);
+        if (_activeTabIndex == index) return;
+        _activeTabIndex = index;
         _capturingRow = -1;
-        for (int i = 0; i < _pages.Length; i++)
-            _pages[i].Visible = i == index;
+        SuspendLayout();
+        try
+        {
+            for (int i = 0; i < _pages.Length; i++)
+                _pages[i].Visible = i == index;
+        }
+        finally
+        {
+            ResumeLayout(true);
+        }
     }
 
     private void BuildTabProfiles(int w)
@@ -519,11 +535,7 @@ public sealed class ExtraForm : NForm
         {
             if (_suppressUi || _cmbCorner.SelectedItem is not string c) return;
             SettingsManager.Save(TelemetryOverlayForm.CornerSettingKey, c);
-            if (_engine.OverlayEnabled)
-            {
-                _engine.SetOverlayEnabled(false);
-                _engine.SetOverlayEnabled(true);
-            }
+            _engine.RefreshOverlay();
         };
         p.Controls.Add(_lblOverlayCorner);
         p.Controls.Add(_cmbCorner);
@@ -947,96 +959,103 @@ public sealed class ExtraForm : NForm
         _lblAutoAcScene.Text = Loc.IsRussian ? "Авто-сцена от сети (AC):" : "Auto scene on AC:";
         _lblAutoDcScene.Text = Loc.IsRussian ? "Авто-сцена от батареи (DC):" : "Auto scene on Battery:";
 
+        bool prevSuppress = _suppressUi;
         _suppressUi = true;
-        int prevRuleP = Math.Max(0, _cmbRuleProfile.SelectedIndex);
-        _cmbRuleProfile.Items.Clear();
-        _cmbRuleProfile.Items.AddRange(new object[]
+        try
         {
-            Loc.Get("NH_ModeQuiet"),
-            Loc.Get("NH_ModeBalanced"),
-            Loc.Get("NH_ModePerformance"),
-            Loc.Get("NH_ModeTurbo")
-        });
-        _cmbRuleProfile.SelectedIndex = Math.Min(prevRuleP, _cmbRuleProfile.Items.Count - 1);
+            int prevRuleP = Math.Max(0, _cmbRuleProfile.SelectedIndex);
+            _cmbRuleProfile.Items.Clear();
+            _cmbRuleProfile.Items.AddRange(new object[]
+            {
+                Loc.Get("NH_ModeQuiet"),
+                Loc.Get("NH_ModeBalanced"),
+                Loc.Get("NH_ModePerformance"),
+                Loc.Get("NH_ModeTurbo")
+            });
+            _cmbRuleProfile.SelectedIndex = Math.Min(prevRuleP, _cmbRuleProfile.Items.Count - 1);
 
-        _lblNitroKey.Text = Loc.Get("NH_NitroKeyLabel");
-        int prevNk = Math.Max(0, _cmbNitroKey.SelectedIndex);
-        _cmbNitroKey.Items.Clear();
-        _cmbNitroKey.Items.AddRange(new object[]
-        {
-            Loc.Get("NH_NitroKeyOpen"),
-            Loc.Get("NH_NitroKeyCycle"),
-            Loc.Get("NH_NitroKeyOff")
-        });
-        _cmbNitroKey.SelectedIndex = Math.Min(prevNk, _cmbNitroKey.Items.Count - 1);
+            _lblNitroKey.Text = Loc.Get("NH_NitroKeyLabel");
+            int prevNk = Math.Max(0, _cmbNitroKey.SelectedIndex);
+            _cmbNitroKey.Items.Clear();
+            _cmbNitroKey.Items.AddRange(new object[]
+            {
+                Loc.Get("NH_NitroKeyOpen"),
+                Loc.Get("NH_NitroKeyCycle"),
+                Loc.Get("NH_NitroKeyOff")
+            });
+            _cmbNitroKey.SelectedIndex = Math.Min(prevNk, _cmbNitroKey.Items.Count - 1);
 
-        _hdrHotkeys.Title = Loc.Get("NH_HotkeysHeader");
-        string[] hkNames = Loc.IsRussian
-            ? new[] { "Открыть / скрыть N-Helper", "Оверлей телеметрии (OSD)", "Вкл/выкл микрофон", "Блокировка клавиши Win", "Цикл режимов питания", "Открыть NVIDIA App" }
-            : new[] { "Toggle N-Helper Window", "Telemetry Overlay (OSD)", "Global Mic Mute", "Toggle WinKey Lock", "Cycle Performance Mode", "Open NVIDIA App" };
-        for (int i = 0; i < _hotkeyRows.Length; i++)
-        {
-            _hotkeyRows[i].Label.Text = hkNames[i];
-            _hotkeyRows[i].ClearBtn.Text = Loc.Get("NH_HotkeyClear");
+            _hdrHotkeys.Title = Loc.Get("NH_HotkeysHeader");
+            string[] hkNames = Loc.IsRussian
+                ? new[] { "Открыть / скрыть N-Helper", "Оверлей телеметрии (OSD)", "Вкл/выкл микрофон", "Блокировка клавиши Win", "Цикл режимов питания", "Открыть NVIDIA App" }
+                : new[] { "Toggle N-Helper Window", "Telemetry Overlay (OSD)", "Global Mic Mute", "Toggle WinKey Lock", "Cycle Performance Mode", "Open NVIDIA App" };
+            for (int i = 0; i < _hotkeyRows.Length; i++)
+            {
+                _hotkeyRows[i].Label.Text = hkNames[i];
+                _hotkeyRows[i].ClearBtn.Text = Loc.Get("NH_HotkeyClear");
+            }
+
+            _lblOverlayEnable.Text = Loc.Get("NH_OverlayEnable");
+            _lblOverlayCorner.Text = Loc.Get("NH_OverlayCorner");
+            _lblOsdToasts.Text = Loc.Get("NH_OsdToasts");
+            _btnTestOsd.Text = Loc.IsRussian ? "Показать тест OSD" : "Preview OSD Toast";
+            _lblOverlayNote.Text = Loc.IsRussian
+                ? "Оверлей работает поверх Borderless / DX12 / FSO игр через UpdateLayeredWindow без внедрения DLL (100% безопасно для античитов) и не будит дискретную видеокарту (dGPU) из сна D3."
+                : "Overlay renders over Borderless / DX12 / FSO games via UpdateLayeredWindow with zero DLL injection (anti-cheat safe) and strictly respects discrete GPU (dGPU) D3 sleep.";
+
+            _hdrAcerServices.Title = Loc.Get("NH_AcerServicesHeader");
+            _btnAcerStop.Text = Loc.Get("NH_AcerStopServices");
+            _btnAcerStart.Text = Loc.Get("NH_AcerStartServices");
+            _lblAcList.Text = Loc.Get("NH_AntiCheatListLabel");
+            _btnSaveAcList.Text = Loc.Get("NH_SaveList");
+            _lblUsbCharge.Text = Loc.IsRussian ? "USB-зарядка при выключенном ноуте (порог)" : "Power-off USB Charging (battery floor)";
+            _lblKeepAwake.Text = Loc.IsRussian ? "Keep Awake (не давать ноуту и экрану спать)" : "Keep Awake (prevent sleep & screen off)";
+            _lblMicPin.Text = Loc.IsRussian ? "Фиксация уровня микрофона (Mic Pin)" : "Pin Microphone Input Level (Mic Pin)";
+            _btnBios.Text = Loc.IsRussian ? "BIOS (WMI)..." : "BIOS (WMI)...";
+            _btnBootLogo.Text = "Boot Logo...";
+            _btnLogs.Text = Loc.IsRussian ? "Логи" : "Logs";
+            _btnDiag.Text = Loc.IsRussian ? "Диагностика" : "Diagnostics";
+
+            _lblTheme.Text = Loc.Get("NH_ThemeLabel");
+            int prevTh = (int)NTheme.Preference;
+            _cmbTheme.Items.Clear();
+            _cmbTheme.Items.AddRange(new object[] { Loc.Get("NH_ThemeDark"), Loc.Get("NH_ThemeLight"), Loc.Get("NH_ThemeSystem") });
+            _cmbTheme.SelectedIndex = Math.Clamp(prevTh, 0, 2);
+
+            _lblAccent.Text = Loc.Get("NH_AccentLabel");
+            int prevAcc = (int)NTheme.Accent;
+            _cmbAccent.Items.Clear();
+            _cmbAccent.Items.AddRange(new object[]
+            {
+                Loc.Get("NH_AccentOrange"),
+                Loc.Get("NH_AccentRed"),
+                Loc.Get("NH_AccentPredator"),
+                Loc.Get("NH_AccentEmerald")
+            });
+            _cmbAccent.SelectedIndex = Math.Clamp(prevAcc, 0, 3);
+
+            _lblLang.Text = Loc.Get("NH_LanguageLabel");
+            _cmbLang.SelectedIndex = Loc.IsRussian ? 0 : 1;
+
+            _lblTrayStyle.Text = Loc.Get("NH_TrayStyleLabel");
+            int prevTr = (int)NTheme.TrayStyle;
+            _cmbTrayStyle.Items.Clear();
+            _cmbTrayStyle.Items.AddRange(new object[] { Loc.Get("NH_TrayLogo"), Loc.Get("NH_TrayTemp"), Loc.Get("NH_TrayLetter") });
+            _cmbTrayStyle.SelectedIndex = Math.Clamp(prevTr, 0, 2);
+
+            _lblAutoHide.Text = Loc.Get("NH_AutoHideLabel");
+            _hdrBackup.Title = Loc.Get("NH_BackupHeader");
+            _btnExportJson.Text = Loc.Get("NH_ExportJson");
+            _btnImportJson.Text = Loc.Get("NH_ImportJson");
+            _hdrUpdates.Title = Loc.Get("NH_UpdatesHeader");
+            _lblUpdatesInfo.Text = $"{AppIdentity.ProductName} v{AppVersion.Display} · {AppIdentity.GitHubOwner}/{AppIdentity.GitHubRepo} (MIT)";
+            _btnCheckUpdates.Text = Loc.Get("NH_CheckUpdates");
+            _btnOpenGitHub.Text = Loc.Get("NH_OpenGitHub");
         }
-
-        _lblOverlayEnable.Text = Loc.Get("NH_OverlayEnable");
-        _lblOverlayCorner.Text = Loc.Get("NH_OverlayCorner");
-        _lblOsdToasts.Text = Loc.Get("NH_OsdToasts");
-        _btnTestOsd.Text = Loc.IsRussian ? "Показать тест OSD" : "Preview OSD Toast";
-        _lblOverlayNote.Text = Loc.IsRussian
-            ? "Оверлей работает поверх Borderless / DX12 / FSO игр через UpdateLayeredWindow без внедрения DLL (100% безопасно для античитов) и не будит дискретную видеокарту (dGPU) из сна D3."
-            : "Overlay renders over Borderless / DX12 / FSO games via UpdateLayeredWindow with zero DLL injection (anti-cheat safe) and strictly respects discrete GPU (dGPU) D3 sleep.";
-
-        _hdrAcerServices.Title = Loc.Get("NH_AcerServicesHeader");
-        _btnAcerStop.Text = Loc.Get("NH_AcerStopServices");
-        _btnAcerStart.Text = Loc.Get("NH_AcerStartServices");
-        _lblAcList.Text = Loc.Get("NH_AntiCheatListLabel");
-        _btnSaveAcList.Text = Loc.Get("NH_SaveList");
-        _lblUsbCharge.Text = Loc.IsRussian ? "USB-зарядка при выключенном ноуте (порог)" : "Power-off USB Charging (battery floor)";
-        _lblKeepAwake.Text = Loc.IsRussian ? "Keep Awake (не давать ноуту и экрану спать)" : "Keep Awake (prevent sleep & screen off)";
-        _lblMicPin.Text = Loc.IsRussian ? "Фиксация уровня микрофона (Mic Pin)" : "Pin Microphone Input Level (Mic Pin)";
-        _btnBios.Text = Loc.IsRussian ? "BIOS (WMI)..." : "BIOS (WMI)...";
-        _btnBootLogo.Text = "Boot Logo...";
-        _btnLogs.Text = Loc.IsRussian ? "Логи" : "Logs";
-        _btnDiag.Text = Loc.IsRussian ? "Диагностика" : "Diagnostics";
-
-        _lblTheme.Text = Loc.Get("NH_ThemeLabel");
-        int prevTh = (int)NTheme.Preference;
-        _cmbTheme.Items.Clear();
-        _cmbTheme.Items.AddRange(new object[] { Loc.Get("NH_ThemeDark"), Loc.Get("NH_ThemeLight"), Loc.Get("NH_ThemeSystem") });
-        _cmbTheme.SelectedIndex = Math.Clamp(prevTh, 0, 2);
-
-        _lblAccent.Text = Loc.Get("NH_AccentLabel");
-        int prevAcc = (int)NTheme.Accent;
-        _cmbAccent.Items.Clear();
-        _cmbAccent.Items.AddRange(new object[]
+        finally
         {
-            Loc.Get("NH_AccentOrange"),
-            Loc.Get("NH_AccentRed"),
-            Loc.Get("NH_AccentPredator"),
-            Loc.Get("NH_AccentEmerald")
-        });
-        _cmbAccent.SelectedIndex = Math.Clamp(prevAcc, 0, 3);
-
-        _lblLang.Text = Loc.Get("NH_LanguageLabel");
-        _cmbLang.SelectedIndex = Loc.IsRussian ? 0 : 1;
-
-        _lblTrayStyle.Text = Loc.Get("NH_TrayStyleLabel");
-        int prevTr = (int)NTheme.TrayStyle;
-        _cmbTrayStyle.Items.Clear();
-        _cmbTrayStyle.Items.AddRange(new object[] { Loc.Get("NH_TrayLogo"), Loc.Get("NH_TrayTemp"), Loc.Get("NH_TrayLetter") });
-        _cmbTrayStyle.SelectedIndex = Math.Clamp(prevTr, 0, 2);
-
-        _lblAutoHide.Text = Loc.Get("NH_AutoHideLabel");
-        _hdrBackup.Title = Loc.Get("NH_BackupHeader");
-        _btnExportJson.Text = Loc.Get("NH_ExportJson");
-        _btnImportJson.Text = Loc.Get("NH_ImportJson");
-        _hdrUpdates.Title = Loc.Get("NH_UpdatesHeader");
-        _lblUpdatesInfo.Text = $"{AppIdentity.ProductName} v{AppVersion.Display} · {AppIdentity.GitHubOwner}/{AppIdentity.GitHubRepo} (MIT)";
-        _btnCheckUpdates.Text = Loc.Get("NH_CheckUpdates");
-        _btnOpenGitHub.Text = Loc.Get("NH_OpenGitHub");
-        _suppressUi = false;
+            _suppressUi = prevSuppress;
+        }
 
         RefreshHotkeyLabels();
     }
@@ -1091,10 +1110,7 @@ public sealed class ExtraForm : NForm
 
             // System
             _txtAcList.Text = AutoAntiCheatManager.ProcessList;
-            _tglUsbCharge.Enabled = _engine.UsbChargingSupported;
-            _cmbUsbFloor.Enabled = _engine.UsbChargingSupported;
-            _tglUsbCharge.Checked = _engine.UsbChargingEnabled;
-            _cmbUsbFloor.SelectedIndex = _engine.UsbChargingFloor <= 15 ? 0 : _engine.UsbChargingFloor >= 25 ? 2 : 1;
+            SyncUsbChargingControlsFromEngine();
             _tglKeepAwake.Checked = _engine.KeepAwakeEnabled;
 
             var pins = _engine.IsPreviewMode ? new List<MicrophoneManager.Pin>() : MicrophoneManager.Pins;
@@ -1152,22 +1168,38 @@ public sealed class ExtraForm : NForm
 
     private void RefreshRulesList()
     {
-        _lstRules.Items.Clear();
-        foreach (var r in _rules)
+        _lstRules.BeginUpdate();
+        try
         {
-            var hz = r.RefreshHz > 0 ? $" · {r.RefreshHz}Hz" : "";
-            var smu = !string.IsNullOrWhiteSpace(r.AmdSmuPreset) ? $" · SMU:{r.AmdSmuPreset}" : "";
-            var od = r.LcdOverdrive == true ? " · OD" : "";
-            var wl = r.WinKeyLock ? " · WinLock" : "";
-            _lstRules.Items.Add($"{r.Executable}  →  {r.Profile}{hz}{smu}{od}{wl}");
+            _lstRules.Items.Clear();
+            foreach (var r in _rules)
+            {
+                var hz = r.RefreshHz > 0 ? $" · {r.RefreshHz}Hz" : "";
+                var smu = !string.IsNullOrWhiteSpace(r.AmdSmuPreset) ? $" · SMU:{r.AmdSmuPreset}" : "";
+                var od = r.LcdOverdrive == true ? " · OD" : "";
+                var wl = r.WinKeyLock ? " · WinLock" : "";
+                _lstRules.Items.Add($"{r.Executable}  →  {r.Profile}{hz}{smu}{od}{wl}");
+            }
+        }
+        finally
+        {
+            _lstRules.EndUpdate();
         }
     }
 
     private void RefreshScenesList()
     {
-        _lstScenes.Items.Clear();
-        foreach (var s in _scenes)
-            _lstScenes.Items.Add($"{s.Name}  —  {s.Summary}");
+        _lstScenes.BeginUpdate();
+        try
+        {
+            _lstScenes.Items.Clear();
+            foreach (var s in _scenes)
+                _lstScenes.Items.Add($"{s.Name}  —  {s.Summary}");
+        }
+        finally
+        {
+            _lstScenes.EndUpdate();
+        }
     }
 
     private void RefreshHotkeyLabels()
@@ -1383,25 +1415,51 @@ public sealed class ExtraForm : NForm
         RefreshAutoSceneCombos();
     }
 
-    private void ApplyMicPinFromUi()
+    private async void ApplyMicPinFromUi()
     {
-        if (_suppressUi || _engine.IsPreviewMode) return;
-        var devices = MicrophoneManager.Enumerate();
-        if (!_tglMicPin.Checked)
-        {
-            foreach (var pin in MicrophoneManager.Pins) MicrophoneManager.RemovePin(pin.Id);
-            _engine.RefreshMicWatcher();
-            return;
-        }
+        if (_suppressUi || _engine.IsPreviewMode || _micPinInFlight || IsDisposed) return;
 
+        bool enabled = _tglMicPin.Checked;
         double[] levels = { 0.75, 0.85, 0.95, 1.00 };
         double lvl = levels[Math.Clamp(_cmbMicLevel.SelectedIndex, 0, levels.Length - 1)];
-        foreach (var d in devices)
+
+        _micPinInFlight = true;
+        _tglMicPin.Enabled = false;
+        _cmbMicLevel.Enabled = false;
+        try
         {
-            MicrophoneManager.SavePin(d.Id, lvl);
-            MicrophoneManager.SetLevel(d.Id, lvl);
+            await Task.Run(() =>
+            {
+                if (!enabled)
+                {
+                    foreach (var pin in MicrophoneManager.Pins)
+                        MicrophoneManager.RemovePin(pin.Id);
+                    _engine.RefreshMicWatcher();
+                    return;
+                }
+
+                var devices = MicrophoneManager.Enumerate();
+                foreach (var d in devices)
+                {
+                    MicrophoneManager.SavePin(d.Id, lvl);
+                    MicrophoneManager.SetLevel(d.Id, lvl);
+                }
+                _engine.RefreshMicWatcher();
+            });
         }
-        _engine.RefreshMicWatcher();
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: ApplyMicPinFromUi failed.", ex);
+        }
+        finally
+        {
+            _micPinInFlight = false;
+            if (!IsDisposed)
+            {
+                _tglMicPin.Enabled = true;
+                _cmbMicLevel.Enabled = true;
+            }
+        }
     }
 
     private async Task RefreshAcerServiceStatusAsync(int version)
@@ -1422,18 +1480,54 @@ public sealed class ExtraForm : NForm
         }
     }
 
-    private void ApplyUsbChargingFromUi(bool enabled, int floor)
+    private static int UsbFloorToIndex(int floor) => floor <= 15 ? 0 : floor >= 25 ? 2 : 1;
+
+    internal void SyncUsbChargingControlsFromEngine()
+    {
+        if (IsDisposed) return;
+        bool prevSuppress = _suppressUi;
+        _suppressUi = true;
+        try
+        {
+            bool canEdit = _engine.UsbChargingSupported && !_usbChargingInFlight;
+            _tglUsbCharge.Enabled = canEdit;
+            _cmbUsbFloor.Enabled = canEdit;
+            _tglUsbCharge.Checked = _engine.UsbChargingEnabled;
+            _cmbUsbFloor.SelectedIndex = UsbFloorToIndex(_engine.UsbChargingFloor);
+        }
+        finally
+        {
+            _suppressUi = prevSuppress;
+        }
+    }
+
+    private async void ApplyUsbChargingFromUi(bool enabled, int floor)
     {
         if (_engine.IsPreviewMode)
         {
             _engine.SetUsbCharging(enabled, floor);
+            SyncUsbChargingControlsFromEngine();
             return;
         }
-        _ = Task.Run(() =>
+
+        if (_usbChargingInFlight || IsDisposed) return;
+        _usbChargingInFlight = true;
+        _tglUsbCharge.Enabled = false;
+        _cmbUsbFloor.Enabled = false;
+        try
         {
-            try { _engine.SetUsbCharging(enabled, floor); }
-            catch (Exception ex) { Logger.Warn("UI: SetUsbCharging failed.", ex); }
-        });
+            await Task.Run(() => _engine.SetUsbCharging(enabled, floor));
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: SetUsbCharging failed.", ex);
+        }
+        finally
+        {
+            _usbChargingInFlight = false;
+            if (!IsDisposed)
+                SyncUsbChargingControlsFromEngine();
+        }
     }
 
     private async void OnOpenBiosClick(object? sender, EventArgs e)

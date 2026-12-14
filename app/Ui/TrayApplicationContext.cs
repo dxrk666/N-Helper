@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -35,6 +37,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private TrayIconStyle? _lastIconStyle;
     private AccentPreset? _lastIconAccent;
     private int _lastIconTemp = -1;
+    private TrayMenuSignature? _lastMenuSignature;
 
     private EventWaitHandle? _showEvent;
     private RegisteredWaitHandle? _showWaitReg;
@@ -143,7 +146,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 onHidden: ScheduleMemoryTrimIfIdle);
         }
 
-        _mainPopup.RefreshFromEngine();
+        _mainPopup.RefreshFromEngine(refreshStartup: true);
         _mainPopup.PositionNearTray();
 
         // Reliably lift above any foreground browser/game when triggered from Nitro key or hotkey
@@ -256,7 +259,9 @@ public sealed class TrayApplicationContext : ApplicationContext
             Renderer = new NMenuRenderer(),
             ShowImageMargin = false
         };
-        PopulateMenu(menu);
+        var allowed = _engine.GetAllowedModes(_engine.IsAcPower);
+        PopulateMenu(menu, allowed);
+        _lastMenuSignature = CaptureMenuSignature(allowed);
         return menu;
     }
 
@@ -270,21 +275,34 @@ public sealed class TrayApplicationContext : ApplicationContext
             item.Dispose();
     }
 
-    private void RebuildTrayMenu()
+    private TrayMenuSignature CaptureMenuSignature(IReadOnlyList<PowerProfile> allowed) =>
+        new(
+            _engine.CurrentProfile,
+            _engine.IsAcPower,
+            allowed,
+            _engine.OverlayEnabled,
+            _engine.KeepAwakeEnabled,
+            Loc.CurrentLanguage);
+
+    private void RebuildTrayMenu(bool force = false)
     {
+        var allowed = _engine.GetAllowedModes(_engine.IsAcPower);
+        var signature = CaptureMenuSignature(allowed);
+        if (!force && _lastMenuSignature.HasValue && _lastMenuSignature.Value == signature)
+            return;
+
         ClearAndDisposeMenuItems(_trayMenu);
-        PopulateMenu(_trayMenu);
-        RefreshTrayIcon(force: true);
+        PopulateMenu(_trayMenu, allowed);
+        _lastMenuSignature = signature;
     }
 
-    private void PopulateMenu(ContextMenuStrip menu)
+    private void PopulateMenu(ContextMenuStrip menu, IReadOnlyList<PowerProfile> allowed)
     {
         var openItem = new ToolStripMenuItem(Loc.Get("NH_TrayShow")) { Font = _menuBoldFont };
         openItem.Click += (_, _) => ShowMainPopup();
         menu.Items.Add(openItem);
         menu.Items.Add(new ToolStripSeparator());
 
-        var allowed = _engine.GetAllowedModes(_engine.IsAcPower);
         foreach (var mode in allowed)
         {
             var label = mode switch
@@ -338,12 +356,6 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(item);
     }
 
-    private void RefreshTrayIconAndMenu()
-    {
-        RebuildTrayMenu();
-        RefreshTrayIcon(force: true);
-    }
-
     private void RefreshTrayIcon(bool force = false)
     {
         var style = NTheme.TrayStyle;
@@ -374,18 +386,20 @@ public sealed class TrayApplicationContext : ApplicationContext
         string tip = t.CpuTempC > 0
             ? $"{AppIdentity.ProductName} · {profile}\nCPU {t.CpuTempC}°C · GPU {(t.GpuSleepingD3 ? "D3" : $"{t.GpuTempC}°C")}"
             : $"{AppIdentity.ProductName} · {profile}";
-        _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
+        tip = tip.Length > 63 ? tip[..63] : tip;
+        if (!string.Equals(_trayIcon.Text, tip, StringComparison.Ordinal))
+            _trayIcon.Text = tip;
     }
 
     private void OnTelemetryUpdated(NTelemetrySnapshot snapshot) => RunOnUi(() => RefreshTrayIcon(force: false));
-    private void OnStateChanged() => RunOnUi(RefreshTrayIconAndMenu);
+    private void OnStateChanged() => RunOnUi(() => { RebuildTrayMenu(force: false); RefreshTrayIcon(force: false); });
     private void OnModeOsdRequested(PowerProfile mode, string? sub) => RunOnUi(() => _osd.ShowMode(mode, sub));
     private void OnStatusOsdRequested(string title, string? sub) => RunOnUi(() => _osd.ShowStatus(title, sub));
     private void OnToggleMainPopupRequested() => RunOnUi(ToggleMainPopup);
     private void OnToggleOverlayRequested(bool enabled) => RunOnUi(() => SetOverlayVisible(enabled));
     private void OnKeepAwakeRequested(bool disp, bool sys) => RunOnUi(() => KeepAwake.Apply(disp, sys));
-    private void OnAppearanceChanged() => RunOnUi(RefreshTrayIconAndMenu);
-    private void OnLanguageChanged() => RunOnUi(RebuildTrayMenu);
+    private void OnAppearanceChanged() => RunOnUi(() => { RefreshTrayIcon(force: true); RebuildTrayMenu(force: false); });
+    private void OnLanguageChanged() => RunOnUi(() => { RebuildTrayMenu(force: true); RefreshTrayIcon(force: false); });
 
     private void RunOnUi(Action action)
     {
@@ -472,6 +486,57 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);
+
+    private readonly struct TrayMenuSignature : IEquatable<TrayMenuSignature>
+    {
+        public PowerProfile Profile { get; }
+        public bool IsAcPower { get; }
+        public PowerProfile[] AllowedModes { get; }
+        public bool OverlayEnabled { get; }
+        public bool KeepAwakeEnabled { get; }
+        public string Language { get; }
+
+        public TrayMenuSignature(
+            PowerProfile profile,
+            bool isAcPower,
+            IReadOnlyList<PowerProfile> allowedModes,
+            bool overlayEnabled,
+            bool keepAwakeEnabled,
+            string language)
+        {
+            Profile = profile;
+            IsAcPower = isAcPower;
+            AllowedModes = allowedModes is PowerProfile[] arr ? (PowerProfile[])arr.Clone() : allowedModes.ToArray();
+            OverlayEnabled = overlayEnabled;
+            KeepAwakeEnabled = keepAwakeEnabled;
+            Language = language;
+        }
+
+        public bool Equals(TrayMenuSignature other) =>
+            Profile == other.Profile &&
+            IsAcPower == other.IsAcPower &&
+            OverlayEnabled == other.OverlayEnabled &&
+            KeepAwakeEnabled == other.KeepAwakeEnabled &&
+            string.Equals(Language, other.Language, StringComparison.OrdinalIgnoreCase) &&
+            AllowedModes.AsSpan().SequenceEqual(other.AllowedModes);
+
+        public override bool Equals(object? obj) => obj is TrayMenuSignature other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hc = new HashCode();
+            hc.Add(Profile);
+            hc.Add(IsAcPower);
+            hc.Add(OverlayEnabled);
+            hc.Add(KeepAwakeEnabled);
+            hc.Add(Language, StringComparer.OrdinalIgnoreCase);
+            foreach (var mode in AllowedModes) hc.Add(mode);
+            return hc.ToHashCode();
+        }
+
+        public static bool operator ==(TrayMenuSignature left, TrayMenuSignature right) => left.Equals(right);
+        public static bool operator !=(TrayMenuSignature left, TrayMenuSignature right) => !left.Equals(right);
+    }
 
     private sealed class NMenuRenderer : ToolStripProfessionalRenderer
     {

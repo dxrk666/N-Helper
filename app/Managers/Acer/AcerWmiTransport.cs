@@ -26,6 +26,7 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
     private ManagementObjectSearcher? _actionSearcher;
     private ManagementObjectCollection? _actionCollection;
     private ManagementObject? _action;
+    private bool _actionUnavailable;
 
     private bool? _hardwareSupported;
     private readonly HashSet<string> _actionStatusLogged = new(StringComparer.Ordinal);
@@ -690,12 +691,23 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
     private ManagementObject? GetActionLocked()
     {
         if (_action != null) return _action;
+        if (_actionUnavailable) return null;
 
-        _action = AcquireWmiInstance(
-            AcerWmiProtocol.ActionClass,
-            out _actionSearcher,
-            out _actionCollection);
-        return _action;
+        try
+        {
+            _action = AcquireWmiInstance(
+                AcerWmiProtocol.ActionClass,
+                out _actionSearcher,
+                out _actionCollection);
+            if (_action == null)
+                _actionUnavailable = true;
+            return _action;
+        }
+        catch (ManagementException ex) when (ex.ErrorCode is ManagementStatus.InvalidClass or ManagementStatus.NotFound or ManagementStatus.InvalidNamespace)
+        {
+            _actionUnavailable = true;
+            return null;
+        }
     }
 
     private static ManagementObject? AcquireWmiInstance(
@@ -770,5 +782,6 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
         _action = null;
         _actionCollection = null;
         _actionSearcher = null;
+        _actionUnavailable = false;
     }
 }

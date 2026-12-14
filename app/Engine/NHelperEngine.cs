@@ -519,7 +519,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
-    public async Task SetPowerModeAsync(PowerProfile requested, bool showOsd = true, string trigger = "user")
+    public Task SetPowerModeAsync(PowerProfile requested, bool showOsd = true, string trigger = "user") =>
+        SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true);
+
+    private async Task SetPowerModeCoreAsync(PowerProfile requested, bool showOsd, string trigger, bool notifyStateChanged)
     {
         if (_previewMode)
         {
@@ -529,7 +532,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 : (previewAllowed.Contains(PowerProfile.Balanced) ? PowerProfile.Balanced : PowerProfile.Quiet);
             CurrentProfile = previewClamped;
             if (!HasNvidiaGpu) WhisperModeEnabled = false;
-            StateChanged?.Invoke();
+            if (notifyStateChanged) StateChanged?.Invoke();
             if (showOsd) ModeOsdRequested?.Invoke(previewClamped, null);
             return;
         }
@@ -597,7 +600,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
 
         SchedulePostModeLighting(clamped);
-        StateChanged?.Invoke();
+        if (notifyStateChanged) StateChanged?.Invoke();
         if (showOsd && OsdToastsEnabled)
             ModeOsdRequested?.Invoke(clamped, null);
     }
@@ -616,7 +619,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         await SetPowerModeAsync(next, showOsd: true, trigger: "cycle").ConfigureAwait(false);
     }
 
-    public async Task SetFanModeAsync(AppFanMode mode)
+    public Task SetFanModeAsync(AppFanMode mode) =>
+        SetFanModeCoreAsync(mode, notifyStateChanged: true);
+
+    private async Task SetFanModeCoreAsync(AppFanMode mode, bool notifyStateChanged)
     {
         CurrentFanMode = mode;
         SettingsManager.Save(FanModeKey, (int)mode);
@@ -628,7 +634,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             _antiThrottleOverridingAuto = false;
             _antiThrottle.Reset();
         }
-        if (_previewMode) { StateChanged?.Invoke(); return; }
+        if (_previewMode)
+        {
+            if (notifyStateChanged) StateChanged?.Invoke();
+            return;
+        }
 
         try
         {
@@ -662,7 +672,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             _powerGate.Release();
         }
 
-        StateChanged?.Invoke();
+        if (notifyStateChanged) StateChanged?.Invoke();
     }
 
     public void SetFanRampPreset(string preset)
@@ -727,7 +737,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         if (activateCustom)
         {
-            await SetFanModeAsync(AppFanMode.Custom).ConfigureAwait(false);
+            await SetFanModeCoreAsync(AppFanMode.Custom, notifyStateChanged: true).ConfigureAwait(false);
+            return;
         }
         else if (CurrentFanMode == AppFanMode.Custom && profile == CurrentProfile && !_previewMode)
         {
@@ -945,10 +956,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         return Task.Run(() => CpuPowerCap.Reset(profile));
     }
 
-    public async Task SetDtsPresetAsync(string presetKey)
+    public Task SetDtsPresetAsync(string presetKey) =>
+        SetDtsPresetCoreAsync(presetKey, notifyStateChanged: true);
+
+    private async Task SetDtsPresetCoreAsync(string presetKey, bool notifyStateChanged)
     {
         CurrentDtsPreset = presetKey;
-        if (_previewMode) { StateChanged?.Invoke(); return; }
+        if (_previewMode)
+        {
+            if (notifyStateChanged) StateChanged?.Invoke();
+            return;
+        }
 
         await Task.Run(() =>
         {
@@ -957,7 +975,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             else Logger.Warn($"Engine: DTS preset '{presetKey}' failed: {msg}");
         }).ConfigureAwait(false);
 
-        StateChanged?.Invoke();
+        if (notifyStateChanged) StateChanged?.Invoke();
     }
 
     public async Task SetBatteryLimit80Async(bool enable)
@@ -1012,6 +1030,13 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         StateChanged?.Invoke();
     }
 
+    public void RefreshOverlay()
+    {
+        if (!OverlayEnabled) return;
+        ToggleOverlayRequested?.Invoke(false);
+        ToggleOverlayRequested?.Invoke(true);
+    }
+
     public void SetKeepAwake(bool enabled)
     {
         KeepAwakeEnabled = enabled;
@@ -1020,16 +1045,51 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         StateChanged?.Invoke();
     }
 
+    internal static int NormalizeUsbChargingFloor(int floorPct)
+    {
+        int nearest = AcerWmiProtocol.UsbChargingFloors[0];
+        int bestDist = Math.Abs(floorPct - nearest);
+        for (int i = 1; i < AcerWmiProtocol.UsbChargingFloors.Length; i++)
+        {
+            int candidate = AcerWmiProtocol.UsbChargingFloors[i];
+            int dist = Math.Abs(floorPct - candidate);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                nearest = candidate;
+            }
+        }
+        return nearest;
+    }
+
     public bool SetUsbCharging(bool enabled, int floorPct)
     {
-        int clampedFloor = Math.Clamp(floorPct, 10, 50);
-        UsbChargingEnabled = enabled;
-        UsbChargingFloor = clampedFloor;
-        if (_previewMode) { StateChanged?.Invoke(); return true; }
+        int normalizedFloor = NormalizeUsbChargingFloor(floorPct);
+        bool prevEnabled = UsbChargingEnabled;
+        int prevFloor = UsbChargingFloor;
 
-        bool ok = AcerWmiManager.SetUsbCharging(enabled, clampedFloor);
-        StateChanged?.Invoke();
-        return ok;
+        if (_previewMode)
+        {
+            UsbChargingEnabled = enabled;
+            UsbChargingFloor = normalizedFloor;
+            if (prevEnabled != enabled || prevFloor != normalizedFloor)
+                StateChanged?.Invoke();
+            return true;
+        }
+
+        bool ok = AcerWmiManager.SetUsbCharging(enabled, normalizedFloor);
+        if (!ok)
+        {
+            UsbChargingEnabled = prevEnabled;
+            UsbChargingFloor = prevFloor;
+            return false;
+        }
+
+        UsbChargingEnabled = enabled;
+        UsbChargingFloor = normalizedFloor;
+        if (prevEnabled != enabled || prevFloor != normalizedFloor)
+            StateChanged?.Invoke();
+        return true;
     }
 
     public void EnforceMicPins() => _inputEvents.EnforceMicPins();
@@ -1094,10 +1154,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
 
         if (scene.SetProfile)
-            await SetPowerModeAsync(scene.Profile, showOsd: false, trigger: $"scene:{scene.Name}").ConfigureAwait(false);
+            await SetPowerModeCoreAsync(scene.Profile, showOsd: false, trigger: $"scene:{scene.Name}", notifyStateChanged: false).ConfigureAwait(false);
 
         if (scene.SetFan && scene.Fan != AppFanMode.Leave)
-            await SetFanModeAsync(scene.Fan).ConfigureAwait(false);
+            await SetFanModeCoreAsync(scene.Fan, notifyStateChanged: false).ConfigureAwait(false);
 
         if (scene.SetCpu && scene.CpuBoost >= 0)
             await CpuPowerManager.ApplyBoostModeAsync(IsAcPower, scene.CpuBoost).ConfigureAwait(false);
@@ -1121,7 +1181,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
 
         if (scene.SetAudio && !string.IsNullOrWhiteSpace(scene.Audio))
-            await SetDtsPresetAsync(scene.Audio).ConfigureAwait(false);
+            await SetDtsPresetCoreAsync(scene.Audio, notifyStateChanged: false).ConfigureAwait(false);
 
         StateChanged?.Invoke();
         if (OsdToastsEnabled)

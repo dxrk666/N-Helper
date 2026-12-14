@@ -39,9 +39,22 @@ public sealed class MainPopupForm : NForm
     private readonly ToolTip _toolTip = new();
 
     private IReadOnlyList<PowerProfile> _displayedModes = Array.Empty<PowerProfile>();
+    private PopupLayoutState? _lastDynamicLayout;
     private int _lowRefreshHz = 60;
     private int _highRefreshHz = 165;
     private bool _hasMultiRefresh = true;
+
+    private readonly record struct PopupLayoutState(
+        bool ShowGpu,
+        int GpuLayoutVariant,
+        bool ShowScreen,
+        bool HasMultiRefresh,
+        bool ShowOverdrive,
+        bool ShowDts,
+        bool ShowCoolBoost,
+        bool ShowCalibrate,
+        int LogicalWidth,
+        int Pad);
 
     public DateTime LastHiddenUtc { get; private set; } = DateTime.MinValue;
 
@@ -174,9 +187,11 @@ public sealed class MainPopupForm : NForm
         var screen = Screen.FromPoint(Cursor.Position);
         var wa = screen.WorkingArea;
         int margin = S(10);
-        Location = new Point(
+        var target = new Point(
             Math.Max(wa.Left + margin, wa.Right - Width - margin),
             Math.Max(wa.Top + margin, wa.Bottom - Height - margin));
+        if (Location != target)
+            Location = target;
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -235,7 +250,7 @@ public sealed class MainPopupForm : NForm
         int cw = w - pad * 2;
 
         // --- Header Strip ---
-        _headerPanel = new Panel { Location = new Point(pad, S(10)), Size = new Size(cw, S(30)), BackColor = Color.Transparent };
+        _headerPanel = new NBufferedPanel { Location = new Point(pad, S(10)), Size = new Size(cw, S(30)), BackColor = Color.Transparent };
         _headerPanel.Paint += OnPaintHeader;
         _btnPin = new NTileButton
         {
@@ -257,7 +272,7 @@ public sealed class MainPopupForm : NForm
         _hdrPerf = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Performance };
         _secPerf.Controls.Add(_hdrPerf);
 
-        _tblModes = new TableLayoutPanel
+        _tblModes = new NBufferedTableLayoutPanel
         {
             Location = new Point(0, S(24)),
             Size = new Size(cw, S(64)),
@@ -284,7 +299,7 @@ public sealed class MainPopupForm : NForm
         _hdrGpu = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Gpu };
         _secGpu.Controls.Add(_hdrGpu);
 
-        _tblGpu = new TableLayoutPanel
+        _tblGpu = new NBufferedTableLayoutPanel
         {
             Location = new Point(0, S(24)),
             Size = new Size(cw, S(54)),
@@ -317,7 +332,7 @@ public sealed class MainPopupForm : NForm
         _hdrScreen = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Screen };
         _secScreen.Controls.Add(_hdrScreen);
 
-        _tblScreen = new TableLayoutPanel
+        _tblScreen = new NBufferedTableLayoutPanel
         {
             Location = new Point(0, S(24)),
             Size = new Size(cw, S(38)),
@@ -512,7 +527,7 @@ public sealed class MainPopupForm : NForm
         _hdrBattery = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Battery };
         _secBattery.Controls.Add(_hdrBattery);
 
-        _batteryCard = new Panel
+        _batteryCard = new NBufferedPanel
         {
             Location = new Point(0, S(24)),
             Size = new Size(cw, S(42)),
@@ -559,7 +574,7 @@ public sealed class MainPopupForm : NForm
 
         // --- Section 6: Divider + Status + Footer ---
         _secFooter = MakeSectionPanel(pad, cw, S(86));
-        _divider = new Panel { Location = new Point(0, 0), Size = new Size(cw, 1) };
+        _divider = new NBufferedPanel { Location = new Point(0, 0), Size = new Size(cw, 1) };
         _secFooter.Controls.Add(_divider);
 
         int fy = S(9);
@@ -661,7 +676,7 @@ public sealed class MainPopupForm : NForm
         RebuildDynamicSections();
     }
 
-    private static Panel MakeSectionPanel(int x, int w, int h) => new()
+    private static Panel MakeSectionPanel(int x, int w, int h) => new NBufferedPanel
     {
         Location = new Point(x, 0),
         Size = new Size(w, h),
@@ -690,19 +705,42 @@ public sealed class MainPopupForm : NForm
         return btn;
     }
 
-    private static void SetGridRow(TableLayoutPanel tbl, params Control[] controls)
+    internal static bool GridRowMatches(TableLayoutPanel tbl, IReadOnlyList<Control> desired)
     {
-        tbl.SuspendLayout();
-        tbl.Controls.Clear();
-        tbl.ColumnStyles.Clear();
-        tbl.ColumnCount = Math.Max(1, controls.Length);
-        float pct = 100f / tbl.ColumnCount;
-        for (int i = 0; i < controls.Length; i++)
+        if (tbl.Controls.Count != desired.Count) return false;
+        if (tbl.ColumnCount != Math.Max(1, desired.Count)) return false;
+        if (tbl.ColumnStyles.Count != desired.Count) return false;
+        for (int i = 0; i < desired.Count; i++)
         {
-            tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, pct));
-            tbl.Controls.Add(controls[i], i, 0);
+            if (!ReferenceEquals(tbl.GetControlFromPosition(i, 0), desired[i]))
+                return false;
         }
-        tbl.ResumeLayout();
+        return true;
+    }
+
+    internal static bool SetGridRow(TableLayoutPanel tbl, params Control[] controls)
+    {
+        if (GridRowMatches(tbl, controls))
+            return false;
+
+        tbl.SuspendLayout();
+        try
+        {
+            tbl.Controls.Clear();
+            tbl.ColumnStyles.Clear();
+            tbl.ColumnCount = Math.Max(1, controls.Length);
+            float pct = 100f / tbl.ColumnCount;
+            for (int i = 0; i < controls.Length; i++)
+            {
+                tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, pct));
+                tbl.Controls.Add(controls[i], i, 0);
+            }
+        }
+        finally
+        {
+            tbl.ResumeLayout(true);
+        }
+        return true;
     }
 
     private void RebuildModeGrid(bool isAc)
@@ -733,99 +771,180 @@ public sealed class MainPopupForm : NForm
         int pad = S(14);
         int cw = w - pad * 2;
 
-        // GPU section visibility & tiles
         bool showGpu = _engine.HasNvidiaGpu || _engine.GpuMuxSupported;
-        _secGpu.Visible = showGpu;
-        if (showGpu)
-        {
-            if (_engine.GpuMuxSupported)
-                SetGridRow(_tblGpu, _btnGpuHybrid, _btnGpuDiscrete, _btnWhisper);
-            else if (_engine.IsAdvancedOptimus)
-                SetGridRow(_tblGpu, _btnGpuOptimus, _btnWhisper);
-            else
-                SetGridRow(_tblGpu, _btnWhisper);
-        }
+        int gpuVariant = !showGpu
+            ? 0
+            : _engine.GpuMuxSupported
+                ? 1
+                : _engine.IsAdvancedOptimus
+                    ? 2
+                    : 3;
 
-        // Screen section visibility & tiles
-        bool showScreen = _hasMultiRefresh || _engine.LcdOverdriveSupported;
-        _secScreen.Visible = showScreen;
-        if (showScreen)
+        Control[] gpuTiles = !showGpu
+            ? Array.Empty<Control>()
+            : gpuVariant switch
+            {
+                1 => new Control[] { _btnGpuHybrid, _btnGpuDiscrete, _btnWhisper },
+                2 => new Control[] { _btnGpuOptimus, _btnWhisper },
+                _ => new Control[] { _btnWhisper }
+            };
+
+        bool showOverdrive = _engine.LcdOverdriveSupported;
+        bool showScreen = _hasMultiRefresh || showOverdrive;
+        Control[] screenTiles;
+        if (!showScreen)
         {
-            var screenTiles = new List<Control>();
+            screenTiles = Array.Empty<Control>();
+        }
+        else
+        {
+            var tiles = new List<Control>(4);
             if (_hasMultiRefresh)
             {
-                screenTiles.Add(_btnScreenAuto);
-                screenTiles.Add(_btnScreenLow);
-                screenTiles.Add(_btnScreenHigh);
+                tiles.Add(_btnScreenAuto);
+                tiles.Add(_btnScreenLow);
+                tiles.Add(_btnScreenHigh);
             }
-            if (_engine.LcdOverdriveSupported)
-                screenTiles.Add(_btnOverdrive);
-            SetGridRow(_tblScreen, screenTiles.ToArray());
+            if (showOverdrive)
+                tiles.Add(_btnOverdrive);
+            screenTiles = tiles.ToArray();
         }
 
-        // Keyboard & Audio Row B (DTS + CoolBoost)
         bool showDts = _engine.DtsAvailable;
         bool showCb = _engine.CoolBoostSupported;
-        int rowBY = S(59);
+        bool showCal = _engine.CalibrationSupported;
 
-        _lblDts.Visible = showDts;
-        _cmbDts.Visible = showDts;
-        _btnCoolBoost.Visible = showCb;
+        var next = new PopupLayoutState(
+            ShowGpu: showGpu,
+            GpuLayoutVariant: gpuVariant,
+            ShowScreen: showScreen,
+            HasMultiRefresh: _hasMultiRefresh,
+            ShowOverdrive: showOverdrive,
+            ShowDts: showDts,
+            ShowCoolBoost: showCb,
+            ShowCalibrate: showCal,
+            LogicalWidth: w,
+            Pad: pad);
 
-        if (showDts && showCb)
+        if (_lastDynamicLayout == next &&
+            (!showGpu || GridRowMatches(_tblGpu, gpuTiles)) &&
+            (!showScreen || GridRowMatches(_tblScreen, screenTiles)))
         {
-            int cbW = S(104);
-            _cmbDts.Bounds = new Rectangle(S(80), rowBY, cw - S(80) - cbW - S(6), S(28));
-            _btnCoolBoost.Bounds = new Rectangle(cw - cbW, rowBY, cbW, S(28));
-            _secKbdAudio.Height = S(94);
-        }
-        else if (showDts)
-        {
-            _cmbDts.Bounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
-            _secKbdAudio.Height = S(94);
-        }
-        else if (showCb)
-        {
-            _btnCoolBoost.Bounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
-            _secKbdAudio.Height = S(94);
-        }
-        else
-        {
-            _secKbdAudio.Height = S(58);
+            return;
         }
 
-        // Battery card calibrate button visibility
-        _btnCalibrate.Visible = _engine.CalibrationSupported;
-        if (_engine.CalibrationSupported)
+        SuspendLayout();
+        try
         {
-            _lblBatLimit.Width = S(195);
-            _tglBat80.Left = S(212);
-        }
-        else
-        {
-            _lblBatLimit.Width = cw - S(70);
-            _tglBat80.Left = cw - S(52);
-        }
+            // GPU section visibility & tiles
+            _secGpu.Visible = showGpu;
+            if (showGpu)
+                SetGridRow(_tblGpu, gpuTiles);
 
-        // Stack visible sections cleanly with zero gaps (use explicit booleans because Control.Visible is false before Form.Show())
-        int y = S(46);
-        (Panel Panel, bool Show)[] sections =
-        {
-            (_secPerf, true),
-            (_secGpu, showGpu),
-            (_secScreen, showScreen),
-            (_secKbdAudio, true),
-            (_secBattery, true),
-            (_secFooter, true)
-        };
-        foreach (var (sec, show) in sections)
-        {
-            if (!show) continue;
-            sec.Location = new Point(pad, y);
-            y += sec.Height + S(4);
-        }
+            // Screen section visibility & tiles
+            _secScreen.Visible = showScreen;
+            if (showScreen)
+                SetGridRow(_tblScreen, screenTiles);
 
-        ClientSize = new Size(w, y + S(4));
+            // Keyboard & Audio Row B (DTS + CoolBoost)
+            int rowBY = S(59);
+            _secKbdAudio.SuspendLayout();
+            try
+            {
+                _lblDts.Visible = showDts;
+                _cmbDts.Visible = showDts;
+                _btnCoolBoost.Visible = showCb;
+
+                if (showDts && showCb)
+                {
+                    int cbW = S(104);
+                    var dtsBounds = new Rectangle(S(80), rowBY, cw - S(80) - cbW - S(6), S(28));
+                    var cbBounds = new Rectangle(cw - cbW, rowBY, cbW, S(28));
+                    if (_cmbDts.Bounds != dtsBounds) _cmbDts.Bounds = dtsBounds;
+                    if (_btnCoolBoost.Bounds != cbBounds) _btnCoolBoost.Bounds = cbBounds;
+                    int h = S(94);
+                    if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
+                }
+                else if (showDts)
+                {
+                    var dtsBounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
+                    if (_cmbDts.Bounds != dtsBounds) _cmbDts.Bounds = dtsBounds;
+                    int h = S(94);
+                    if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
+                }
+                else if (showCb)
+                {
+                    var cbBounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
+                    if (_btnCoolBoost.Bounds != cbBounds) _btnCoolBoost.Bounds = cbBounds;
+                    int h = S(94);
+                    if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
+                }
+                else
+                {
+                    int h = S(58);
+                    if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
+                }
+            }
+            finally
+            {
+                _secKbdAudio.ResumeLayout(true);
+            }
+
+            // Battery card calibrate button visibility
+            _batteryCard.SuspendLayout();
+            try
+            {
+                _btnCalibrate.Visible = showCal;
+                if (showCal)
+                {
+                    int lblW = S(195);
+                    int tglL = S(212);
+                    if (_lblBatLimit.Width != lblW) _lblBatLimit.Width = lblW;
+                    if (_tglBat80.Left != tglL) _tglBat80.Left = tglL;
+                }
+                else
+                {
+                    int lblW = cw - S(70);
+                    int tglL = cw - S(52);
+                    if (_lblBatLimit.Width != lblW) _lblBatLimit.Width = lblW;
+                    if (_tglBat80.Left != tglL) _tglBat80.Left = tglL;
+                }
+            }
+            finally
+            {
+                _batteryCard.ResumeLayout(true);
+            }
+
+            // Stack visible sections cleanly with zero gaps (use explicit booleans because Control.Visible is false before Form.Show())
+            int y = S(46);
+            (Panel Panel, bool Show)[] sections =
+            {
+                (_secPerf, true),
+                (_secGpu, showGpu),
+                (_secScreen, showScreen),
+                (_secKbdAudio, true),
+                (_secBattery, true),
+                (_secFooter, true)
+            };
+            foreach (var (sec, show) in sections)
+            {
+                if (!show) continue;
+                var targetLoc = new Point(pad, y);
+                if (sec.Location != targetLoc)
+                    sec.Location = targetLoc;
+                y += sec.Height + S(4);
+            }
+
+            var targetSize = new Size(w, y + S(4));
+            if (ClientSize != targetSize)
+                ClientSize = targetSize;
+
+            _lastDynamicLayout = next;
+        }
+        finally
+        {
+            ResumeLayout(true);
+        }
     }
 
     private void OnPaintHeader(object? sender, PaintEventArgs e)
@@ -951,12 +1070,14 @@ public sealed class MainPopupForm : NForm
         _btnPin.IconKind = _pinned ? NIconKind.PinFilled : NIconKind.Pin;
     }
 
-    public void RefreshFromEngine()
+    public void RefreshFromEngine() => RefreshFromEngine(refreshStartup: false);
+
+    public void RefreshFromEngine(bool refreshStartup)
     {
         if (IsDisposed) return;
         if (InvokeRequired)
         {
-            try { BeginInvoke(new Action(RefreshFromEngine)); } catch { }
+            try { BeginInvoke(new Action(() => RefreshFromEngine(refreshStartup))); } catch { }
             return;
         }
 
@@ -1051,11 +1172,11 @@ public sealed class MainPopupForm : NForm
             {
                 if (_cachedStartupChecked.HasValue)
                     _chkStartup.Checked = _cachedStartupChecked.Value;
-                RefreshStartupCheckedAsync();
+                if (refreshStartup || !_cachedStartupChecked.HasValue)
+                    RefreshStartupCheckedAsync();
             }
 
             UpdateTelemetryLabels(_engine.Telemetry);
-            _headerPanel.Invalidate();
         }
         finally
         {
@@ -1257,7 +1378,8 @@ public sealed class MainPopupForm : NForm
             if (IsDisposed) return;
             if (!ok && !string.IsNullOrWhiteSpace(msg))
                 MessageBox.Show(msg, AppIdentity.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            RefreshFromEngine();
+            if (_engine.IsPreviewMode)
+                RefreshFromEngine();
         }
         catch (Exception ex)
         {

@@ -103,6 +103,7 @@ public static class UiCapture
                 "fans-cpu" => CreateFans(engine, 0),
                 "fans-gpu" => CreateFans(engine, 1),
                 "fans-pawn" => CreateFans(engine, 2),
+                "extra" => CreateExtra(engine, 3),
                 "extra-profiles" => CreateExtra(engine, 0),
                 "extra-keys" => CreateExtra(engine, 1),
                 "extra-overlay" => CreateExtra(engine, 2),

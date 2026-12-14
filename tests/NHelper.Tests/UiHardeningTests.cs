@@ -5,9 +5,11 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using NHelper.Engine;
 using NHelper.Enums;
 using NHelper.Helpers;
@@ -62,6 +64,20 @@ public class UiHardeningTests
     private static void AssertFontDisposed(Font font)
     {
         Assert.Throws<ArgumentException>(() => _ = font.Height);
+    }
+
+    private static bool IsDoubleBuffered(Control control)
+    {
+        var prop = typeof(Control).GetProperty("DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(prop);
+        return Assert.IsType<bool>(prop!.GetValue(control));
+    }
+
+    private static T GetPrivateField<T>(object instance, string fieldName) where T : class
+    {
+        var field = instance.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        return Assert.IsAssignableFrom<T>(field!.GetValue(instance));
     }
 
     private static bool HasSubscriberTarget(Type targetType, object? instance, string eventFieldName, object subscriber)
@@ -316,5 +332,306 @@ public class UiHardeningTests
             osd.Close();
             Assert.False(osd.IsAnimTimerRunning);
         });
+    }
+
+    [Fact]
+    public void MainPopupForm_GridRowMatchesAndSetGridRow_SkipsNoOpAndRebuildsOnChange()
+    {
+        RunOnSta(() =>
+        {
+            using var tbl = new NBufferedTableLayoutPanel { RowCount = 1, ColumnCount = 1 };
+            tbl.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            using var a = new NTileButton { Text = "A" };
+            using var b = new NTileButton { Text = "B" };
+            using var c = new NTileButton { Text = "C" };
+
+            int added = 0;
+            int removed = 0;
+            tbl.ControlAdded += (_, _) => added++;
+            tbl.ControlRemoved += (_, _) => removed++;
+
+            Assert.False(MainPopupForm.GridRowMatches(tbl, new Control[] { a, b }));
+            Assert.True(MainPopupForm.SetGridRow(tbl, a, b));
+            Assert.Equal(2, added);
+            Assert.Equal(0, removed);
+            Assert.Equal(2, tbl.ColumnCount);
+            Assert.Equal(2, tbl.ColumnStyles.Count);
+            Assert.Same(a, tbl.GetControlFromPosition(0, 0));
+            Assert.Same(b, tbl.GetControlFromPosition(1, 0));
+            Assert.True(MainPopupForm.GridRowMatches(tbl, new Control[] { a, b }));
+
+            // Re-applying the exact same row must be a complete no-op.
+            added = 0;
+            removed = 0;
+            Assert.False(MainPopupForm.SetGridRow(tbl, a, b));
+            Assert.Equal(0, added);
+            Assert.Equal(0, removed);
+
+            // Reordering triggers a clean rebuild with updated positions.
+            Assert.False(MainPopupForm.GridRowMatches(tbl, new Control[] { b, a }));
+            Assert.True(MainPopupForm.SetGridRow(tbl, b, a));
+            Assert.Equal(2, removed);
+            Assert.Equal(2, added);
+            Assert.Same(b, tbl.GetControlFromPosition(0, 0));
+            Assert.Same(a, tbl.GetControlFromPosition(1, 0));
+
+            // Adding a third tile rebuilds and updates column count.
+            added = 0;
+            removed = 0;
+            Assert.True(MainPopupForm.SetGridRow(tbl, a, b, c));
+            Assert.Equal(2, removed);
+            Assert.Equal(3, added);
+            Assert.Equal(3, tbl.ColumnCount);
+            Assert.Same(c, tbl.GetControlFromPosition(2, 0));
+
+            // Removing tiles rebuilds back down cleanly.
+            added = 0;
+            removed = 0;
+            Assert.True(MainPopupForm.SetGridRow(tbl, c));
+            Assert.Equal(3, removed);
+            Assert.Equal(1, added);
+            Assert.Equal(1, tbl.ColumnCount);
+            Assert.Same(c, tbl.GetControlFromPosition(0, 0));
+            Assert.False(MainPopupForm.SetGridRow(tbl, c));
+        });
+    }
+
+    [Fact]
+    public void MainPopupForm_RepeatedTogglesAndRefresh_DoNotRebuildGridsOrJitterAndUseBufferedContainers()
+    {
+        using var regGuard = new RegistryValueGuard(
+            NHelperEngine.WhisperModeKey,
+            NHelperEngine.BatteryLimit80Key,
+            TelemetryOverlayForm.VisibleSettingKey);
+
+        RunOnSta(() =>
+        {
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+            using var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false);
+
+            var tblModes = GetPrivateField<TableLayoutPanel>(popup, "_tblModes");
+            var tblGpu = GetPrivateField<TableLayoutPanel>(popup, "_tblGpu");
+            var tblScreen = GetPrivateField<TableLayoutPanel>(popup, "_tblScreen");
+
+            Control[] bufferedContainers =
+            {
+                tblModes,
+                tblGpu,
+                tblScreen,
+                GetPrivateField<Panel>(popup, "_headerPanel"),
+                GetPrivateField<Panel>(popup, "_secPerf"),
+                GetPrivateField<Panel>(popup, "_secGpu"),
+                GetPrivateField<Panel>(popup, "_secScreen"),
+                GetPrivateField<Panel>(popup, "_secKbdAudio"),
+                GetPrivateField<Panel>(popup, "_secBattery"),
+                GetPrivateField<Panel>(popup, "_batteryCard"),
+                GetPrivateField<Panel>(popup, "_secFooter"),
+                GetPrivateField<Panel>(popup, "_divider")
+            };
+            foreach (var container in bufferedContainers)
+                Assert.True(IsDoubleBuffered(container), $"Expected {container.GetType().Name} to be double-buffered.");
+
+            popup.StartPosition = FormStartPosition.Manual;
+            popup.Location = new Point(120, 140);
+            var initialClientSize = popup.ClientSize;
+            var initialLocation = popup.Location;
+
+            int gridMutations = 0;
+            ControlEventHandler onGridMutated = (_, _) => gridMutations++;
+            tblModes.ControlAdded += onGridMutated;
+            tblModes.ControlRemoved += onGridMutated;
+            tblGpu.ControlAdded += onGridMutated;
+            tblGpu.ControlRemoved += onGridMutated;
+            tblScreen.ControlAdded += onGridMutated;
+            tblScreen.ControlRemoved += onGridMutated;
+
+            try
+            {
+                engine.SetPowerModeAsync(PowerProfile.Quiet, showOsd: false).GetAwaiter().GetResult();
+                popup.RefreshFromEngine();
+                engine.SetPowerModeAsync(PowerProfile.Performance, showOsd: false).GetAwaiter().GetResult();
+                popup.RefreshFromEngine();
+                engine.SetPowerModeAsync(PowerProfile.Turbo, showOsd: false).GetAwaiter().GetResult();
+                popup.RefreshFromEngine();
+
+                engine.SetWhisperMode(!engine.WhisperModeEnabled);
+                popup.RefreshFromEngine();
+                engine.SetLcdOverdrive(!engine.LcdOverdriveEnabled);
+                popup.RefreshFromEngine();
+                engine.SetWinKeyLock(!engine.WinKeyLocked, showOsd: false);
+                popup.RefreshFromEngine();
+                engine.SetBatteryLimit80Async(!engine.BatteryLimit80Enabled).GetAwaiter().GetResult();
+                popup.RefreshFromEngine();
+                engine.SetRefreshFixed(60);
+                popup.RefreshFromEngine();
+                engine.SetRefreshAuto();
+                popup.RefreshFromEngine();
+                engine.SetOverlayEnabled(!engine.OverlayEnabled);
+                popup.RefreshFromEngine();
+
+                Assert.Equal(0, gridMutations);
+                Assert.Equal(initialClientSize, popup.ClientSize);
+                Assert.Equal(initialLocation, popup.Location);
+            }
+            finally
+            {
+                tblModes.ControlAdded -= onGridMutated;
+                tblModes.ControlRemoved -= onGridMutated;
+                tblGpu.ControlAdded -= onGridMutated;
+                tblGpu.ControlRemoved -= onGridMutated;
+                tblScreen.ControlAdded -= onGridMutated;
+                tblScreen.ControlRemoved -= onGridMutated;
+            }
+        });
+    }
+
+    [Fact]
+    public void ExtraForm_LoadAllData_DoesNotTriggerUsbWriteOrStateChanged_AndUsesBufferedPanels()
+    {
+        RunOnSta(() =>
+        {
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+            using var extra = new ExtraForm(engine, () => { });
+            using var fans = new FansPowerForm(engine);
+
+            bool initialUsbEnabled = engine.UsbChargingEnabled;
+            int initialUsbFloor = engine.UsbChargingFloor;
+            int stateChangedCount = 0;
+            engine.StateChanged += () => stateChangedCount++;
+
+            extra.LoadAllData();
+            extra.ApplyLocalization();
+            extra.SyncUsbChargingControlsFromEngine();
+            extra.SelectTab(3);
+            extra.SelectTab(3);
+
+            Assert.Equal(0, stateChangedCount);
+            Assert.Equal(initialUsbEnabled, engine.UsbChargingEnabled);
+            Assert.Equal(initialUsbFloor, engine.UsbChargingFloor);
+
+            var pages = GetPrivateField<Panel[]>(extra, "_pages");
+            Assert.Equal(5, pages.Length);
+            foreach (var page in pages)
+                Assert.True(IsDoubleBuffered(page), "Expected ExtraForm page panel to be double-buffered.");
+
+            Panel[] fansPanels =
+            {
+                GetPrivateField<Panel>(fans, "_pnlCpu"),
+                GetPrivateField<Panel>(fans, "_pnlGpu"),
+                GetPrivateField<Panel>(fans, "_pnlPawn"),
+                GetPrivateField<Panel>(fans, "_vertDivider")
+            };
+            foreach (var panel in fansPanels)
+                Assert.True(IsDoubleBuffered(panel), "Expected FansPowerForm container panel to be double-buffered.");
+        });
+    }
+
+    [Fact]
+    public async Task NHelperEngine_SaveAndApplyCurvesAsync_ActivateCustom_RaisesStateChangedOnce()
+    {
+        const string cpuKey = "CpuCurve_Balanced";
+        const string gpuKey = "GpuCurve_Balanced";
+        using var regGuard = new RegistryValueGuard(cpuKey, gpuKey, NHelperEngine.FanModeKey);
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+
+        int stateChangedCount = 0;
+        engine.StateChanged += () => stateChangedCount++;
+
+        var curve = new List<FanPoint> { new(30, 30), new(65, 65), new(100, 100) };
+        await engine.SaveAndApplyCurvesAsync(PowerProfile.Balanced, curve, curve, activateCustom: true);
+
+        Assert.Equal(AppFanMode.Custom, engine.CurrentFanMode);
+        Assert.Equal(1, stateChangedCount);
+
+        stateChangedCount = 0;
+        await engine.SaveAndApplyCurvesAsync(PowerProfile.Balanced, curve, curve, activateCustom: false);
+        Assert.Equal(1, stateChangedCount);
+    }
+
+    [Fact]
+    public void NHelperEngine_UsbFloorNormalizationAndRefreshOverlay_AvoidSpuriousStateChanged()
+    {
+        using var regGuard = new RegistryValueGuard(TelemetryOverlayForm.VisibleSettingKey);
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+
+        Assert.Equal(10, NHelperEngine.NormalizeUsbChargingFloor(0));
+        Assert.Equal(10, NHelperEngine.NormalizeUsbChargingFloor(10));
+        Assert.Equal(10, NHelperEngine.NormalizeUsbChargingFloor(15));
+        Assert.Equal(20, NHelperEngine.NormalizeUsbChargingFloor(20));
+        Assert.Equal(30, NHelperEngine.NormalizeUsbChargingFloor(30));
+        Assert.Equal(30, NHelperEngine.NormalizeUsbChargingFloor(50));
+
+        int stateChanged = 0;
+        var overlayEvents = new List<bool>();
+        engine.StateChanged += () => stateChanged++;
+        engine.ToggleOverlayRequested += v => overlayEvents.Add(v);
+
+        // No-op when USB charging state does not change
+        Assert.True(engine.SetUsbCharging(engine.UsbChargingEnabled, engine.UsbChargingFloor));
+        Assert.Equal(0, stateChanged);
+
+        // Fires once when changing state
+        Assert.True(engine.SetUsbCharging(!engine.UsbChargingEnabled, 30));
+        Assert.Equal(30, engine.UsbChargingFloor);
+        Assert.Equal(1, stateChanged);
+
+        // RefreshOverlay does nothing while OverlayEnabled is false
+        stateChanged = 0;
+        overlayEvents.Clear();
+        engine.RefreshOverlay();
+        Assert.Empty(overlayEvents);
+        Assert.Equal(0, stateChanged);
+
+        // RefreshOverlay re-toggles overlay without raising StateChanged
+        engine.SetOverlayEnabled(true);
+        stateChanged = 0;
+        overlayEvents.Clear();
+        engine.RefreshOverlay();
+        Assert.Equal(new[] { false, true }, overlayEvents);
+        Assert.Equal(0, stateChanged);
+    }
+
+    private sealed class RegistryValueGuard : IDisposable
+    {
+        private readonly bool _accessible;
+        private readonly bool _subKeyExisted;
+        private readonly Dictionary<string, (bool Exists, object? Value, RegistryValueKind Kind)> _saved = new();
+
+        public RegistryValueGuard(params string[] valueNames)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(AppIdentity.RegPath, writable: false);
+                _accessible = true;
+                _subKeyExisted = key != null;
+                foreach (var name in valueNames)
+                {
+                    var val = key?.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    _saved[name] = val != null ? (true, val, key!.GetValueKind(name)) : (false, null, RegistryValueKind.Unknown);
+                }
+            }
+            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException) { _accessible = false; }
+        }
+
+        public void Dispose()
+        {
+            if (!_accessible) return;
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(AppIdentity.RegPath, writable: true);
+                if (key == null) return;
+                foreach (var (name, entry) in _saved)
+                {
+                    if (entry.Exists && entry.Value != null) key.SetValue(name, entry.Value, entry.Kind);
+                    else key.DeleteValue(name, throwOnMissingValue: false);
+                }
+                if (!_subKeyExisted && key.ValueCount == 0 && key.SubKeyCount == 0)
+                {
+                    key.Close();
+                    Registry.CurrentUser.DeleteSubKey(AppIdentity.RegPath, throwOnMissingSubKey: false);
+                }
+            }
+            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException) { }
+        }
     }
 }

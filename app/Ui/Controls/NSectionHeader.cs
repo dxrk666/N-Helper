@@ -34,7 +34,7 @@ public sealed class NSectionHeader : Control, INThemedControl
     public NIconKind IconKind
     {
         get => _icon;
-        set { _icon = value; Invalidate(); }
+        set { if (_icon != value) { _icon = value; Invalidate(); } }
     }
 
     public string Title
@@ -52,13 +52,13 @@ public sealed class NSectionHeader : Control, INThemedControl
     public Color? IconColor
     {
         get => _iconColor;
-        set { _iconColor = value; Invalidate(); }
+        set { if (_iconColor != value) { _iconColor = value; Invalidate(); } }
     }
 
     public Color? RightColor
     {
         get => _rightColor;
-        set { _rightColor = value; Invalidate(); }
+        set { if (_rightColor != value) { _rightColor = value; Invalidate(); } }
     }
 
     public void ApplyTheme(NPalette palette) => Invalidate();

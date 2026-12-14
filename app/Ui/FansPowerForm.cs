@@ -25,7 +25,9 @@ public sealed class FansPowerForm : NForm
     private readonly NHelperEngine _engine;
     private bool _suppressUi;
     private volatile bool _isVisible;
+    private int _activeLeftTab;
     private int _intelCapLoadVersion;
+    private PowerProfile? _lastIntelLoadedProfile;
     private Font? _labelRegularFont;
     private Font? _labelBoldFont;
     private Font? _cpuTelemetryFont;
@@ -163,7 +165,9 @@ public sealed class FansPowerForm : NForm
         int x = anchor.Left - Width - gap;
         if (x < wa.Left + S(8)) x = wa.Left + S(8);
         int y = Math.Clamp(anchor.Bottom - Height, wa.Top + S(8), Math.Max(wa.Top + S(8), wa.Bottom - Height - S(8)));
-        Location = new Point(x, y);
+        var target = new Point(x, y);
+        if (Location != target)
+            Location = target;
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -204,9 +208,9 @@ public sealed class FansPowerForm : NForm
         Controls.Add(_leftTabs);
 
         var leftBounds = new Rectangle(pad, pad + S(42), leftW, h - pad * 2 - S(42));
-        _pnlCpu = new Panel { Bounds = leftBounds, BackColor = Color.Transparent };
-        _pnlGpu = new Panel { Bounds = leftBounds, BackColor = Color.Transparent, Visible = false };
-        _pnlPawn = new Panel { Bounds = leftBounds, BackColor = Color.Transparent, Visible = false };
+        _pnlCpu = new NBufferedPanel { Bounds = leftBounds, BackColor = Color.Transparent };
+        _pnlGpu = new NBufferedPanel { Bounds = leftBounds, BackColor = Color.Transparent, Visible = false };
+        _pnlPawn = new NBufferedPanel { Bounds = leftBounds, BackColor = Color.Transparent, Visible = false };
         Controls.Add(_pnlCpu);
         Controls.Add(_pnlGpu);
         Controls.Add(_pnlPawn);
@@ -216,7 +220,7 @@ public sealed class FansPowerForm : NForm
         BuildPawnTab(leftW);
 
         // --- Vertical Divider ---
-        _vertDivider = new Panel { Location = new Point(divX, pad), Size = new Size(1, h - pad * 2) };
+        _vertDivider = new NBufferedPanel { Location = new Point(divX, pad), Size = new Size(1, h - pad * 2) };
         Controls.Add(_vertDivider);
 
         // --- Right Column: Fan Curves ---
@@ -598,7 +602,12 @@ public sealed class FansPowerForm : NForm
                 var res = await PawnIoServiceController.ResumeDriverAsync();
                 if (IsDisposed) return;
                 _lblPawnStatus.Text = res.Detail;
-                LoadStateFromEngine();
+                _btnPawnDownload.Visible = res.State == PawnIoDriverState.NotInstalled;
+                if (_engine.IsIntelCpu)
+                {
+                    _lastIntelLoadedProfile = _engine.CurrentProfile;
+                    LoadIntelCapState(_engine.CurrentProfile);
+                }
             }
             catch (Exception ex)
             {
@@ -627,7 +636,12 @@ public sealed class FansPowerForm : NForm
                 var res = await PawnIoServiceController.PauseForAntiCheatAsync();
                 if (IsDisposed) return;
                 _lblPawnStatus.Text = res.Detail;
-                LoadStateFromEngine();
+                _btnPawnDownload.Visible = res.State == PawnIoDriverState.NotInstalled;
+                if (_engine.IsIntelCpu)
+                {
+                    _lastIntelLoadedProfile = _engine.CurrentProfile;
+                    LoadIntelCapState(_engine.CurrentProfile);
+                }
             }
             catch (Exception ex)
             {
@@ -747,9 +761,20 @@ public sealed class FansPowerForm : NForm
 
     private void SwitchLeftTab(int idx)
     {
-        _pnlCpu.Visible = idx == 0;
-        _pnlGpu.Visible = idx == 1;
-        _pnlPawn.Visible = idx == 2;
+        idx = Math.Clamp(idx, 0, 2);
+        if (_activeLeftTab == idx) return;
+        _activeLeftTab = idx;
+        SuspendLayout();
+        try
+        {
+            _pnlCpu.Visible = idx == 0;
+            _pnlGpu.Visible = idx == 1;
+            _pnlPawn.Visible = idx == 2;
+        }
+        finally
+        {
+            ResumeLayout(true);
+        }
     }
 
     private void ApplySmuPresetToSliders(string key)
@@ -790,17 +815,23 @@ public sealed class FansPowerForm : NForm
             if (_engine.IsIntelCpu && _btnResetCpu != null)
             {
                 _btnResetCpu.Enabled = false;
+                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
                 try
                 {
                     var res = await _engine.ResetIntelPowerCapAsync(_engine.CurrentProfile);
                     if (IsDisposed) return;
                     _lblCpuFeedback.Text = res.Message;
                     _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
-                    LoadStateFromEngine();
+                    _lastIntelLoadedProfile = _engine.CurrentProfile;
+                    LoadIntelCapState(_engine.CurrentProfile);
                 }
                 finally
                 {
-                    if (!IsDisposed) _btnResetCpu.Enabled = true;
+                    if (!IsDisposed)
+                    {
+                        _btnResetCpu.Enabled = true;
+                        if (_btnApplyCpu != null) _btnApplyCpu.Enabled = true;
+                    }
                 }
             }
         }
@@ -1024,34 +1055,41 @@ public sealed class FansPowerForm : NForm
         _lblAtTempTitle.Text = Loc.Get("NH_AntiThrottleThresh");
         _lblFanRamp.Text = Loc.Get("NH_FanRampLabel");
 
+        bool prevSuppress = _suppressUi;
         _suppressUi = true;
-        int prevRamp = Math.Max(0, _cmbFanRamp.SelectedIndex);
-        _cmbFanRamp.Items.Clear();
-        _cmbFanRamp.Items.AddRange(new object[]
+        try
         {
-            Loc.Get("Loc_RampOff"),
-            Loc.Get("Loc_RampGentle"),
-            Loc.Get("Loc_RampBalanced"),
-            Loc.Get("Loc_RampFast")
-        });
-        _cmbFanRamp.SelectedIndex = Math.Min(prevRamp, _cmbFanRamp.Items.Count - 1);
-
-        int prevProf = Array.IndexOf(_profileItems, _editingProfile);
-        _cmbCurveProfile.Items.Clear();
-        foreach (var prof in _profileItems)
-        {
-            _cmbCurveProfile.Items.Add(prof switch
+            int prevRamp = Math.Max(0, _cmbFanRamp.SelectedIndex);
+            _cmbFanRamp.Items.Clear();
+            _cmbFanRamp.Items.AddRange(new object[]
             {
-                PowerProfile.Eco => Loc.Get("NH_ModeEco"),
-                PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
-                PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
-                PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
-                PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
-                _ => prof.ToString()
+                Loc.Get("Loc_RampOff"),
+                Loc.Get("Loc_RampGentle"),
+                Loc.Get("Loc_RampBalanced"),
+                Loc.Get("Loc_RampFast")
             });
+            _cmbFanRamp.SelectedIndex = Math.Min(prevRamp, _cmbFanRamp.Items.Count - 1);
+
+            int prevProf = Array.IndexOf(_profileItems, _editingProfile);
+            _cmbCurveProfile.Items.Clear();
+            foreach (var prof in _profileItems)
+            {
+                _cmbCurveProfile.Items.Add(prof switch
+                {
+                    PowerProfile.Eco => Loc.Get("NH_ModeEco"),
+                    PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
+                    PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
+                    PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
+                    PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
+                    _ => prof.ToString()
+                });
+            }
+            _cmbCurveProfile.SelectedIndex = Math.Max(0, prevProf);
         }
-        _cmbCurveProfile.SelectedIndex = Math.Max(0, prevProf);
-        _suppressUi = false;
+        finally
+        {
+            _suppressUi = prevSuppress;
+        }
 
         _hdrCurves.Title = Loc.Get("NH_FanCurvesTitle");
         _btnFanAuto.Text = Loc.Get("NH_FanAuto");
@@ -1098,10 +1136,16 @@ public sealed class FansPowerForm : NForm
         }
     }
 
-    public void LoadStateFromEngine()
+    public void LoadStateFromEngine() => LoadStateFromEngine(forceIntelReload: true);
+
+    private void LoadStateFromEngine(bool forceIntelReload)
     {
         if (IsDisposed) return;
-        if (InvokeRequired) { try { BeginInvoke(new Action(LoadStateFromEngine)); } catch { } return; }
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action(() => LoadStateFromEngine(forceIntelReload))); } catch { }
+            return;
+        }
 
         _suppressUi = true;
         try
@@ -1116,7 +1160,11 @@ public sealed class FansPowerForm : NForm
             }
             else if (_engine.IsIntelCpu && _sldPl1 != null && _sldPl2 != null)
             {
-                LoadIntelCapState(profile);
+                if (forceIntelReload || _lastIntelLoadedProfile != profile)
+                {
+                    _lastIntelLoadedProfile = profile;
+                    LoadIntelCapState(profile);
+                }
             }
 
             if (_cmbEpp.SelectedIndex < 0) _cmbEpp.SelectedIndex = 2;
@@ -1229,6 +1277,8 @@ public sealed class FansPowerForm : NForm
         }
         catch (Exception ex)
         {
+            if (version == _intelCapLoadVersion)
+                _lastIntelLoadedProfile = null;
             Logger.Warn("UI: LoadIntelCapStateHardwareAsync failed.", ex);
         }
     }
@@ -1327,7 +1377,27 @@ public sealed class FansPowerForm : NForm
         catch { }
     }
 
-    private void OnStateChanged() => LoadStateFromEngine();
+    private void OnStateChanged()
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            if (!_isVisible) return;
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed || !Visible) return;
+                    LoadStateFromEngine(forceIntelReload: false);
+                }));
+            }
+            catch { }
+            return;
+        }
+
+        if (!Visible) return;
+        LoadStateFromEngine(forceIntelReload: false);
+    }
 
     private void OnAppearanceOrLangChanged()
     {

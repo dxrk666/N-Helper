@@ -43,7 +43,7 @@ public sealed class NToggle : Control, INThemedControl
     public Color? OnColor
     {
         get => _onColor;
-        set { _onColor = value; Invalidate(); }
+        set { if (_onColor != value) { _onColor = value; Invalidate(); } }
     }
 
     public void ApplyTheme(NPalette palette) => Invalidate();
