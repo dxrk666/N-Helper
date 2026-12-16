@@ -132,6 +132,7 @@ public sealed class ExtraForm : NForm
     private Label _lblUpdatesInfo = null!;
     private NTileButton _btnCheckUpdates = null!;
     private NTileButton _btnOpenGitHub = null!;
+    private NTileButton _btnOpenSponsors = null!;
 
     private static readonly string[] HotkeyKeys =
     {
@@ -914,18 +915,34 @@ public sealed class ExtraForm : NForm
             finally { if (!IsDisposed) _btnCheckUpdates.Enabled = true; }
         };
 
+        int linkStart = half + S(10);
+        int linkAreaW = w - linkStart;
+        int linkGap = S(8);
+        int linkW = (linkAreaW - linkGap) / 2;
+
         _btnOpenGitHub = new NTileButton
         {
-            Location = new Point(half + S(10), y),
-            Size = new Size(w - half - S(10), S(34)),
+            Location = new Point(linkStart, y),
+            Size = new Size(linkW, S(34)),
             TileLayout = NTileLayout.TextOnly,
             Secondary = true,
             CornerRadius = 7
         };
         _btnOpenGitHub.Click += (_, _) => UpdateManager.OpenUrlInBrowser(AppIdentity.GitHubRepoUrl);
 
+        _btnOpenSponsors = new NTileButton
+        {
+            Location = new Point(linkStart + linkW + linkGap, y),
+            Size = new Size(linkAreaW - linkW - linkGap, S(34)),
+            TileLayout = NTileLayout.TextOnly,
+            Secondary = true,
+            CornerRadius = 7
+        };
+        _btnOpenSponsors.Click += (_, _) => UpdateManager.OpenUrlInBrowser(AppIdentity.SponsorsUrl);
+
         p.Controls.Add(_btnCheckUpdates);
         p.Controls.Add(_btnOpenGitHub);
+        p.Controls.Add(_btnOpenSponsors);
     }
 
     private Font GetLabelFont(bool bold) => bold
@@ -1055,6 +1072,7 @@ public sealed class ExtraForm : NForm
             _lblUpdatesInfo.Text = $"{AppIdentity.ProductName} v{AppVersion.Display} · {AppIdentity.GitHubOwner}/{AppIdentity.GitHubRepo} (MIT)";
             _btnCheckUpdates.Text = Loc.Get("NH_CheckUpdates");
             _btnOpenGitHub.Text = Loc.Get("NH_OpenGitHub");
+            _btnOpenSponsors.Text = Loc.Get("NH_OpenSponsors");
         }
         finally
         {

@@ -15,6 +15,7 @@
   <a href="https://github.com/dxrk666/N-Helper/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/dxrk666/N-Helper/build.yml?style=flat-square&label=CI%20Build" alt="Статус сборки" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="Лицензия MIT" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Windows 10/11 x64" />
+  <a href="https://github.com/sponsors/dxrk666"><img src="https://img.shields.io/badge/GitHub-Sponsors-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
 </p>
 
 <p align="center">
@@ -140,6 +141,12 @@ dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:P
 > - **Прямой доступ к оборудованию:** утилита напрямую взаимодействует с Acer WMI/EC, AMD SMU, лимитами питания Intel, NVIDIA NVAPI/NVML, PawnIO, настройками BIOS и EFI boot logo.
 > - **Риски стабильности и BitLocker:** некорректные изменения лимитов питания, охлаждения, вентиляторов или параметров BIOS могут вызвать сбои оборудования или запрос ключа восстановления BitLocker.
 > - **Без гарантий:** ПО предоставляется «как есть» (as is), без каких-либо гарантий — используйте на свой страх и риск.
+
+---
+
+## Поддержка проекта
+
+N-Helper остаётся бесплатным и open-source под лицензией MIT. Если хотите поддержать развитие проекта — в том числе покупку Windows code-signing сертификата, чтобы убрать предупреждение SmartScreen — это можно сделать через [GitHub Sponsors](https://github.com/sponsors/dxrk666).
 
 ---
 

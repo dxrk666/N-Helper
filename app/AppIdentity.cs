@@ -11,6 +11,7 @@ public static class AppIdentity
     public const string GitHubRepo = "N-Helper";
     public const string GitHubRepoUrl = "https://github.com/dxrk666/N-Helper";
     public const string ReleasesUrl = "https://github.com/dxrk666/N-Helper/releases";
+    public const string SponsorsUrl = "https://github.com/sponsors/dxrk666";
     public const string LatestReleaseApiUrl = "https://api.github.com/repos/dxrk666/N-Helper/releases/latest";
     public const string PawnIoUrl = "https://pawnio.eu/";
     public const string DotNetRuntimeUrl = "https://dotnet.microsoft.com/en-us/download/dotnet/10.0";

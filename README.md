@@ -15,6 +15,7 @@
   <a href="https://github.com/dxrk666/N-Helper/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/dxrk666/N-Helper/build.yml?style=flat-square&label=CI%20Build" alt="Build Status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Windows 10/11 x64" />
+  <a href="https://github.com/sponsors/dxrk666"><img src="https://img.shields.io/badge/GitHub-Sponsors-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
 </p>
 
 <p align="center">
@@ -142,6 +143,12 @@ dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:P
 > - **Low-level hardware access:** This tool interacts directly with Acer WMI/EC, AMD SMU, Intel power limits, NVIDIA NVAPI/NVML, PawnIO, BIOS settings, and EFI boot logo.
 > - **Stability & BitLocker risk:** Incorrect power, thermal, fan, or BIOS changes can cause instability, hardware issues, or trigger BitLocker recovery.
 > - **No warranty:** Provided "as is", without warranty of any kind — use at your own risk.
+
+---
+
+## Support
+
+N-Helper is and will remain free and open-source under the MIT license. If you want to support ongoing development — including funding a Windows code-signing certificate to remove SmartScreen warnings — you can sponsor the project via [GitHub Sponsors](https://github.com/sponsors/dxrk666).
 
 ---
 

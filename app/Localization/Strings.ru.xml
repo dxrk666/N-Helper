@@ -660,6 +660,7 @@
     <sys:String x:Key="NH_UpdatesHeader">Обновления и проект</sys:String>
     <sys:String x:Key="NH_CheckUpdates">Проверить обновления</sys:String>
     <sys:String x:Key="NH_OpenGitHub">GitHub</sys:String>
+    <sys:String x:Key="NH_OpenSponsors">Поддержать</sys:String>
     <sys:String x:Key="NH_VersionCheckTooltip">Нажмите, чтобы проверить обновления на GitHub</sys:String>
     <sys:String x:Key="NH_UpdateAvailablePrompt">Доступна новая версия N-Helper v{0} (у вас установлена v{1}).&#10;&#10;Открыть страницу релиза на GitHub в браузере?</sys:String>
     <sys:String x:Key="NH_UpdateUpToDate">У вас установлена актуальная версия N-Helper v{0}.</sys:String>

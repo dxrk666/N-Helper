@@ -660,6 +660,7 @@
     <sys:String x:Key="NH_UpdatesHeader">Updates &amp; Project</sys:String>
     <sys:String x:Key="NH_CheckUpdates">Check for Updates</sys:String>
     <sys:String x:Key="NH_OpenGitHub">GitHub</sys:String>
+    <sys:String x:Key="NH_OpenSponsors">Sponsor</sys:String>
     <sys:String x:Key="NH_VersionCheckTooltip">Click to check for updates on GitHub</sys:String>
     <sys:String x:Key="NH_UpdateAvailablePrompt">A new version N-Helper v{0} is available (currently running v{1}).&#10;&#10;Open the GitHub Releases page in your browser?</sys:String>
     <sys:String x:Key="NH_UpdateUpToDate">You are running the latest version of N-Helper (v{0}).</sys:String>
