@@ -93,6 +93,11 @@ N-Helper определяет реальные интерфейсы ноутбу
 - **Acer Predator Helios / Neo / Triton** (`PH315-*`, `PH16-*`, `PHN16-*`, `PT*`)
 - **Процессоры:** AMD Ryzen Mobile (4000–8000 / Ryzen AI) и Intel Core Mobile (10–14 Gen / Core Ultra)
 
+### Проверенные модели
+
+- **Acer Nitro V 16** (`ANV16-41` — AMD Ryzen 7 8845HS, RTX 4050) — основная тестовая машина, полная поддержка
+- **Acer Nitro V 15** (`ANV15-51` — Intel Core i5-13420H, RTX 3050)
+
 > Если на вашей модели какая-то функция работает иначе — создайте [Model Support Issue](https://github.com/dxrk666/N-Helper/issues/new?template=model_support.yml) и приложите `NHelper-Diagnostics-*.zip` из **Дополнительно → Система → Диагностика** (серийные номера, имена пользователей и UUID автоматически вырезаются).
 
 ---

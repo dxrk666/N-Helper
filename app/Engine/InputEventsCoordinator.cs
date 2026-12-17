@@ -30,16 +30,18 @@ internal interface IInputEventsHost
 
 internal sealed class InputEventsCoordinator : IDisposable
 {
+    internal const long NitroKeyDebounceMs = 350;
+    internal const long ModeKeyDebounceMs = 400;
+
     private readonly IInputEventsHost _host;
     private readonly CancellationToken _stopToken;
-    private readonly object _nitroKeyGate = new();
-    private readonly object _modeKeyGate = new();
+    private readonly KeyEventDebouncer _nitroKeyDebouncer;
+    private readonly KeyEventDebouncer _modeKeyDebouncer;
+    private readonly Func<string> _getNitroKeyAction;
 
     private NitroKeyHook? _nitroHook;
     private GlobalHotkeyManager? _hotkeyManager;
     private MicrophoneWatcher? _micWatcher;
-    private DateTime _lastNitroKeyUtc = DateTime.MinValue;
-    private DateTime _lastModeKeyUtc = DateTime.MinValue;
     private volatile bool _lastAcOnline = true;
     private int _started;
     private int _unhooked;
@@ -47,10 +49,17 @@ internal sealed class InputEventsCoordinator : IDisposable
 
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
-    public InputEventsCoordinator(IInputEventsHost host, CancellationToken stopToken)
+    public InputEventsCoordinator(
+        IInputEventsHost host,
+        CancellationToken stopToken,
+        Func<long>? clockMs = null,
+        Func<string>? getNitroKeyAction = null)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _stopToken = stopToken;
+        _nitroKeyDebouncer = new KeyEventDebouncer(NitroKeyDebounceMs, clockMs);
+        _modeKeyDebouncer = new KeyEventDebouncer(ModeKeyDebounceMs, clockMs);
+        _getNitroKeyAction = getNitroKeyAction ?? (() => SettingsManager.Get(NHelperEngine.NitroKeyActionKey, "open"));
     }
 
     public void Start(bool initialAcOnline, bool initialWinKeyLocked)
@@ -217,24 +226,29 @@ internal sealed class InputEventsCoordinator : IDisposable
         _host.HandlePowerSourceChanged(acOnline);
     }
 
-    private void OnNitroKeyPressed(object? sender, EventArgs e)
-    {
-        lock (_nitroKeyGate)
-        {
-            var now = DateTime.UtcNow;
-            if (now - _lastNitroKeyUtc < TimeSpan.FromMilliseconds(350)) return;
-            _lastNitroKeyUtc = now;
-        }
+    private void OnNitroKeyPressed(object? sender, EventArgs e) => HandleNitroKeyPress();
 
-        var action = SettingsManager.Get(NHelperEngine.NitroKeyActionKey, "open").ToLowerInvariant();
-        if (action == "off") return;
+    internal bool HandleNitroKeyPress()
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return false;
+
+        if (!_nitroKeyDebouncer.TryAcquire())
+            return false;
+
+        var action = (_getNitroKeyAction() ?? "open").Trim().ToLowerInvariant();
+        if (action == "off")
+            return false;
+
         Logger.Info($"Nitro key: executing action '{action}'.");
         if (action == "cycle")
         {
             _ = _host.CyclePowerModeAsync();
-            return;
+            return true;
         }
+
         _host.RequestToggleMainPopup();
+        return true;
     }
 
     private void OnHidModeKeyPressed(object? sender, EventArgs e) => HandlePhysicalModeKey("hid");
@@ -243,12 +257,11 @@ internal sealed class InputEventsCoordinator : IDisposable
 
     private void HandlePhysicalModeKey(string source)
     {
-        lock (_modeKeyGate)
-        {
-            var now = DateTime.UtcNow;
-            if (now - _lastModeKeyUtc < TimeSpan.FromMilliseconds(400)) return;
-            _lastModeKeyUtc = now;
-        }
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        if (!_modeKeyDebouncer.TryAcquire())
+            return;
 
         Logger.Info($"Mode key: stepping power mode (source={source}).");
         _ = _host.CyclePowerModeAsync();

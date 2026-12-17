@@ -17,6 +17,9 @@ namespace NHelper.Ui;
 /// </summary>
 public static class NLogoRenderer
 {
+    public static Color GetBadgeForegroundColor(Color badgeColor) =>
+        NTheme.GetContrastingForeground(badgeColor);
+
     public static void DrawBadge(Graphics g, RectangleF bounds, Color badgeColor, string? overrideLetter = null)
     {
         var prevSmooth = g.SmoothingMode;
@@ -35,33 +38,49 @@ public static class NLogoRenderer
             size - pad * 2f,
             size - pad * 2f);
 
+        bool isLightBadge = NTheme.IsLightColor(badgeColor);
+        var glyphColor = GetBadgeForegroundColor(badgeColor);
+
         // Subtle top-to-bottom depth sheen at larger sizes; crisp flat fill at small tray sizes
         if (size >= 28f)
         {
-            var topColor = NTheme.Blend(badgeColor, Color.White, 0.14f);
-            var botColor = NTheme.Blend(badgeColor, Color.Black, 0.16f);
+            var topColor = isLightBadge
+                ? NTheme.Blend(badgeColor, Color.White, 0.08f)
+                : NTheme.Blend(badgeColor, Color.White, 0.14f);
+            var botColor = isLightBadge
+                ? NTheme.Blend(badgeColor, NTheme.DarkInk, 0.14f)
+                : NTheme.Blend(badgeColor, Color.Black, 0.16f);
             using var brush = new LinearGradientBrush(circle, topColor, botColor, LinearGradientMode.Vertical);
             g.FillEllipse(brush, circle);
 
-            using var rim = new Pen(NTheme.WithAlpha(Color.White, 48), Math.Max(1f, size * 0.03f));
+            var rimColor = isLightBadge
+                ? NTheme.WithAlpha(NTheme.DarkInk, 72)
+                : NTheme.WithAlpha(Color.White, 48);
+            using var rim = new Pen(rimColor, Math.Max(1f, size * 0.03f));
             g.DrawEllipse(rim, circle);
         }
         else
         {
             using var brush = new SolidBrush(badgeColor);
             g.FillEllipse(brush, circle);
+
+            if (isLightBadge)
+            {
+                using var rim = new Pen(NTheme.WithAlpha(NTheme.DarkInk, 64), 1f);
+                g.DrawEllipse(rim, circle);
+            }
         }
 
         if (!string.IsNullOrEmpty(overrideLetter) && !string.Equals(overrideLetter, "N", StringComparison.Ordinal))
         {
             using var font = new Font("Segoe UI", size * 0.56f, FontStyle.Bold, GraphicsUnit.Pixel);
             using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            using var fg = new SolidBrush(Color.White);
+            using var fg = new SolidBrush(glyphColor);
             g.DrawString(overrideLetter, font, fg, new RectangleF(circle.X, circle.Y + size * 0.02f, circle.Width, circle.Height), sf);
         }
         else
         {
-            DrawAngularNitroN(g, circle);
+            DrawAngularNitroN(g, circle, glyphColor, isLightBadge);
         }
 
         g.SmoothingMode = prevSmooth;
@@ -73,7 +92,7 @@ public static class NLogoRenderer
     /// Draws the exact sleek angular Nitro blade "N" monogram (aspect ratio 0.386)
     /// centered cleanly inside the circular badge.
     /// </summary>
-    private static void DrawAngularNitroN(Graphics g, RectangleF circle)
+    private static void DrawAngularNitroN(Graphics g, RectangleF circle, Color glyphColor, bool isLightBadge)
     {
         float s = circle.Width;
         float glyphH = s * 0.76f;
@@ -99,7 +118,7 @@ public static class NLogoRenderer
 
         path.AddPolygon(pts);
 
-        if (s >= 48f)
+        if (s >= 48f && !isLightBadge)
         {
             using var shadowMatrix = new Matrix();
             shadowMatrix.Translate(0f, s * 0.022f);
@@ -109,8 +128,8 @@ public static class NLogoRenderer
             g.FillPath(shadowBrush, shadowPath);
         }
 
-        using var white = new SolidBrush(Color.White);
-        g.FillPath(white, path);
+        using var glyphBrush = new SolidBrush(glyphColor);
+        g.FillPath(glyphBrush, path);
     }
 
     public static Bitmap RenderBadgeBitmap(int sizePx, Color badgeColor, string? overrideLetter = null)
@@ -161,7 +180,7 @@ public static class NLogoRenderer
     private static void DrawCpuTempTile(Graphics g, int sizePx, int tempC)
     {
         var bg = Color.FromArgb(242, 24, 24, 28);
-        var fg = tempC >= 85 ? NTheme.TurboColor : tempC >= 70 ? NTheme.BrandAccent : Color.FromArgb(244, 244, 246);
+        var fg = tempC >= 85 ? NTheme.HotRed : tempC >= 70 ? NTheme.BrandAccent : Color.FromArgb(244, 244, 246);
         var rect = new RectangleF(1f, 1f, sizePx - 2f, sizePx - 2f);
         using var path = NTheme.CreateRoundedRect(rect, sizePx * 0.22f);
         using var bgBrush = new SolidBrush(bg);

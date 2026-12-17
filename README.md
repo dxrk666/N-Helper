@@ -95,6 +95,11 @@ N-Helper works generically across Acer gaming laptops without per-model hardcodi
 - **Acer Predator Helios / Neo / Triton** (`PH315-*`, `PH16-*`, `PHN16-*`, `PT*`)
 - **CPUs:** AMD Ryzen Mobile (4000–8000 / Ryzen AI) & Intel Core Mobile (10th–14th Gen / Core Ultra)
 
+### Tested Models
+
+- **Acer Nitro V 16** (`ANV16-41` — AMD Ryzen 7 8845HS, RTX 4050) — primary development machine, full support
+- **Acer Nitro V 15** (`ANV15-51` — Intel Core i5-13420H, RTX 3050)
+
 > Not seeing a feature on your model? Open a [Model Support Issue](https://github.com/dxrk666/N-Helper/issues/new?template=model_support.yml) and attach `NHelper-Diagnostics-*.zip` from **Extra → System → Diagnostics** (serial numbers, usernames, and hardware UUIDs are automatically redacted).
 
 ---

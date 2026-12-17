@@ -171,7 +171,7 @@ public sealed class SceneEditorDialog : NForm
             Text = Loc.IsRussian ? "Сохранить" : "Save",
             TileLayout = NTileLayout.TextOnly,
             AccentFilled = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         btnSave.Click += OnSaveClick;

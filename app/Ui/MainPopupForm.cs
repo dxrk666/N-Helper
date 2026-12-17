@@ -261,7 +261,7 @@ public sealed class MainPopupForm : NForm
             Text = "",
             CornerRadius = 7,
             Secondary = true,
-            ActiveColor = NTheme.PerformanceColor
+            ActiveColor = Color.Empty
         };
         _btnPin.Click += (_, _) => Pinned = !Pinned;
         _headerPanel.Controls.Add(_btnPin);
@@ -288,7 +288,7 @@ public sealed class MainPopupForm : NForm
         _btnBalanced = MakeModeTile(NIconKind.Balanced, NTheme.BalancedColor, () => _ = _engine.SetPowerModeAsync(PowerProfile.Balanced));
         _btnPerf = MakeModeTile(NIconKind.Performance, NTheme.PerformanceColor, () => _ = _engine.SetPowerModeAsync(PowerProfile.Performance));
         _btnTurbo = MakeModeTile(NIconKind.Turbo, NTheme.TurboColor, () => _ = _engine.SetPowerModeAsync(PowerProfile.Turbo));
-        _btnFansPower = MakeModeTile(NIconKind.Fans, NTheme.PerformanceColor, () => _openFansPower());
+        _btnFansPower = MakeModeTile(NIconKind.Fans, Color.Empty, () => _openFansPower());
         _btnFansPower.Secondary = true;
 
         _secPerf.Controls.Add(_tblModes);
@@ -310,10 +310,10 @@ public sealed class MainPopupForm : NForm
         };
         _tblGpu.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
-        _btnGpuHybrid = MakeTile(NIconKind.Eco, NTheme.BalancedColor, NTileLayout.IconTop, OnGpuHybridClick);
-        _btnGpuDiscrete = MakeTile(NIconKind.Gpu, NTheme.TurboColor, NTileLayout.IconTop, OnGpuDiscreteClick);
-        _btnGpuOptimus = MakeTile(NIconKind.Spark, NTheme.BalancedColor, NTileLayout.IconTop, () => NvidiaTools.Open());
-        _btnWhisper = MakeTile(NIconKind.Quiet, NTheme.PerformanceColor, NTileLayout.IconTop, () =>
+        _btnGpuHybrid = MakeTile(NIconKind.Eco, NTheme.InfoBlue, NTileLayout.IconTop, OnGpuHybridClick);
+        _btnGpuDiscrete = MakeTile(NIconKind.Gpu, NTheme.HotRed, NTileLayout.IconTop, OnGpuDiscreteClick);
+        _btnGpuOptimus = MakeTile(NIconKind.Spark, NTheme.InfoBlue, NTileLayout.IconTop, () => NvidiaTools.Open());
+        _btnWhisper = MakeTile(NIconKind.Quiet, Color.Empty, NTileLayout.IconTop, () =>
         {
             bool target = !_engine.WhisperModeEnabled;
             RunEngineAction(() => _engine.SetWhisperMode(target));
@@ -343,10 +343,10 @@ public sealed class MainPopupForm : NForm
         };
         _tblScreen.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
-        _btnScreenAuto = MakeTile(NIconKind.None, NTheme.BalancedColor, NTileLayout.TextOnly, () => _engine.SetRefreshAuto());
+        _btnScreenAuto = MakeTile(NIconKind.None, NTheme.InfoBlue, NTileLayout.TextOnly, () => _engine.SetRefreshAuto());
         _btnScreenLow = MakeTile(NIconKind.None, NTheme.EcoColor, NTileLayout.TextOnly, () => _engine.SetRefreshFixed(_lowRefreshHz));
-        _btnScreenHigh = MakeTile(NIconKind.None, NTheme.PerformanceColor, NTileLayout.TextOnly, () => _engine.SetRefreshFixed(_highRefreshHz));
-        _btnOverdrive = MakeTile(NIconKind.Spark, NTheme.PerformanceColor, NTileLayout.IconLeft, () =>
+        _btnScreenHigh = MakeTile(NIconKind.None, Color.Empty, NTileLayout.TextOnly, () => _engine.SetRefreshFixed(_highRefreshHz));
+        _btnOverdrive = MakeTile(NIconKind.Spark, Color.Empty, NTileLayout.IconLeft, () =>
         {
             bool target = !_engine.LcdOverdriveEnabled;
             RunEngineAction(() => _engine.SetLcdOverdrive(target));
@@ -412,7 +412,7 @@ public sealed class MainPopupForm : NForm
                 TileLayout = NTileLayout.TextOnly,
                 CornerRadius = 6,
                 Secondary = true,
-                ActiveColor = NTheme.PerformanceColor
+                ActiveColor = Color.Empty
             };
             _btnRgbLevel.Click += (_, _) =>
             {
@@ -446,7 +446,7 @@ public sealed class MainPopupForm : NForm
                     Text = lvl == 0 ? "0%" : $"{lvl}",
                     TileLayout = NTileLayout.TextOnly,
                     CornerRadius = 6,
-                    ActiveColor = NTheme.PerformanceColor
+                    ActiveColor = Color.Empty
                 };
                 btn.Click += (_, _) =>
                 {
@@ -465,7 +465,7 @@ public sealed class MainPopupForm : NForm
                 TileLayout = NTileLayout.TextOnly,
                 CornerRadius = 6,
                 Secondary = true,
-                ActiveColor = NTheme.PerformanceColor
+                ActiveColor = Color.Empty
             };
             _btnAutoOff.Click += (_, _) =>
             {
@@ -511,7 +511,7 @@ public sealed class MainPopupForm : NForm
             TileLayout = NTileLayout.IconLeft,
             CornerRadius = 6,
             Secondary = true,
-            ActiveColor = NTheme.BalancedColor,
+            ActiveColor = NTheme.InfoBlue,
             Visible = false
         };
         _btnCoolBoost.Click += (_, _) =>
@@ -562,7 +562,7 @@ public sealed class MainPopupForm : NForm
             TileLayout = NTileLayout.IconLeft,
             CornerRadius = 6,
             Secondary = true,
-            ActiveColor = NTheme.PerformanceColor
+            ActiveColor = Color.Empty
         };
         _btnCalibrate.Click += OnCalibrateClick;
 
@@ -598,7 +598,7 @@ public sealed class MainPopupForm : NForm
             TileLayout = NTileLayout.IconLeft,
             CornerRadius = 6,
             Secondary = true,
-            ActiveColor = NTheme.PerformanceColor
+            ActiveColor = Color.Empty
         };
         _btnOsd.Click += (_, _) => { HoldOpenBriefly(1200); _engine.SetOverlayEnabled(!_engine.OverlayEnabled); };
 
@@ -610,7 +610,7 @@ public sealed class MainPopupForm : NForm
             TileLayout = NTileLayout.IconLeft,
             CornerRadius = 6,
             Secondary = true,
-            ActiveColor = NTheme.PerformanceColor
+            ActiveColor = Color.Empty
         };
         _btnWinLock.Click += (_, _) => { HoldOpenBriefly(1200); _engine.SetWinKeyLock(!_engine.WinKeyLocked); };
 
@@ -650,7 +650,7 @@ public sealed class MainPopupForm : NForm
             TileLayout = NTileLayout.IconLeft,
             CornerRadius = 7,
             Secondary = true,
-            ActiveColor = NTheme.PerformanceColor
+            ActiveColor = Color.Empty
         };
         _btnExtra.Click += (_, _) => _openExtra();
 
@@ -662,7 +662,7 @@ public sealed class MainPopupForm : NForm
             TileLayout = NTileLayout.IconLeft,
             CornerRadius = 7,
             Secondary = true,
-            ActiveColor = NTheme.TurboColor
+            ActiveColor = NTheme.HotRed
         };
         _btnQuit.Click += (_, _) => _requestQuit();
 

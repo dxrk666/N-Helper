@@ -15,6 +15,23 @@ internal static class Program
 {
     private static Mutex? _instanceMutex;
 
+    internal static bool ShouldStartMinimized(string[]? args)
+    {
+        if (args == null || args.Length == 0)
+            return false;
+
+        foreach (var arg in args)
+        {
+            if (string.Equals(arg, StartupManager.MinimizedArgument, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -73,23 +90,28 @@ internal static class Program
         Application.ThreadException += (_, e) =>
             Logger.Error("UI thread exception.", e.Exception);
 
-        // 5. Single-instance enforcement: wake existing popup if already running
+        bool startMinimized = ShouldStartMinimized(args);
+
+        // 5. Single-instance enforcement: wake existing popup if already running (unless launched minimized)
         _instanceMutex = new Mutex(true, AppIdentity.SingleInstanceMutex, out bool createdNew);
         if (!createdNew)
         {
-            try
+            if (!startMinimized)
             {
-                using var ev = EventWaitHandle.OpenExisting(AppIdentity.ShowWindowEvent);
-                ev.Set();
+                try
+                {
+                    using var ev = EventWaitHandle.OpenExisting(AppIdentity.ShowWindowEvent);
+                    ev.Set();
+                }
+                catch { }
             }
-            catch { }
             return;
         }
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
-        // 6. Keep scheduled task executable path in sync if startup is enabled
+        // 6. Keep scheduled task executable path and arguments in sync if startup is enabled
         try
         {
             var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
@@ -99,7 +121,7 @@ internal static class Program
         catch { }
 
         using var engine = new NHelperEngine(previewMode: false);
-        using var context = new TrayApplicationContext(engine);
+        using var context = new TrayApplicationContext(engine, startMinimized);
         Application.Run(context);
     }
 }

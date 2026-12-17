@@ -65,17 +65,23 @@ public static class NTheme
     public const string PinMainPopupKey = "MainPopupPinned";
     public const string AutoHidePopupKey = "MainPopupAutoHide";
 
-    // Semantic mode colors (Nitro Orange #FF6B00 default anchor + clear per-mode differentiation)
-    public static readonly Color EcoColor = Color.FromArgb(6, 180, 138);          // #06B48A
-    public static readonly Color QuietColor = Color.FromArgb(46, 196, 182);       // #2EC4B6
-    public static readonly Color BalancedColor = Color.FromArgb(58, 174, 239);    // #3AAEEF
-    public static readonly Color PerformanceColor = Color.FromArgb(255, 107, 0);  // #FF6B00 Nitro Orange sentinel
-    public static readonly Color TurboColor = Color.FromArgb(255, 59, 31);        // #FF3B1F Fiery Red-Orange
-
     public static readonly Color NitroOrangeAccent = Color.FromArgb(255, 107, 0);   // #FF6B00
     public static readonly Color NitroRedAccent = Color.FromArgb(229, 26, 46);      // #E51A2E
     public static readonly Color PredatorBlueAccent = Color.FromArgb(0, 168, 255);  // #00A8FF
     public static readonly Color EmeraldAccent = Color.FromArgb(6, 180, 138);       // #06B48A
+
+    // Semantic mode colors (hardware mode-LED style: White / Nitro Orange / Red / Purple + Emerald Eco)
+    public static readonly Color EcoColor = Color.FromArgb(6, 180, 138);            // #06B48A
+    public static readonly Color QuietColor = Color.FromArgb(240, 242, 245);        // #F0F2F5
+    public static readonly Color BalancedColor = NitroOrangeAccent;                 // #FF6B00
+    public static readonly Color PerformanceColor = Color.FromArgb(240, 40, 60);    // #F0283C
+    public static readonly Color TurboColor = Color.FromArgb(214, 43, 255);         // #D62BFF
+
+    // Semantic UI accent colors for non-mode controls (CPU fan curve, Auto/CoolBoost/Hybrid, Max/Discrete/Quit/Hot temp)
+    public static readonly Color InfoBlue = Color.FromArgb(58, 174, 239);           // #3AAEEF
+    public static readonly Color HotRed = Color.FromArgb(255, 59, 31);              // #FF3B1F
+
+    public static readonly Color DarkInk = Color.FromArgb(24, 24, 30);              // #18181E
 
     public static readonly NPalette DarkPalette = new(
         IsDark: true,
@@ -246,7 +252,7 @@ public static class NTheme
         PowerProfile.Eco => EcoColor,
         PowerProfile.Quiet => QuietColor,
         PowerProfile.Balanced => BalancedColor,
-        PowerProfile.Performance => BrandAccent,
+        PowerProfile.Performance => PerformanceColor,
         PowerProfile.Turbo => TurboColor,
         _ => BrandAccent
     };
@@ -271,6 +277,81 @@ public static class NTheme
         int g = (int)Math.Round(bg.G + (fg.G - bg.G) * amount);
         int b = (int)Math.Round(bg.B + (fg.B - bg.B) * amount);
         return Color.FromArgb(255, Math.Clamp(r, 0, 255), Math.Clamp(g, 0, 255), Math.Clamp(b, 0, 255));
+    }
+
+    /// <summary>
+    /// Computes WCAG 2.1 relative luminance in the range [0, 1].
+    /// </summary>
+    public static double GetRelativeLuminance(Color color)
+    {
+        static double Linearize(byte channel)
+        {
+            double c = channel / 255.0;
+            return c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+        }
+
+        return 0.2126 * Linearize(color.R) +
+               0.7152 * Linearize(color.G) +
+               0.0722 * Linearize(color.B);
+    }
+
+    /// <summary>
+    /// Computes WCAG 2.1 contrast ratio in the range [1, 21].
+    /// </summary>
+    public static double GetContrastRatio(Color first, Color second)
+    {
+        double l1 = GetRelativeLuminance(first);
+        double l2 = GetRelativeLuminance(second);
+        double lighter = Math.Max(l1, l2);
+        double darker = Math.Min(l1, l2);
+        return (lighter + 0.05) / (darker + 0.05);
+    }
+
+    /// <summary>
+    /// Returns true for light surfaces/badges (such as Quiet #F0F2F5) that require dark ink
+    /// foreground glyphs instead of white.
+    /// </summary>
+    public static bool IsLightColor(Color color) => GetRelativeLuminance(color) >= 0.5;
+
+    /// <summary>
+    /// Picks crisp dark ink (#18181E) on light fills/badges and pure white on saturated or dark colors.
+    /// </summary>
+    public static Color GetContrastingForeground(Color background) =>
+        IsLightColor(background) ? DarkInk : Color.White;
+
+    /// <summary>
+    /// Returns <paramref name="foreground"/> unchanged when it already satisfies
+    /// <paramref name="minContrast"/> against <paramref name="background"/>; otherwise blends
+    /// minimally toward dark slate (on light backgrounds) or off-white (on dark backgrounds).
+    /// </summary>
+    public static Color EnsureContrast(Color foreground, Color background, double minContrast)
+    {
+        if (minContrast <= 1.0 || GetContrastRatio(foreground, background) >= minContrast)
+            return foreground;
+
+        Color target = IsLightColor(background)
+            ? Color.FromArgb(24, 28, 36)
+            : Color.FromArgb(244, 244, 246);
+
+        float lo = 0f;
+        float hi = 1f;
+        Color best = target;
+        for (int i = 0; i < 12; i++)
+        {
+            float mid = (lo + hi) * 0.5f;
+            var candidate = Blend(foreground, target, mid);
+            if (GetContrastRatio(candidate, background) >= minContrast)
+            {
+                best = candidate;
+                hi = mid;
+            }
+            else
+            {
+                lo = mid;
+            }
+        }
+
+        return best;
     }
 
     /// <summary>

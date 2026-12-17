@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using NHelper.Diagnostics;
+using NHelper.Helpers;
 
 namespace NHelper.Hooks;
 
@@ -50,12 +51,15 @@ public partial class NitroKeyHook : IDisposable
     /// <summary>The window handle Acer's HID reports are delivered to (HWND_MESSAGE).</summary>
     private static readonly IntPtr MessageOnlyParent = new(-3);
 
+    internal const long HookDebounceMs = 300;
+
     private IntPtr _hookID;
     private readonly LowLevelKeyboardProc _proc;
     private readonly HidReportWindow? _window;
+    private readonly KeyEventDebouncer _nitroKeyDebouncer = new(HookDebounceMs);
     private readonly HashSet<uint> _suppressedWinKeys = new();
     private readonly HashSet<uint> _passedDownWinKeys = new();
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event EventHandler? NitroKeyPressed;
     public event EventHandler? ModeKeyPressed;
@@ -189,7 +193,7 @@ public partial class NitroKeyHook : IDisposable
 
                 if (NitroScanCodes.Contains(kbd.scanCode))
                 {
-                    if (msg is WM_KEYDOWN or WM_SYSKEYDOWN)
+                    if (msg is WM_KEYDOWN or WM_SYSKEYDOWN && _nitroKeyDebouncer.TryAcquire())
                     {
                         Logger.Info($"Nitro key: pressed (scanCode={kbd.scanCode}).");
                         // Dispatch asynchronously so WH_KEYBOARD_LL always returns in microseconds
@@ -228,8 +232,11 @@ public partial class NitroKeyHook : IDisposable
 
         if (buffer[report + 1] == 0x81 && buffer[report + 2] == 0xFF)
         {
-            Logger.Info("Nitro key: pressed (Acer HID report).");
-            Raise();
+            if (_nitroKeyDebouncer.TryAcquire())
+            {
+                Logger.Info("Nitro key: pressed (Acer HID report).");
+                Raise();
+            }
         }
         else if (buffer[report] == 0x04 && buffer[report + 1] == 0x85 && buffer[report + 2] == 0xFF)
         {
@@ -241,6 +248,7 @@ public partial class NitroKeyHook : IDisposable
 
     private void Raise()
     {
+        if (_disposed) return;
         try { NitroKeyPressed?.Invoke(this, EventArgs.Empty); }
         catch (Exception ex) { Logger.Warn("Nitro key: handler failed.", ex); }
     }

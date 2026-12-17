@@ -126,7 +126,7 @@ public sealed class BiosEditorDialog : NForm
             Text = Loc.Get("NH_Apply"),
             TileLayout = NTileLayout.TextOnly,
             AccentFilled = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7,
             Enabled = false
         };

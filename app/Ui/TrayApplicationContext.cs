@@ -47,6 +47,11 @@ public sealed class TrayApplicationContext : ApplicationContext
     private bool _cleanedUp;
 
     public TrayApplicationContext(NHelperEngine engine)
+        : this(engine, Program.ShouldStartMinimized(Environment.GetCommandLineArgs()))
+    {
+    }
+
+    public TrayApplicationContext(NHelperEngine engine, bool startMinimized)
     {
         _engine = engine;
 
@@ -84,13 +89,13 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         SetupSingleInstanceShowListener();
 
-        // If started interactively without --minimized, show the sleek popup near tray on launch
-        bool startMinimized = Array.Exists(Environment.GetCommandLineArgs(),
-            a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase));
+        // If started interactively without --minimized/--tray, show the sleek popup near tray on launch
         if (!startMinimized)
             ShowMainPopup();
     }
+
+    internal bool HasMainPopup => _mainPopup is { IsDisposed: false };
+    internal bool IsMainPopupVisible => _mainPopup is { IsDisposed: false, Visible: true };
 
     private void SetupSingleInstanceShowListener()
     {
@@ -148,14 +153,9 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _mainPopup.RefreshFromEngine(refreshStartup: true);
         _mainPopup.PositionNearTray();
+        _mainPopup.HoldOpenBriefly(400);
 
-        // Reliably lift above any foreground browser/game when triggered from Nitro key or hotkey
-        _mainPopup.TopMost = true;
-        if (!_mainPopup.Visible) _mainPopup.Show();
-        _mainPopup.BringToFront();
-        _mainPopup.Activate();
-        SetForegroundWindow(_mainPopup.Handle);
-        _mainPopup.TopMost = false;
+        WindowActivationHelper.BringToForeground(_mainPopup);
     }
 
     private bool HasSecondaryWindowActive()
@@ -189,9 +189,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         else
             _fansForm.StartPosition = FormStartPosition.CenterScreen;
 
-        _fansForm.Show();
-        _fansForm.Activate();
-        SetForegroundWindow(_fansForm.Handle);
+        WindowActivationHelper.BringToForeground(_fansForm);
     }
 
     private void OpenExtraForm()
@@ -212,9 +210,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         else
             _extraForm.StartPosition = FormStartPosition.CenterScreen;
 
-        if (!_extraForm.Visible) _extraForm.Show();
-        _extraForm.Activate();
-        SetForegroundWindow(_extraForm.Handle);
+        WindowActivationHelper.BringToForeground(_extraForm);
     }
 
     private void ScheduleMemoryTrimIfIdle()
@@ -480,9 +476,6 @@ public sealed class TrayApplicationContext : ApplicationContext
             CleanupResources();
         base.Dispose(disposing);
     }
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);

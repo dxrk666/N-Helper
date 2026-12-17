@@ -27,7 +27,7 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
 
     private string _title = "CPU Fan";
     private string _statusText = "";
-    private Color _lineColor = NTheme.BalancedColor;
+    private Color _lineColor = NTheme.InfoBlue;
     private bool _interactive = true;
     private int _dragIndex = -1;
     private int _hoverIndex = -1;
@@ -315,7 +315,7 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
         }
 
         var screenPts = _points.Select(pt => ToScreen(pt, plot)).ToArray();
-        var baseLine = _lineColor == NTheme.PerformanceColor ? p.Accent : _lineColor;
+        var baseLine = _lineColor.IsEmpty ? p.Accent : _lineColor;
         var strokeColor = _interactive ? baseLine : NTheme.Blend(p.TextMuted, baseLine, 0.35f);
 
         // Area fill under curve

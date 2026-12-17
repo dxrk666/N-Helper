@@ -25,8 +25,8 @@ public sealed class NTileButton : Control, INThemedControl
     private bool _secondary;
     private bool _accentFilled;
     private bool _showDot;
-    private Color _activeColor = NTheme.PerformanceColor;
-    private Color _dotColor = NTheme.PerformanceColor;
+    private Color _activeColor = Color.Empty;
+    private Color _dotColor = Color.Empty;
     private NIconKind _icon = NIconKind.None;
     private NTileLayout _layout = NTileLayout.IconTop;
     private string? _subText;
@@ -168,6 +168,77 @@ public sealed class NTileButton : Control, INThemedControl
         }
     }
 
+    internal readonly record struct TileColors(
+        Color Fill,
+        Color Border,
+        Color Foreground,
+        Color SubForeground,
+        Color Icon);
+
+    internal static TileColors ResolvePaintColors(
+        NPalette palette,
+        Color configuredActiveColor,
+        bool enabled,
+        bool accentFilled,
+        bool active,
+        bool secondary,
+        bool hovered,
+        bool pressed)
+    {
+        var rawActive = configuredActiveColor.IsEmpty ? palette.Accent : configuredActiveColor;
+
+        if (!enabled)
+        {
+            var disabledFill = palette.IsDark
+                ? NTheme.Blend(palette.Surface, palette.Tile, 0.45f)
+                : NTheme.Blend(palette.Surface, palette.Tile, 0.6f);
+            return new TileColors(
+                Fill: disabledFill,
+                Border: palette.BorderSubtle,
+                Foreground: palette.TextMuted,
+                SubForeground: palette.TextMuted,
+                Icon: palette.TextMuted);
+        }
+
+        if (accentFilled)
+        {
+            var fill = pressed ? NTheme.Blend(rawActive, Color.Black, 0.16f)
+                     : hovered ? NTheme.Blend(rawActive, Color.White, 0.10f)
+                     : rawActive;
+            var border = !palette.IsDark && NTheme.IsLightColor(fill)
+                ? NTheme.EnsureContrast(fill, palette.Surface, 3.5)
+                : fill;
+            var fg = NTheme.GetContrastingForeground(fill);
+            var subFg = NTheme.IsLightColor(fill)
+                ? NTheme.WithAlpha(NTheme.DarkInk, 185)
+                : Color.FromArgb(220, 255, 255, 255);
+            return new TileColors(fill, border, fg, subFg, fg);
+        }
+
+        var baseTile = secondary ? palette.Card : palette.Tile;
+        if (active)
+        {
+            float tint = palette.IsDark ? 0.15f : 0.10f;
+            double baseMinContrast = palette.IsDark ? 3.0 : 4.0;
+            var effectiveActive = NTheme.EnsureContrast(rawActive, baseTile, baseMinContrast);
+
+            var fill = pressed ? NTheme.Blend(palette.TilePressed, effectiveActive, tint)
+                     : hovered ? NTheme.Blend(palette.TileHover, effectiveActive, tint + 0.04f)
+                     : NTheme.Blend(baseTile, effectiveActive, tint);
+            double fgMinContrast = palette.IsDark ? 3.0 : 3.5;
+            var border = NTheme.EnsureContrast(effectiveActive, fill, fgMinContrast);
+            var icon = NTheme.EnsureContrast(effectiveActive, fill, fgMinContrast);
+            return new TileColors(fill, border, palette.TextPrimary, palette.TextMuted, icon);
+        }
+        else
+        {
+            var fill = pressed ? palette.TilePressed : hovered ? palette.TileHover : baseTile;
+            var border = hovered ? NTheme.Blend(palette.Border, palette.TextSecondary, 0.35f) : palette.BorderSubtle;
+            var fg = secondary ? palette.TextSecondary : palette.TextPrimary;
+            return new TileColors(fill, border, fg, palette.TextMuted, palette.TextSecondary);
+        }
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
@@ -185,59 +256,14 @@ public sealed class NTileButton : Control, INThemedControl
         var bounds = new RectangleF(1f, 1f, Width - 2.5f, Height - 2.5f);
         float radius = _cornerRadius * scale;
 
-        Color fill;
-        Color border;
-        float borderWidth;
-        Color fg;
-
-        var activeColor = (_activeColor.IsEmpty || _activeColor == NTheme.PerformanceColor)
-            ? p.Accent
-            : _activeColor;
-
-        if (!Enabled)
-        {
-            fill = p.IsDark ? NTheme.Blend(p.Surface, p.Tile, 0.45f) : NTheme.Blend(p.Surface, p.Tile, 0.6f);
-            border = p.BorderSubtle;
-            borderWidth = 1f * scale;
-            fg = p.TextMuted;
-        }
-        else if (_accentFilled)
-        {
-            var baseCol = activeColor;
-            fill = _pressed ? NTheme.Blend(baseCol, Color.Black, 0.16f)
-                 : _hovered ? NTheme.Blend(baseCol, Color.White, 0.10f)
-                 : baseCol;
-            border = fill;
-            borderWidth = 1f * scale;
-            fg = Color.White;
-        }
-        else
-        {
-            var baseTile = _secondary ? p.Card : p.Tile;
-            if (_active)
-            {
-                float tint = p.IsDark ? 0.15f : 0.10f;
-                fill = _pressed ? NTheme.Blend(p.TilePressed, activeColor, tint)
-                     : _hovered ? NTheme.Blend(p.TileHover, activeColor, tint + 0.04f)
-                     : NTheme.Blend(baseTile, activeColor, tint);
-                border = activeColor;
-                borderWidth = 1.85f * scale;
-                fg = p.TextPrimary;
-            }
-            else
-            {
-                fill = _pressed ? p.TilePressed : _hovered ? p.TileHover : baseTile;
-                border = _hovered ? NTheme.Blend(p.Border, p.TextSecondary, 0.35f) : p.BorderSubtle;
-                borderWidth = 1f * scale;
-                fg = _secondary ? p.TextSecondary : p.TextPrimary;
-            }
-        }
+        var colors = ResolvePaintColors(p, _activeColor, Enabled, _accentFilled, _active, _secondary, _hovered, _pressed);
+        float borderWidth = Enabled && !_accentFilled && _active ? 1.85f * scale : 1f * scale;
 
         using var path = NTheme.CreateRoundedRect(bounds, radius);
-        using (var bgBrush = new SolidBrush(fill))
+        using (var bgBrush = new SolidBrush(colors.Fill))
             g.FillPath(bgBrush, path);
 
-        using (var pen = new Pen(border, borderWidth))
+        using (var pen = new Pen(colors.Border, borderWidth))
             g.DrawPath(pen, path);
 
         if (Focused && Enabled)
@@ -248,13 +274,10 @@ public sealed class NTileButton : Control, INThemedControl
             g.DrawPath(fPen, fp);
         }
 
-        Color iconColor = !Enabled ? p.TextMuted
-                        : _accentFilled ? Color.White
-                        : _active ? activeColor
-                        : p.TextSecondary;
+        Color iconColor = colors.Icon;
 
-        using var textBrush = new SolidBrush(fg);
-        using var subBrush = new SolidBrush(_accentFilled ? Color.FromArgb(220, 255, 255, 255) : p.TextMuted);
+        using var textBrush = new SolidBrush(colors.Foreground);
+        using var subBrush = new SolidBrush(colors.SubForeground);
 
         if (_layout == NTileLayout.IconTop && _icon != NIconKind.None)
         {
@@ -344,7 +367,7 @@ public sealed class NTileButton : Control, INThemedControl
         if (_showDot)
         {
             float dotSz = 6f * scale;
-            var dotCol = (_dotColor.IsEmpty || _dotColor == NTheme.PerformanceColor) ? p.Accent : _dotColor;
+            var dotCol = _dotColor.IsEmpty ? p.Accent : _dotColor;
             using var db = new SolidBrush(dotCol);
             g.FillEllipse(db, Width - dotSz - 6f * scale, 6f * scale, dotSz, dotSz);
         }

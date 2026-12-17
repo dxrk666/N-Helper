@@ -252,7 +252,7 @@ public sealed class FansPowerForm : NForm
             Location = new Point(rightX, ry),
             Size = new Size(btnW, S(32)),
             TileLayout = NTileLayout.TextOnly,
-            ActiveColor = NTheme.BalancedColor,
+            ActiveColor = NTheme.InfoBlue,
             CornerRadius = 7
         };
         _btnFanAuto.Click += (_, _) => _ = _engine.SetFanModeAsync(AppFanMode.Auto);
@@ -262,7 +262,7 @@ public sealed class FansPowerForm : NForm
             Location = new Point(rightX + btnW + S(4), ry),
             Size = new Size(btnW, S(32)),
             TileLayout = NTileLayout.TextOnly,
-            ActiveColor = NTheme.TurboColor,
+            ActiveColor = NTheme.HotRed,
             CornerRadius = 7
         };
         _btnFanMax.Click += (_, _) => _ = _engine.SetFanModeAsync(AppFanMode.Max);
@@ -272,7 +272,7 @@ public sealed class FansPowerForm : NForm
             Location = new Point(rightX + (btnW + S(4)) * 2, ry),
             Size = new Size(rightW - (btnW + S(4)) * 2, S(32)),
             TileLayout = NTileLayout.TextOnly,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         _btnFanCustom.Click += (_, _) => _ = _engine.SetFanModeAsync(AppFanMode.Custom);
@@ -287,7 +287,7 @@ public sealed class FansPowerForm : NForm
         {
             Location = new Point(rightX, ry),
             Size = new Size(rightW, canvasH),
-            LineColor = NTheme.BalancedColor
+            LineColor = NTheme.InfoBlue
         };
         Controls.Add(_cpuCanvas);
         ry += canvasH + S(10);
@@ -296,7 +296,7 @@ public sealed class FansPowerForm : NForm
         {
             Location = new Point(rightX, ry),
             Size = new Size(rightW, canvasH),
-            LineColor = NTheme.PerformanceColor
+            LineColor = Color.Empty
         };
         Controls.Add(_gpuCanvas);
         ry += canvasH + S(12);
@@ -321,7 +321,7 @@ public sealed class FansPowerForm : NForm
             Size = new Size(S(170), S(32)),
             TileLayout = NTileLayout.TextOnly,
             AccentFilled = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         _btnApplyCurves.Click += async (_, _) =>
@@ -372,7 +372,7 @@ public sealed class FansPowerForm : NForm
                     TileLayout = NTileLayout.TextOnly,
                     CornerRadius = 6,
                     Secondary = true,
-                    ActiveColor = NTheme.PerformanceColor
+                    ActiveColor = Color.Empty
                 };
                 btn.Click += (_, _) => ApplySmuPresetToSliders(key);
                 _smuPresetBtns[i] = btn;
@@ -479,7 +479,7 @@ public sealed class FansPowerForm : NForm
                 Size = new Size(w - S(104), S(32)),
                 TileLayout = NTileLayout.TextOnly,
                 AccentFilled = true,
-                ActiveColor = NTheme.PerformanceColor,
+                ActiveColor = Color.Empty,
                 CornerRadius = 7
             };
             _btnApplyCpu.Click += OnApplyCpuClick;
@@ -560,7 +560,7 @@ public sealed class FansPowerForm : NForm
             Size = new Size(w - S(104), S(32)),
             TileLayout = NTileLayout.TextOnly,
             AccentFilled = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         _btnApplyGpu.Click += OnApplyGpuClick;
@@ -663,7 +663,7 @@ public sealed class FansPowerForm : NForm
             Size = new Size(w, S(30)),
             TileLayout = NTileLayout.TextOnly,
             Secondary = true,
-            ActiveColor = NTheme.BalancedColor,
+            ActiveColor = NTheme.InfoBlue,
             CornerRadius = 7,
             Visible = false
         };

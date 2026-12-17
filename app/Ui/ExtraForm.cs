@@ -285,7 +285,7 @@ public sealed class ExtraForm : NForm
             Size = new Size(S(142), S(28)),
             TileLayout = NTileLayout.TextOnly,
             Secondary = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 6
         };
         _btnBrowseExe.Click += OnBrowseGameExeClick;
@@ -296,7 +296,7 @@ public sealed class ExtraForm : NForm
             Size = new Size(S(168), S(28)),
             TileLayout = NTileLayout.TextOnly,
             Secondary = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 6
         };
         _btnPickRunning.Click += OnPickRunningAppClick;
@@ -337,7 +337,7 @@ public sealed class ExtraForm : NForm
             Size = new Size(S(96), S(28)),
             TileLayout = NTileLayout.TextOnly,
             AccentFilled = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 6
         };
         _btnAddRule.Click += OnAddRuleClick;
@@ -382,7 +382,7 @@ public sealed class ExtraForm : NForm
             Size = new Size(S(112), S(30)),
             TileLayout = NTileLayout.TextOnly,
             AccentFilled = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         _btnApplyScene.Click += async (_, _) =>
@@ -486,7 +486,7 @@ public sealed class ExtraForm : NForm
                 Size = new Size(w - S(348), S(32)),
                 TileLayout = NTileLayout.TextOnly,
                 CornerRadius = 6,
-                ActiveColor = NTheme.PerformanceColor
+                ActiveColor = Color.Empty
             };
             btnCap.Click += (_, _) =>
             {
@@ -594,7 +594,7 @@ public sealed class ExtraForm : NForm
             Size = new Size(half, S(34)),
             TileLayout = NTileLayout.TextOnly,
             AccentFilled = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         _btnAcerStop.Click += async (_, _) =>
@@ -865,7 +865,7 @@ public sealed class ExtraForm : NForm
             IconKind = NIconKind.Backup,
             TileLayout = NTileLayout.IconLeft,
             AccentFilled = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         _btnExportJson.Click += OnExportJsonClick;
@@ -904,7 +904,7 @@ public sealed class ExtraForm : NForm
             IconKind = NIconKind.Refresh,
             TileLayout = NTileLayout.IconLeft,
             Secondary = true,
-            ActiveColor = NTheme.PerformanceColor,
+            ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         _btnCheckUpdates.Click += async (_, _) =>
