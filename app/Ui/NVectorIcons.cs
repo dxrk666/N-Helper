@@ -30,7 +30,11 @@ public enum NIconKind
     Sliders,
     Spark,
     AppProfiles,
-    Backup
+    Backup,
+    MicOn,
+    MicOff,
+    TouchpadOn,
+    TouchpadOff
 }
 
 /// <summary>
@@ -332,6 +336,29 @@ public static class NVectorIcons
                 g.DrawLine(pen, x + s * 0.50f, y + s * 0.30f, x + s * 0.50f, y + s * 0.64f);
                 g.DrawLine(pen, x + s * 0.36f, y + s * 0.52f, x + s * 0.50f, y + s * 0.66f);
                 g.DrawLine(pen, x + s * 0.64f, y + s * 0.52f, x + s * 0.50f, y + s * 0.66f);
+                break;
+
+            case NIconKind.MicOn:
+            case NIconKind.MicOff:
+                // Capsule microphone body + U-shaped cradle arc + vertical stem + horizontal base
+                using (var p = NTheme.CreateRoundedRect(new RectangleF(x + s * 0.37f, y + s * 0.13f, s * 0.26f, s * 0.41f), s * 0.13f))
+                    g.DrawPath(pen, p);
+                g.DrawArc(pen, x + s * 0.23f, y + s * 0.26f, s * 0.54f, s * 0.44f, 0, 180);
+                g.DrawLine(pen, x + s * 0.50f, y + s * 0.70f, x + s * 0.50f, y + s * 0.87f);
+                g.DrawLine(pen, x + s * 0.34f, y + s * 0.87f, x + s * 0.66f, y + s * 0.87f);
+                if (kind == NIconKind.MicOff)
+                    g.DrawLine(pen, x + s * 0.14f, y + s * 0.14f, x + s * 0.86f, y + s * 0.86f);
+                break;
+
+            case NIconKind.TouchpadOn:
+            case NIconKind.TouchpadOff:
+                // Precision touchpad frame + lower button divider (~70% height) + left/right click split
+                using (var p = NTheme.CreateRoundedRect(new RectangleF(x + s * 0.12f, y + s * 0.18f, s * 0.76f, s * 0.64f), s * 0.10f))
+                    g.DrawPath(pen, p);
+                g.DrawLine(pen, x + s * 0.12f, y + s * 0.62f, x + s * 0.88f, y + s * 0.62f);
+                g.DrawLine(pen, x + s * 0.50f, y + s * 0.62f, x + s * 0.50f, y + s * 0.82f);
+                if (kind == NIconKind.TouchpadOff)
+                    g.DrawLine(pen, x + s * 0.14f, y + s * 0.14f, x + s * 0.86f, y + s * 0.86f);
                 break;
         }
 

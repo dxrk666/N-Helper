@@ -709,6 +709,7 @@ public class V111FixesTests
         public bool OverlayEnabled => false;
         public bool WinKeyLocked => false;
         public bool OsdToastsEnabled => false;
+        public bool FnOsdEnabled => false;
 
         public Task CyclePowerModeAsync()
         {
@@ -720,6 +721,7 @@ public class V111FixesTests
         public void SetWinKeyLock(bool locked, bool showOsd) { }
         public void RequestToggleMainPopup() => Interlocked.Increment(ref _togglePopupCount);
         public void RequestStatusOsd(string title, string? subtitle) { }
+        public void RequestStatusOsd(string title, string? subtitle, OsdBadgeKind badge) { }
         public void HandleSystemResume() { }
         public void HandlePowerSourceChanged(bool acOnline) { }
     }

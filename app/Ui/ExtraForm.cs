@@ -87,6 +87,8 @@ public sealed class ExtraForm : NForm
     private NComboBox _cmbCorner = null!;
     private Label _lblOsdToasts = null!;
     private NToggle _tglOsdToasts = null!;
+    private Label _lblFnOsd = null!;
+    private NToggle _tglFnOsd = null!;
     private NTileButton _btnTestOsd = null!;
     private Label _lblOverlayNote = null!;
 
@@ -551,11 +553,23 @@ public sealed class ExtraForm : NForm
         _tglOsdToasts.CheckedChanged += (_, _) =>
         {
             if (_suppressUi) return;
-            SettingsManager.Save(NHelperEngine.OsdToastsEnabledKey, _tglOsdToasts.Checked ? 1 : 0);
+            _engine.SetOsdToastsEnabled(_tglOsdToasts.Checked);
+            _tglFnOsd.Enabled = _tglOsdToasts.Checked;
         };
         p.Controls.Add(_lblOsdToasts);
         p.Controls.Add(_tglOsdToasts);
-        y += S(44);
+        y += S(42);
+
+        _lblFnOsd = MakeLabel(0, y + S(3), w - S(56), S(22));
+        _tglFnOsd = new NToggle { Location = new Point(w - S(44), y), Size = new Size(S(40), S(22)) };
+        _tglFnOsd.CheckedChanged += (_, _) =>
+        {
+            if (_suppressUi) return;
+            _engine.SetFnOsdEnabled(_tglFnOsd.Checked);
+        };
+        p.Controls.Add(_lblFnOsd);
+        p.Controls.Add(_tglFnOsd);
+        y += S(46);
 
         _btnTestOsd = new NTileButton
         {
@@ -1019,6 +1033,7 @@ public sealed class ExtraForm : NForm
             _lblOverlayEnable.Text = Loc.Get("NH_OverlayEnable");
             _lblOverlayCorner.Text = Loc.Get("NH_OverlayCorner");
             _lblOsdToasts.Text = Loc.Get("NH_OsdToasts");
+            _lblFnOsd.Text = Loc.Get("NH_FnOsd");
             _btnTestOsd.Text = Loc.IsRussian ? "Показать тест OSD" : "Preview OSD Toast";
             _lblOverlayNote.Text = Loc.IsRussian
                 ? "Оверлей работает поверх Borderless / DX12 / FSO игр через UpdateLayeredWindow без внедрения DLL (100% безопасно для античитов) и не будит дискретную видеокарту (dGPU) из сна D3."
@@ -1128,7 +1143,9 @@ public sealed class ExtraForm : NForm
             var corner = SettingsManager.Get(TelemetryOverlayForm.CornerSettingKey, "TopLeft");
             int ci = _cmbCorner.Items.IndexOf(corner);
             _cmbCorner.SelectedIndex = ci >= 0 ? ci : 0;
-            _tglOsdToasts.Checked = SettingsManager.Get(NHelperEngine.OsdToastsEnabledKey, 1) == 1;
+            _tglOsdToasts.Checked = _engine.OsdToastsEnabled;
+            _tglFnOsd.Checked = _engine.FnOsdEnabled;
+            _tglFnOsd.Enabled = _tglOsdToasts.Checked;
 
             // System
             _txtAcList.Text = AutoAntiCheatManager.ProcessList;

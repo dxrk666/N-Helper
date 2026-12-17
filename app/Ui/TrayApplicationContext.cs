@@ -72,7 +72,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _engine.TelemetryUpdated += OnTelemetryUpdated;
         _engine.StateChanged += OnStateChanged;
         _engine.ModeOsdRequested += OnModeOsdRequested;
-        _engine.StatusOsdRequested += OnStatusOsdRequested;
+        _engine.RichStatusOsdRequested += OnRichStatusOsdRequested;
         _engine.ToggleMainPopupRequested += OnToggleMainPopupRequested;
         _engine.ToggleOverlayRequested += OnToggleOverlayRequested;
         _engine.KeepAwakeRequested += OnKeepAwakeRequested;
@@ -390,7 +390,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void OnTelemetryUpdated(NTelemetrySnapshot snapshot) => RunOnUi(() => RefreshTrayIcon(force: false));
     private void OnStateChanged() => RunOnUi(() => { RebuildTrayMenu(force: false); RefreshTrayIcon(force: false); });
     private void OnModeOsdRequested(PowerProfile mode, string? sub) => RunOnUi(() => _osd.ShowMode(mode, sub));
-    private void OnStatusOsdRequested(string title, string? sub) => RunOnUi(() => _osd.ShowStatus(title, sub));
+    private void OnRichStatusOsdRequested(string title, string? sub, OsdBadgeKind badge) => RunOnUi(() => _osd.ShowStatus(title, sub, badge));
     private void OnToggleMainPopupRequested() => RunOnUi(ToggleMainPopup);
     private void OnToggleOverlayRequested(bool enabled) => RunOnUi(() => SetOverlayVisible(enabled));
     private void OnKeepAwakeRequested(bool disp, bool sys) => RunOnUi(() => KeepAwake.Apply(disp, sys));
@@ -421,7 +421,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _engine.TelemetryUpdated -= OnTelemetryUpdated;
         _engine.StateChanged -= OnStateChanged;
         _engine.ModeOsdRequested -= OnModeOsdRequested;
-        _engine.StatusOsdRequested -= OnStatusOsdRequested;
+        _engine.RichStatusOsdRequested -= OnRichStatusOsdRequested;
         _engine.ToggleMainPopupRequested -= OnToggleMainPopupRequested;
         _engine.ToggleOverlayRequested -= OnToggleOverlayRequested;
         _engine.KeepAwakeRequested -= OnKeepAwakeRequested;

@@ -12,18 +12,29 @@ using NHelper.Managers;
 
 namespace NHelper.Engine;
 
+public enum OsdBadgeKind
+{
+    Default = 0,
+    MicOn = 1,
+    MicOff = 2,
+    TouchpadOn = 3,
+    TouchpadOff = 4
+}
+
 internal interface IInputEventsHost
 {
     bool IsPreviewMode { get; }
     bool OverlayEnabled { get; }
     bool WinKeyLocked { get; }
     bool OsdToastsEnabled { get; }
+    bool FnOsdEnabled { get; }
 
     Task CyclePowerModeAsync();
     void SetOverlayEnabled(bool enabled);
     void SetWinKeyLock(bool locked, bool showOsd);
     void RequestToggleMainPopup();
     void RequestStatusOsd(string title, string? subtitle);
+    void RequestStatusOsd(string title, string? subtitle, OsdBadgeKind badge);
     void HandleSystemResume();
     void HandlePowerSourceChanged(bool acOnline);
 }
@@ -32,16 +43,21 @@ internal sealed class InputEventsCoordinator : IDisposable
 {
     internal const long NitroKeyDebounceMs = 350;
     internal const long ModeKeyDebounceMs = 400;
+    internal const long FnOsdDebounceMs = 180;
+    internal const string TouchpadDeviceKey = "touchpad";
 
     private readonly IInputEventsHost _host;
     private readonly CancellationToken _stopToken;
     private readonly KeyEventDebouncer _nitroKeyDebouncer;
     private readonly KeyEventDebouncer _modeKeyDebouncer;
+    private readonly FnToggleStateTracker _micOsdTracker;
+    private readonly FnToggleStateTracker _touchpadOsdTracker;
     private readonly Func<string> _getNitroKeyAction;
 
     private NitroKeyHook? _nitroHook;
     private GlobalHotkeyManager? _hotkeyManager;
     private MicrophoneWatcher? _micWatcher;
+    private TouchpadWatcher? _touchpadWatcher;
     private volatile bool _lastAcOnline = true;
     private int _started;
     private int _unhooked;
@@ -59,6 +75,8 @@ internal sealed class InputEventsCoordinator : IDisposable
         _stopToken = stopToken;
         _nitroKeyDebouncer = new KeyEventDebouncer(NitroKeyDebounceMs, clockMs);
         _modeKeyDebouncer = new KeyEventDebouncer(ModeKeyDebounceMs, clockMs);
+        _micOsdTracker = new FnToggleStateTracker(FnOsdDebounceMs, clockMs);
+        _touchpadOsdTracker = new FnToggleStateTracker(FnOsdDebounceMs, clockMs);
         _getNitroKeyAction = getNitroKeyAction ?? (() => SettingsManager.Get(NHelperEngine.NitroKeyActionKey, "open"));
     }
 
@@ -83,11 +101,44 @@ internal sealed class InputEventsCoordinator : IDisposable
             Logger.Warn("Engine: NitroKeyHook initialization failed.", ex);
         }
 
-        // Watch Acer WMI APGeEvent for the physical Mode key (ANV16-41 / AN515 WMI transport)
+        byte? touchpadHotkey = null;
+        try
+        {
+            touchpadHotkey = AcerCapabilitiesProvider.Current.Smbios.TouchpadHotkey;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: could not resolve SMBIOS touchpad hotkey.", ex);
+        }
+
+        // Seed touchpad baseline from authoritative EC firmware (APGeAction) when available,
+        // falling back to Windows Precision TouchPad registry state before watchers start.
+        bool? firmwareTouchpadInitial = TouchpadWatcher.ReadFirmwareEnabled(touchpadHotkey, AcerWmiManager.Transport);
+        bool? registryTouchpadInitial = null;
+        try
+        {
+            _touchpadWatcher = new TouchpadWatcher();
+            registryTouchpadInitial = _touchpadWatcher.InitialState;
+            if (!_touchpadWatcher.IsSupported)
+            {
+                _touchpadWatcher.Dispose();
+                _touchpadWatcher = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: TouchpadWatcher initialization failed.", ex);
+            _touchpadWatcher = null;
+        }
+
+        _touchpadOsdTracker.ResetBaseline(TouchpadDeviceKey, firmwareTouchpadInitial ?? registryTouchpadInitial);
+
+        // Watch Acer WMI APGeEvent for the physical Mode key and Fn+Touchpad (ANV16-41 / AN515 WMI transport)
         try
         {
             FirmwareEvents.ModeKeyPressed += OnFirmwareModeKeyPressed;
-            FirmwareEvents.Start();
+            FirmwareEvents.TouchpadToggled += HandleFirmwareTouchpadToggled;
+            FirmwareEvents.Start(touchpadHotkey);
         }
         catch (Exception ex)
         {
@@ -110,18 +161,36 @@ internal sealed class InputEventsCoordinator : IDisposable
         SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
         AppEvents.HotkeysChanged += RegisterHotkeys;
 
-        // Start push-based microphone pin guard
+        // Start push-based microphone pin guard & built-in Fn mute OSD watcher
         try
         {
             MicrophoneManager.MigrateLegacyPin();
             _micWatcher = new MicrophoneWatcher();
             _micWatcher.Changed += EnforceMicPins;
+            _micWatcher.DefaultDeviceBaselineChanged += HandleMicBaseline;
+            _micWatcher.MuteNotification += HandleMicMuteNotification;
             _micWatcher.Sync();
             EnforceMicPins();
         }
         catch (Exception ex)
         {
             Logger.Warn("Engine: MicrophoneWatcher initialization failed.", ex);
+        }
+
+        // Start event-driven Windows Precision TouchPad Fn OSD watcher
+        if (_touchpadWatcher != null)
+        {
+            try
+            {
+                _touchpadWatcher.BaselineReset += HandleTouchpadBaseline;
+                _touchpadWatcher.StateChanged += HandleTouchpadStateChanged;
+                _touchpadWatcher.Start();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Engine: TouchpadWatcher start failed.", ex);
+                DisposeTouchpadWatcher();
+            }
         }
     }
 
@@ -267,6 +336,98 @@ internal sealed class InputEventsCoordinator : IDisposable
         _ = _host.CyclePowerModeAsync();
     }
 
+    internal void HandleMicBaseline(string? deviceId, bool? muted)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        _micOsdTracker.ResetBaseline(deviceId, muted);
+    }
+
+    internal void HandleMicMuteNotification(string deviceId, bool muted, bool isSelfContext)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        if (string.IsNullOrWhiteSpace(deviceId))
+            return;
+
+        if (isSelfContext)
+        {
+            _micOsdTracker.SyncStateSilently(muted, deviceId);
+            return;
+        }
+
+        if (!_host.OsdToastsEnabled || !_host.FnOsdEnabled)
+        {
+            _micOsdTracker.SyncStateSilently(muted, deviceId);
+            return;
+        }
+
+        if (!_micOsdTracker.TryProcessTransition(muted, deviceId))
+            return;
+
+        EmitMicOsd(muted);
+    }
+
+    internal void HandleTouchpadBaseline(bool? initialState)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        _touchpadOsdTracker.ResetBaseline(TouchpadDeviceKey, initialState);
+    }
+
+    internal void HandleTouchpadStateChanged(bool enabled)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        if (!_host.OsdToastsEnabled || !_host.FnOsdEnabled)
+        {
+            _touchpadOsdTracker.SyncStateSilently(enabled, TouchpadDeviceKey);
+            return;
+        }
+
+        if (!_touchpadOsdTracker.TryProcessTransition(enabled, TouchpadDeviceKey))
+            return;
+
+        EmitTouchpadOsd(enabled);
+    }
+
+    internal void HandleFirmwareTouchpadToggled(bool enabled)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        if (!_host.OsdToastsEnabled || !_host.FnOsdEnabled)
+        {
+            _touchpadOsdTracker.SyncStateSilently(enabled, TouchpadDeviceKey);
+            return;
+        }
+
+        if (!_touchpadOsdTracker.TryProcessTransition(enabled, TouchpadDeviceKey, emitIfUnseeded: true))
+            return;
+
+        EmitTouchpadOsd(enabled);
+    }
+
+    private void EmitTouchpadOsd(bool enabled)
+    {
+        _host.RequestStatusOsd(
+            Loc.Get("NH_OsdTouchpadTitle"),
+            enabled ? Loc.Get("NH_OsdTouchpadOn") : Loc.Get("NH_OsdTouchpadOff"),
+            enabled ? OsdBadgeKind.TouchpadOn : OsdBadgeKind.TouchpadOff);
+    }
+
+    private void EmitMicOsd(bool muted)
+    {
+        _host.RequestStatusOsd(
+            Loc.Get("NH_OsdMicTitle"),
+            muted ? Loc.Get("NH_OsdMicOff") : Loc.Get("NH_OsdMicOn"),
+            muted ? OsdBadgeKind.MicOff : OsdBadgeKind.MicOn);
+    }
+
     private void OnGlobalHotkeyPressed(int id)
     {
         switch (id)
@@ -280,15 +441,34 @@ internal sealed class InputEventsCoordinator : IDisposable
             case NHelperEngine.HotkeyIdMuteMic:
                 _ = Task.Run(() =>
                 {
-                    var mics = MicrophoneManager.Enumerate();
-                    bool muteTarget = mics.Any(m => !m.Muted);
-                    foreach (var m in mics) MicrophoneManager.SetMute(m.Id, muteTarget);
-                    if (_host.OsdToastsEnabled)
+                    try
                     {
-                        _host.RequestStatusOsd(
-                            Loc.IsRussian ? "Микрофон" : "Microphone",
-                            muteTarget ? (Loc.IsRussian ? "Отключён (Mute)" : "Muted")
-                                       : (Loc.IsRussian ? "Включён" : "Unmuted"));
+                        var mics = MicrophoneManager.Enumerate();
+                        if (mics.Count == 0) return;
+
+                        bool muteTarget = mics.Any(m => !m.Muted);
+                        _micOsdTracker.SyncStateSilently(muteTarget);
+
+                        bool anySucceeded = false;
+                        foreach (var m in mics)
+                        {
+                            if (MicrophoneManager.SetMute(m.Id, muteTarget, MicrophoneManager.InternalMuteEventContext))
+                                anySucceeded = true;
+                        }
+
+                        if (!anySucceeded)
+                        {
+                            var fallback = MicrophoneManager.ReadDefaultCaptureState();
+                            _micOsdTracker.ResetBaseline(fallback?.Id, fallback?.Muted);
+                            return;
+                        }
+
+                        if (_host.OsdToastsEnabled)
+                            EmitMicOsd(muteTarget);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn("Microphone: hotkey mute toggle failed.", ex);
                     }
                 });
                 break;
@@ -310,9 +490,11 @@ internal sealed class InputEventsCoordinator : IDisposable
             return;
 
         FirmwareEvents.ModeKeyPressed -= OnFirmwareModeKeyPressed;
+        FirmwareEvents.TouchpadToggled -= HandleFirmwareTouchpadToggled;
         FirmwareEvents.Stop();
         SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
         AppEvents.HotkeysChanged -= RegisterHotkeys;
+        DisposeTouchpadWatcher();
     }
 
     public void Dispose()
@@ -321,10 +503,13 @@ internal sealed class InputEventsCoordinator : IDisposable
             return;
 
         UnhookEvents();
+        DisposeTouchpadWatcher();
 
         if (_micWatcher != null)
         {
             _micWatcher.Changed -= EnforceMicPins;
+            _micWatcher.DefaultDeviceBaselineChanged -= HandleMicBaseline;
+            _micWatcher.MuteNotification -= HandleMicMuteNotification;
             try { _micWatcher.Dispose(); } catch { }
             _micWatcher = null;
         }
@@ -342,6 +527,17 @@ internal sealed class InputEventsCoordinator : IDisposable
             _nitroHook.ModeKeyPressed -= OnHidModeKeyPressed;
             try { _nitroHook.Dispose(); } catch { }
             _nitroHook = null;
+        }
+    }
+
+    private void DisposeTouchpadWatcher()
+    {
+        var watcher = Interlocked.Exchange(ref _touchpadWatcher, null);
+        if (watcher != null)
+        {
+            watcher.BaselineReset -= HandleTouchpadBaseline;
+            watcher.StateChanged -= HandleTouchpadStateChanged;
+            try { watcher.Dispose(); } catch { }
         }
     }
 }

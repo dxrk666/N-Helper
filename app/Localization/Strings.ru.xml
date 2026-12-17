@@ -688,4 +688,13 @@
     <sys:String x:Key="NH_BiosLoadDefaultsWarningBody">Сброс BIOS к заводским настройкам может изменить Secure Boot, TPM, режим накопителей (VMD/AHCI) или порядок загрузки. На зашифрованных дисках это может вызвать запрос ключа восстановления BitLocker (BitLocker Recovery Key) при следующей перезагрузке.&#10;&#10;Убедитесь, что у вас есть ключ восстановления BitLocker. Сбросить BIOS по умолчанию?</sys:String>
     <sys:String x:Key="NH_BiosLoadDefaultsConfirmRequired">Заблокировано: сброс BIOS по умолчанию требует подтверждения предупреждения о BitLocker Recovery Key / Secure Boot.</sys:String>
     <sys:String x:Key="NH_BootLogoUserActionRequired">Изменение Boot Logo выполняется только по явному действию пользователя.</sys:String>
+
+    <!-- Встроенные Fn OSD (Микрофон и Тачпад) -->
+    <sys:String x:Key="NH_FnOsd">Fn OSD (микрофон и тачпад)</sys:String>
+    <sys:String x:Key="NH_OsdMicTitle">Микрофон</sys:String>
+    <sys:String x:Key="NH_OsdMicOn">Включён</sys:String>
+    <sys:String x:Key="NH_OsdMicOff">Выключен</sys:String>
+    <sys:String x:Key="NH_OsdTouchpadTitle">Тачпад</sys:String>
+    <sys:String x:Key="NH_OsdTouchpadOn">Включён</sys:String>
+    <sys:String x:Key="NH_OsdTouchpadOff">Выключен</sys:String>
 </ResourceDictionary>

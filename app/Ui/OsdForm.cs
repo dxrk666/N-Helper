@@ -6,6 +6,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using NHelper.Engine;
 using NHelper.Enums;
 using NHelper.Localization;
 
@@ -32,6 +33,12 @@ public sealed class OsdForm : Form
     private const uint SWP_NOACTIVATE = 0x0010;
     private const int SW_HIDE = 0;
     private const int SW_SHOWNOACTIVATE = 4;
+
+    /// <summary>
+    /// Semantic non-mode danger red (#DC2626) used for muted/disabled Fn OSD badges;
+    /// deliberately distinct from Performance mode LED red (#F0283C) and maintains >= 4.5:1 AA contrast with white.
+    /// </summary>
+    internal static readonly Color FnOffDangerRed = Color.FromArgb(220, 38, 38);
 
     private readonly System.Windows.Forms.Timer _animTimer;
     private readonly Stopwatch _clock = new();
@@ -79,14 +86,60 @@ public sealed class OsdForm : Form
             PowerProfile.Turbo => Loc.Get("Loc_ModeTurbo"),
             _ => profile.ToString()
         };
-        ShowToast(title, subtitle ?? "N-Helper", NTheme.GetModeColor(profile));
+        ShowToast(title, subtitle ?? "N-Helper", NTheme.GetModeColor(profile), icon: null);
     }
 
     public void ShowStatus(string title, string? subtitle = null) =>
-        ShowToast(title, subtitle ?? "N-Helper", NTheme.Current.Accent);
+        ShowStatus(title, subtitle, OsdBadgeKind.Default);
 
-    public Bitmap RenderToastBitmap(string title, string subtitle, Color accent, float scale = 1f)
+    public void ShowStatus(string title, string? subtitle, OsdBadgeKind badge)
     {
+        var (badgeColor, icon) = ResolveBadgeStyle(badge, NTheme.IsDarkMode);
+        ShowToast(title, subtitle ?? "N-Helper", badgeColor, icon);
+    }
+
+    internal static (Color BadgeColor, NIconKind? Icon) ResolveBadgeStyle(OsdBadgeKind badge, bool isDark) => badge switch
+    {
+        OsdBadgeKind.MicOn => (NTheme.InfoBlue, NIconKind.MicOn),
+        OsdBadgeKind.MicOff => (FnOffDangerRed, NIconKind.MicOff),
+        OsdBadgeKind.TouchpadOn => (NTheme.InfoBlue, NIconKind.TouchpadOn),
+        OsdBadgeKind.TouchpadOff => (FnOffDangerRed, NIconKind.TouchpadOff),
+        _ => (NTheme.GetPalette(isDark, NTheme.Accent).Accent, null)
+    };
+
+    internal static (Color CardFill, Color TitleColor, Color SubtitleColor, Color BorderColor) ResolveCardColors(Color accent, bool isDark)
+    {
+        if (isDark)
+        {
+            return (
+                CardFill: Color.FromArgb(236, 22, 22, 26),
+                TitleColor: Color.FromArgb(245, 245, 248),
+                SubtitleColor: Color.FromArgb(168, 168, 180),
+                BorderColor: NTheme.WithAlpha(accent, 190));
+        }
+
+        var lightCardBase = Color.FromArgb(248, 249, 252);
+        var adaptedBorder = NTheme.EnsureContrast(accent, lightCardBase, 3.0);
+        return (
+            CardFill: Color.FromArgb(244, lightCardBase.R, lightCardBase.G, lightCardBase.B),
+            TitleColor: NTheme.DarkInk,
+            SubtitleColor: Color.FromArgb(72, 76, 92),
+            BorderColor: NTheme.WithAlpha(adaptedBorder, 215));
+    }
+
+    internal static Color GetContrastingIconColor(Color badgeColor) =>
+        NTheme.GetContrastRatio(Color.White, badgeColor) >= NTheme.GetContrastRatio(NTheme.DarkInk, badgeColor)
+            ? Color.White
+            : NTheme.DarkInk;
+
+    public Bitmap RenderToastBitmap(string title, string subtitle, Color accent, float scale = 1f) =>
+        RenderToastBitmap(title, subtitle, accent, scale, icon: null);
+
+    public Bitmap RenderToastBitmap(string title, string subtitle, Color accent, float scale, NIconKind? icon)
+    {
+        bool isDark = NTheme.IsDarkMode;
+        var (cardFill, titleColor, subtitleColor, borderColor) = ResolveCardColors(accent, isDark);
+
         int w = (int)Math.Round(276 * scale);
         int h = (int)Math.Round(64 * scale);
         var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
@@ -99,21 +152,24 @@ public sealed class OsdForm : Form
         var rect = new RectangleF(1f, 1f, w - 2.5f, h - 2.5f);
         float radius = 14f * scale;
         using var path = NTheme.CreateRoundedRect(rect, radius);
-        using var bg = new SolidBrush(Color.FromArgb(236, 22, 22, 26));
-        using var border = new Pen(NTheme.WithAlpha(accent, 190), 1.6f * scale);
+        using var bg = new SolidBrush(cardFill);
+        using var border = new Pen(borderColor, 1.6f * scale);
         g.FillPath(bg, path);
         g.DrawPath(border, path);
 
         float badgeSz = 36f * scale;
         var badgeRect = new RectangleF(14f * scale, (h - badgeSz) / 2f, badgeSz, badgeSz);
-        NLogoRenderer.DrawBadge(g, badgeRect, accent);
+        if (icon is NIconKind iconKind)
+            DrawIconBadge(g, badgeRect, accent, iconKind, scale, isDark);
+        else
+            NLogoRenderer.DrawBadge(g, badgeRect, accent);
 
         float textX = badgeRect.Right + 12f * scale;
         float textW = w - textX - 12f * scale;
         using var titleFont = new Font("Segoe UI", 12.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
         using var subFont = new Font("Segoe UI", 10.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var titleBrush = new SolidBrush(Color.FromArgb(245, 245, 248));
-        using var subBrush = new SolidBrush(Color.FromArgb(168, 168, 180));
+        using var titleBrush = new SolidBrush(titleColor);
+        using var subBrush = new SolidBrush(subtitleColor);
         using var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
 
         g.DrawString(title, titleFont, titleBrush, new RectangleF(textX, 13f * scale, textW, 22f * scale), sf);
@@ -122,12 +178,50 @@ public sealed class OsdForm : Form
         return bmp;
     }
 
-    private void ShowToast(string title, string subtitle, Color accent)
+    private static void DrawIconBadge(Graphics g, RectangleF bounds, Color badgeColor, NIconKind iconKind, float scale, bool isDark)
+    {
+        float size = Math.Min(bounds.Width, bounds.Height);
+        float pad = Math.Max(0.75f, size * 0.04f);
+        var circle = new RectangleF(
+            bounds.X + (bounds.Width - size) / 2f + pad,
+            bounds.Y + (bounds.Height - size) / 2f + pad,
+            size - pad * 2f,
+            size - pad * 2f);
+
+        // Soft outer glow matching NLogoRenderer badge elevation
+        var glowRect = RectangleF.Inflate(circle, 2.5f * scale, 2.5f * scale);
+        using (var glowBrush = new SolidBrush(NTheme.WithAlpha(badgeColor, isDark ? 42 : 34)))
+            g.FillEllipse(glowBrush, glowRect);
+
+        var iconFg = GetContrastingIconColor(badgeColor);
+        bool darkGlyph = iconFg == NTheme.DarkInk;
+        var topColor = NTheme.Blend(badgeColor, Color.White, darkGlyph ? 0.08f : 0.04f);
+        var botColor = NTheme.Blend(badgeColor, darkGlyph ? NTheme.DarkInk : Color.Black, darkGlyph ? 0.08f : 0.14f);
+        using (var fillBrush = new LinearGradientBrush(circle, topColor, botColor, LinearGradientMode.Vertical))
+            g.FillEllipse(fillBrush, circle);
+
+        var rimColor = !isDark
+            ? (darkGlyph ? NTheme.WithAlpha(NTheme.DarkInk, 68) : NTheme.WithAlpha(NTheme.Blend(badgeColor, Color.Black, 0.25f), 110))
+            : (darkGlyph ? NTheme.WithAlpha(NTheme.DarkInk, 64) : NTheme.WithAlpha(Color.White, 48));
+        using (var rimPen = new Pen(rimColor, Math.Max(1f, size * 0.03f)))
+            g.DrawEllipse(rimPen, circle);
+
+        float iconSz = size * 0.56f;
+        var iconRect = new RectangleF(
+            circle.X + (circle.Width - iconSz) / 2f,
+            circle.Y + (circle.Height - iconSz) / 2f,
+            iconSz,
+            iconSz);
+        // NVectorIcons.Draw scales stroke linearly by (iconRect / 18f), so pass unscaled base stroke 1.85f.
+        NVectorIcons.Draw(g, iconKind, iconRect, iconFg, 1.85f);
+    }
+
+    private void ShowToast(string title, string subtitle, Color accent, NIconKind? icon = null)
     {
         if (IsDisposed) return;
         if (InvokeRequired)
         {
-            try { BeginInvoke(new Action(() => ShowToast(title, subtitle, accent))); }
+            try { BeginInvoke(new Action(() => ShowToast(title, subtitle, accent, icon))); }
             catch { }
             return;
         }
@@ -136,7 +230,7 @@ public sealed class OsdForm : Form
         float scale = DeviceDpi > 0 ? DeviceDpi / 96f : 1f;
 
         _bitmap?.Dispose();
-        _bitmap = RenderToastBitmap(title, subtitle, accent, scale);
+        _bitmap = RenderToastBitmap(title, subtitle, accent, scale, icon);
 
         int x = screen.WorkingArea.Left + (screen.WorkingArea.Width - _bitmap.Width) / 2;
         int y = screen.WorkingArea.Bottom - _bitmap.Height - (int)Math.Round(42 * scale);

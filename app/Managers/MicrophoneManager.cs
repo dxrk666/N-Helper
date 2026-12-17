@@ -23,11 +23,20 @@ internal static class MicrophoneManager
     /// <summary>One volume step is ~2% on a 51-step endpoint; this is the tolerance for "unchanged".</summary>
     public const double KeepTolerance = 0.015;
 
+    /// <summary>
+    /// Context GUID passed to <see cref="IAudioEndpointVolume.SetMute"/> when N-Helper itself toggles mute,
+    /// allowing <see cref="MicrophoneWatcher"/> to ignore self-initiated hotkey callbacks.
+    /// </summary>
+    internal static readonly Guid InternalMuteEventContext = new("7A9E4B2D-6C15-4D83-9F2A-1B3E5D7C8A90");
+
     private const string PinsKey = "MicPins";
-    private const int DataFlowCapture = 1;
-    private const int RoleConsole = 1;
-    private const int StateActive = 0x1;
+    internal const int DataFlowCapture = 1;
+    internal const int RoleConsole = 0;        // ERole.eConsole
+    internal const int RoleMultimedia = 1;     // ERole.eMultimedia
+    internal const int RoleCommunications = 2; // ERole.eCommunications
+    internal const int StateActive = 0x1;
     private const int ClsContextAll = 23;
+    private const int ENotFound = unchecked((int)0x80070490);
 
     private static readonly Guid IidAudioEndpointVolume = new("5CDF2C82-841E-4546-9722-0CF74078229A");
     private static readonly object PinGate = new();
@@ -95,7 +104,7 @@ internal static class MicrophoneManager
         {
             if (string.IsNullOrWhiteSpace(id))
             {
-                if (enumerator.GetDefaultAudioEndpoint(DataFlowCapture, RoleConsole, out device) != 0)
+                if (enumerator.GetDefaultAudioEndpoint(DataFlowCapture, RoleMultimedia, out device) != 0)
                     return null;
             }
             else if (enumerator.GetDevice(id, out device) != 0)
@@ -115,6 +124,87 @@ internal static class MicrophoneManager
             if (device is not null) Marshal.ReleaseComObject(device);
             Marshal.ReleaseComObject(enumerator);
         }
+    }
+
+    /// <summary>
+    /// Safely reads the default capture endpoint's ID and mute state (checking eConsole = 0 first,
+    /// then falling back to eMultimedia = 1 and eCommunications = 2). Returns null silently if no
+    /// active capture device exists or Core Audio fails.
+    /// </summary>
+    internal static (string Id, bool Muted)? ReadDefaultCaptureState()
+    {
+        var enumerator = Enumerator();
+        if (enumerator is null) return null;
+
+        IMMDevice? device = null;
+        IAudioEndpointVolume? volume = null;
+        try
+        {
+            if (!TryGetDefaultCaptureDevice(enumerator, out device) || device is null)
+                return null;
+
+            int idHr = device.GetId(out var id);
+            if (idHr != 0 || string.IsNullOrWhiteSpace(id))
+            {
+                if (idHr != 0) Logger.Warn($"Microphone: default capture GetId returned 0x{idHr:X8}.");
+                return null;
+            }
+
+            var iid = IidAudioEndpointVolume;
+            int actHr = device.Activate(ref iid, ClsContextAll, IntPtr.Zero, out var pointer);
+            if (actHr != 0 || pointer == IntPtr.Zero)
+            {
+                if (actHr != 0) Logger.Warn($"Microphone: default capture Activate returned 0x{actHr:X8}.");
+                return null;
+            }
+
+            volume = (IAudioEndpointVolume)Marshal.GetObjectForIUnknown(pointer);
+            Marshal.Release(pointer);
+
+            int muteHr = volume.GetMute(out var muted);
+            if (muteHr != 0)
+            {
+                Logger.Warn($"Microphone: default capture GetMute returned 0x{muteHr:X8}.");
+                return null;
+            }
+
+            return (id, muted != 0);
+        }
+        catch (COMException ex) when (ex.HResult == ENotFound)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Microphone: could not read the default capture device state.", ex);
+            return null;
+        }
+        finally
+        {
+            if (volume is not null) Marshal.ReleaseComObject(volume);
+            if (device is not null) Marshal.ReleaseComObject(device);
+            Marshal.ReleaseComObject(enumerator);
+        }
+    }
+
+    private static bool TryGetDefaultCaptureDevice(IMMDeviceEnumerator enumerator, out IMMDevice? device)
+    {
+        ReadOnlySpan<int> roles = [RoleConsole, RoleMultimedia, RoleCommunications];
+        foreach (var role in roles)
+        {
+            int hr = enumerator.GetDefaultAudioEndpoint(DataFlowCapture, role, out device);
+            if (hr == 0 && device is not null)
+                return true;
+
+            if (device is not null)
+            {
+                Marshal.ReleaseComObject(device);
+                device = null;
+            }
+        }
+
+        device = null;
+        return false;
     }
 
     public static bool SetLevel(string id, double level)
@@ -138,13 +228,26 @@ internal static class MicrophoneManager
         }
     }
 
-    public static bool SetMute(string id, bool muted)
+    public static bool SetMute(string id, bool muted, Guid? eventContext = null)
     {
         if (Volume(id) is not { } volume) return false;
 
         try
         {
-            var hr = volume.SetMute(muted ? 1 : 0, IntPtr.Zero);
+            int hr;
+            if (eventContext.HasValue)
+            {
+                unsafe
+                {
+                    Guid ctx = eventContext.Value;
+                    hr = volume.SetMute(muted ? 1 : 0, (IntPtr)(&ctx));
+                }
+            }
+            else
+            {
+                hr = volume.SetMute(muted ? 1 : 0, IntPtr.Zero);
+            }
+
             if (hr != 0) Logger.Warn($"Microphone: the mute write returned 0x{hr:X8}.");
             return hr == 0;
         }

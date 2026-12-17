@@ -127,6 +127,12 @@ internal static class AcerWmiProtocol
         ((ulong)(on ? UsbChargingOn : UsbChargingOff) << 8) |
         ((ulong)floor << 16);
 
+    /// <summary><c>APGeAction.GetFunction</c> query for a hotkey-backed device state (e.g. touchpad 0x83 -> 0x00028301).</summary>
+    public static uint DeviceStateQuery(byte function) => ((uint)function << 8) | 0x20001u;
+
+    /// <summary>Decodes bit 17 of a <c>DeviceStateQuery</c> <c>APGeAction.GetFunction</c> response.</summary>
+    public static bool DeviceStateEnabled(ulong output) => (output & 0x20000UL) != 0;
+
     public static ulong PowerModePayload(PowerProfile profile) => ((ulong)profile << 8) | PowerModeOpcode;
 
     public static ulong FanSpeedPayload(ulong deviceMask, int percent) => deviceMask | ((ulong)percent << 8);

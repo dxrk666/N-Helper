@@ -25,6 +25,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 {
     public const string NitroKeyActionKey = "NitroKeyAction"; // "open" | "cycle" | "off"
     public const string OsdToastsEnabledKey = "OsdToastsEnabled";
+    public const string FnOsdEnabledKey = "FnOsdEnabled";
     public const string FanModeKey = "FanProfileMode";
     public const string WhisperModeKey = "GpuWhisperMode";
     public const string BatteryLimit80Key = "BatteryLimit80";
@@ -156,6 +157,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public bool WinKeyLocked { get; private set; }
     public bool OverlayEnabled { get; private set; }
     public bool OsdToastsEnabled { get; private set; } = true;
+    public bool FnOsdEnabled { get; private set; } = true;
     public bool AntiThrottleEnabled { get; private set; } = true;
     public int AntiThrottleThresholdC { get; private set; } = 90;
     public string FanRampPreset
@@ -222,6 +224,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public event Action? StateChanged;
     public event Action<PowerProfile, string?>? ModeOsdRequested;
     public event Action<string, string?>? StatusOsdRequested;
+    public event Action<string, string?, OsdBadgeKind>? RichStatusOsdRequested;
     public event Action? ToggleMainPopupRequested;
     public event Action<bool>? ToggleOverlayRequested;
     public event Action<bool, bool>? KeepAwakeRequested;
@@ -335,6 +338,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         CoolBoostEnabled = SettingsManager.Get(CoolBoostKey, 0) == 1;
         OverlayEnabled = SettingsManager.Get(TelemetryOverlayForm.VisibleSettingKey, 0) == 1;
         OsdToastsEnabled = SettingsManager.Get(OsdToastsEnabledKey, 1) == 1;
+        FnOsdEnabled = SettingsManager.Get(FnOsdEnabledKey, 1) == 1;
         AntiThrottleEnabled = SettingsManager.Get(AntiThrottleEnabledKey, 1) == 1;
         AntiThrottleThresholdC = Math.Clamp(SettingsManager.Get(AntiThrottleTempKey, 90), 75, 98);
         var rampPreset = NormalizeFanRampPreset(SettingsManager.Get(FanRampPresetKey, FanRamp.Balanced));
@@ -1018,11 +1022,31 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         StateChanged?.Invoke();
         if (showOsd && OsdToastsEnabled)
         {
-            StatusOsdRequested?.Invoke(
+            EmitStatusOsd(
                 "WinLock",
                 locked ? (Loc.IsRussian ? "Клавиша Win заблокирована" : "Windows key locked")
                        : (Loc.IsRussian ? "Клавиша Win разблокирована" : "Windows key unlocked"));
         }
+    }
+
+    public void SetOsdToastsEnabled(bool enabled)
+    {
+        OsdToastsEnabled = enabled;
+        SettingsManager.Save(OsdToastsEnabledKey, enabled ? 1 : 0);
+        StateChanged?.Invoke();
+    }
+
+    public void SetFnOsdEnabled(bool enabled)
+    {
+        FnOsdEnabled = enabled;
+        SettingsManager.Save(FnOsdEnabledKey, enabled ? 1 : 0);
+        StateChanged?.Invoke();
+    }
+
+    private void EmitStatusOsd(string title, string? subtitle, OsdBadgeKind badge = OsdBadgeKind.Default)
+    {
+        StatusOsdRequested?.Invoke(title, subtitle);
+        RichStatusOsdRequested?.Invoke(title, subtitle, badge);
     }
 
     public void SetOverlayEnabled(bool enabled)
@@ -1188,7 +1212,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         StateChanged?.Invoke();
         if (OsdToastsEnabled)
-            StatusOsdRequested?.Invoke(scene.Name, scene.Summary);
+            EmitStatusOsd(scene.Name, scene.Summary);
     }
 
     string? ITelemetryHost.ActiveAppProfileName => _appProfiles.ActiveAppRuleExe;
@@ -1315,7 +1339,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     void IInputEventsHost.RequestToggleMainPopup() => ToggleMainPopupRequested?.Invoke();
 
-    void IInputEventsHost.RequestStatusOsd(string title, string? subtitle) => StatusOsdRequested?.Invoke(title, subtitle);
+    void IInputEventsHost.RequestStatusOsd(string title, string? subtitle) =>
+        EmitStatusOsd(title, subtitle, OsdBadgeKind.Default);
+
+    void IInputEventsHost.RequestStatusOsd(string title, string? subtitle, OsdBadgeKind badge) =>
+        EmitStatusOsd(title, subtitle, badge);
 
     void IInputEventsHost.HandleSystemResume() => HandleSystemResume();
 

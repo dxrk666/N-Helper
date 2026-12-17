@@ -688,4 +688,13 @@
     <sys:String x:Key="NH_BiosLoadDefaultsWarningBody">Loading BIOS defaults may reset Secure Boot, TPM, storage mode (VMD/AHCI), or boot order. On encrypted drives this can trigger a Windows BitLocker Recovery Key prompt on the next restart.&#10;&#10;Make sure you have your BitLocker Recovery Key before continuing. Reset BIOS to defaults?</sys:String>
     <sys:String x:Key="NH_BiosLoadDefaultsConfirmRequired">Blocked: loading BIOS defaults requires acknowledging the BitLocker Recovery Key / Secure Boot warning.</sys:String>
     <sys:String x:Key="NH_BootLogoUserActionRequired">Boot Logo changes require an explicit user action.</sys:String>
+
+    <!-- Built-in Fn OSD (Microphone & Touchpad) -->
+    <sys:String x:Key="NH_FnOsd">Fn OSD (Microphone &amp; Touchpad)</sys:String>
+    <sys:String x:Key="NH_OsdMicTitle">Microphone</sys:String>
+    <sys:String x:Key="NH_OsdMicOn">On</sys:String>
+    <sys:String x:Key="NH_OsdMicOff">Muted</sys:String>
+    <sys:String x:Key="NH_OsdTouchpadTitle">Touchpad</sys:String>
+    <sys:String x:Key="NH_OsdTouchpadOn">Enabled</sys:String>
+    <sys:String x:Key="NH_OsdTouchpadOff">Disabled</sys:String>
 </ResourceDictionary>

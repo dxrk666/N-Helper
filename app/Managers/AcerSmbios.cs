@@ -94,6 +94,15 @@ public sealed record AcerSmbios(
         .Select(r => (byte?)r.Function)
         .LastOrDefault();
 
+    /// <summary>
+    /// The touchpad toggle hotkey: the last function in 0x81..0x9F whose value is 2 (e.g. 0x83 on
+    /// Nitro ANV16-41). Null when the firmware has no such function.
+    /// </summary>
+    public byte? TouchpadHotkey => HotkeyFunctions
+        .Where(r => r.Function is >= 0x81 and <= 0x9F && r.Value == 0x0002)
+        .Select(r => (byte?)r.Function)
+        .LastOrDefault();
+
     public bool HasHotkeyFunction(byte function) =>
         HotkeyFunctions.Any(r => r.Function == function);
 
