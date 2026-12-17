@@ -23,15 +23,50 @@ namespace NHelper.Ui;
 public sealed class FansPowerForm : NForm
 {
     private readonly NHelperEngine _engine;
+    private readonly CpuPowerActions _powerActions;
     private bool _suppressUi;
     private volatile bool _isVisible;
     private int _activeLeftTab;
     private int _intelCapLoadVersion;
+    private int _winPowerLoadVersion;
+    private bool? _lastWinPowerAc;
+    private bool _intelCapWritable;
+    private bool _applyingCpu;
     private PowerProfile? _lastIntelLoadedProfile;
     private Font? _labelRegularFont;
     private Font? _labelBoldFont;
     private Font? _cpuTelemetryFont;
     private PowerProfile _editingProfile;
+
+    internal sealed record IntOptionItem(int Value, string Label, bool IsDynamic = false)
+    {
+        public override string ToString() => Label;
+    }
+
+    internal sealed record CpuPowerActions(
+        Func<CpuPowerManager.EppSnapshot> GetEppSnapshot,
+        Func<CpuPowerManager.BoostModeSnapshot> GetBoostModeSnapshot,
+        Func<int, Task<CpuPowerManager.EppApplyResult>> ApplyEppAsync,
+        Func<int, Task<CpuPowerManager.BoostApplyResult>> ApplyBoostModeAsync,
+        Func<PowerProfile, bool, AmdSmuLimits, string, Task<AmdSmuApplyResult>> ApplyAmdSmuAsync,
+        Func<PowerProfile, int, int, Task<CpuPowerCap.Result>> ApplyIntelCapAsync,
+        bool SkipPreviewPowerShortCircuit = false);
+
+    private static readonly IntOptionItem[] StandardEppOptions =
+    {
+        new(0, "0% — Max Performance"),
+        new(33, "33% — Performance"),
+        new(50, "50% — Balanced"),
+        new(80, "80% — Power Saver")
+    };
+
+    private static readonly IntOptionItem[] StandardBoostOptions =
+    {
+        new(0, "Disabled (0)"),
+        new(1, "Enabled (1)"),
+        new(2, "Aggressive (2)"),
+        new(4, "Efficient Aggressive (4)")
+    };
 
     // Left Column
     private NTabStrip _leftTabs = null!;
@@ -45,7 +80,7 @@ public sealed class FansPowerForm : NForm
     private NComboBox _cmbEpp = null!;
     private Label _lblBoostTitle = null!;
     private NComboBox _cmbBoost = null!;
-    private NTileButton? _btnApplyCpu;
+    private NTileButton _btnApplyCpu = null!;
     private NTileButton? _btnResetCpu;
     private Label _lblCpuFeedback = null!;
 
@@ -128,8 +163,14 @@ public sealed class FansPowerForm : NForm
     };
 
     public FansPowerForm(NHelperEngine engine)
+        : this(engine, null)
+    {
+    }
+
+    internal FansPowerForm(NHelperEngine engine, CpuPowerActions? powerActions)
     {
         _engine = engine;
+        _powerActions = powerActions ?? CreateDefaultPowerActions(engine);
         _editingProfile = engine.CurrentProfile;
         ShowInTaskbar = false;
         Text = Loc.Get("NH_FansWindowTitle");
@@ -422,14 +463,8 @@ public sealed class FansPowerForm : NForm
         y += S(20);
 
         _cmbEpp = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
-        _cmbEpp.Items.AddRange(new object[] { "0% — Max Performance", "33% — Performance", "50% — Balanced", "80% — Power Saver" });
-        _cmbEpp.SelectedIndexChanged += (_, _) =>
-        {
-            if (_suppressUi || _engine.IsPreviewMode) return;
-            int[] map = { 0, 33, 50, 80 };
-            if (_cmbEpp.SelectedIndex >= 0 && _cmbEpp.SelectedIndex < map.Length)
-                _ = CpuPowerManager.ApplyEppAsync(_engine.IsAcPower, map[_cmbEpp.SelectedIndex]);
-        };
+        foreach (var opt in StandardEppOptions)
+            _cmbEpp.Items.Add(opt);
         _pnlCpu.Controls.Add(_cmbEpp);
         y += S(34);
 
@@ -438,14 +473,8 @@ public sealed class FansPowerForm : NForm
         y += S(20);
 
         _cmbBoost = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
-        _cmbBoost.Items.AddRange(new object[] { "Disabled (0)", "Enabled (1)", "Aggressive (2)", "Efficient Aggressive (4)" });
-        _cmbBoost.SelectedIndexChanged += (_, _) =>
-        {
-            if (_suppressUi || _engine.IsPreviewMode) return;
-            int[] map = { 0, 1, 2, 4 };
-            if (_cmbBoost.SelectedIndex >= 0 && _cmbBoost.SelectedIndex < map.Length)
-                _ = CpuPowerManager.ApplyBoostModeAsync(_engine.IsAcPower, map[_cmbBoost.SelectedIndex]);
-        };
+        foreach (var opt in StandardBoostOptions)
+            _cmbBoost.Items.Add(opt);
         _pnlCpu.Controls.Add(_cmbBoost);
         y += S(38);
 
@@ -472,6 +501,7 @@ public sealed class FansPowerForm : NForm
                 CornerRadius = 7
             };
             _btnResetCpu.Click += OnResetCpuClick;
+            _pnlCpu.Controls.Add(_btnResetCpu);
 
             _btnApplyCpu = new NTileButton
             {
@@ -482,14 +512,25 @@ public sealed class FansPowerForm : NForm
                 ActiveColor = Color.Empty,
                 CornerRadius = 7
             };
-            _btnApplyCpu.Click += OnApplyCpuClick;
-
-            _pnlCpu.Controls.Add(_btnResetCpu);
-            _pnlCpu.Controls.Add(_btnApplyCpu);
-            y += S(38);
+        }
+        else
+        {
+            _btnApplyCpu = new NTileButton
+            {
+                Location = new Point(0, y),
+                Size = new Size(w, S(32)),
+                TileLayout = NTileLayout.TextOnly,
+                AccentFilled = true,
+                ActiveColor = Color.Empty,
+                CornerRadius = 7
+            };
         }
 
-        _lblCpuFeedback = MakeLabel(0, y, w, S(36));
+        _btnApplyCpu.Click += OnApplyCpuClick;
+        _pnlCpu.Controls.Add(_btnApplyCpu);
+        y += S(38);
+
+        _lblCpuFeedback = MakeLabel(0, y, w, S(46));
         _pnlCpu.Controls.Add(_lblCpuFeedback);
     }
 
@@ -759,6 +800,197 @@ public sealed class FansPowerForm : NForm
         BackColor = Color.Transparent
     };
 
+    private bool UsePreviewWindowsPowerDefaults =>
+        _engine.IsPreviewMode && !_powerActions.SkipPreviewPowerShortCircuit;
+
+    private static CpuPowerActions CreateDefaultPowerActions(NHelperEngine engine) => new(
+        GetEppSnapshot: CpuPowerManager.GetEppSnapshot,
+        GetBoostModeSnapshot: CpuPowerManager.GetBoostModeSnapshot,
+        ApplyEppAsync: CpuPowerManager.ApplyEppAsync,
+        ApplyBoostModeAsync: CpuPowerManager.ApplyBoostModeAsync,
+        ApplyAmdSmuAsync: (profile, onBattery, limits, trigger) =>
+        {
+            AmdRyzenSmuManager.SaveFor(profile, onBattery, limits);
+            SettingsManager.Save("ManageAmdSmu", 1);
+            return AmdRyzenSmuManager.ApplyAsync(profile, onBattery, limits, trigger);
+        },
+        ApplyIntelCapAsync: engine.ApplyIntelPowerCapAsync);
+
+    internal static string FormatEppOptionLabel(int percent)
+    {
+        var preset = Array.Find(StandardEppOptions, o => o.Value == percent);
+        if (preset != null) return preset.Label;
+
+        return percent switch
+        {
+            100 => "100% — Maximum Power Saving",
+            _ => $"{percent}% — Current (Windows)"
+        };
+    }
+
+    internal static string FormatBoostOptionLabel(int value, IReadOnlyList<CpuPowerManager.BoostModeOption>? osOptions = null)
+    {
+        var preset = Array.Find(StandardBoostOptions, o => o.Value == value);
+        if (preset != null) return preset.Label;
+
+        var name = value switch
+        {
+            0 => "Disabled",
+            1 => "Enabled",
+            2 => "Aggressive",
+            3 => "Efficient Enabled",
+            4 => "Efficient Aggressive",
+            5 => "Aggressive At Guaranteed",
+            6 => "Efficient Aggressive At Guaranteed",
+            _ => osOptions?.FirstOrDefault(o => o.Value == value)?.Name ?? $"Mode {value}"
+        };
+        return $"{name} ({value})";
+    }
+
+    internal void SyncEppSelection(int? eppPercent)
+    {
+        bool prevSuppress = _suppressUi;
+        _suppressUi = true;
+        try
+        {
+            var items = new List<IntOptionItem>(StandardEppOptions);
+            int selectedIndex = -1;
+
+            if (eppPercent.HasValue)
+            {
+                int clamped = Math.Clamp(eppPercent.Value, 0, 100);
+                selectedIndex = items.FindIndex(o => o.Value == clamped);
+                if (selectedIndex < 0)
+                {
+                    var dynamicItem = new IntOptionItem(clamped, FormatEppOptionLabel(clamped), IsDynamic: true);
+                    int insertAt = items.FindIndex(o => o.Value > clamped);
+                    if (insertAt < 0)
+                    {
+                        items.Add(dynamicItem);
+                        selectedIndex = items.Count - 1;
+                    }
+                    else
+                    {
+                        items.Insert(insertAt, dynamicItem);
+                        selectedIndex = insertAt;
+                    }
+                }
+            }
+
+            _cmbEpp.Items.Clear();
+            foreach (var item in items)
+                _cmbEpp.Items.Add(item);
+            _cmbEpp.SelectedIndex = selectedIndex;
+        }
+        finally
+        {
+            _suppressUi = prevSuppress;
+        }
+    }
+
+    internal void SyncBoostSelection(int? boostMode, IReadOnlyList<CpuPowerManager.BoostModeOption>? osOptions = null)
+    {
+        bool prevSuppress = _suppressUi;
+        _suppressUi = true;
+        try
+        {
+            var items = new List<IntOptionItem>(StandardBoostOptions);
+            int selectedIndex = -1;
+
+            if (boostMode.HasValue && boostMode.Value >= 0)
+            {
+                int val = boostMode.Value;
+                selectedIndex = items.FindIndex(o => o.Value == val);
+                if (selectedIndex < 0)
+                {
+                    var dynamicItem = new IntOptionItem(val, FormatBoostOptionLabel(val, osOptions), IsDynamic: true);
+                    int insertAt = items.FindIndex(o => o.Value > val);
+                    if (insertAt < 0)
+                    {
+                        items.Add(dynamicItem);
+                        selectedIndex = items.Count - 1;
+                    }
+                    else
+                    {
+                        items.Insert(insertAt, dynamicItem);
+                        selectedIndex = insertAt;
+                    }
+                }
+            }
+
+            _cmbBoost.Items.Clear();
+            foreach (var item in items)
+                _cmbBoost.Items.Add(item);
+            _cmbBoost.SelectedIndex = selectedIndex;
+        }
+        finally
+        {
+            _suppressUi = prevSuppress;
+        }
+    }
+
+    internal void ApplyWindowsPowerSnapshots(
+        CpuPowerManager.EppSnapshot eppSnap,
+        CpuPowerManager.BoostModeSnapshot boostSnap,
+        bool isAcPower)
+    {
+        int? eppValue = isAcPower ? eppSnap.AcPercent : eppSnap.DcPercent;
+        int? boostValue = isAcPower ? boostSnap.AcValue : boostSnap.DcValue;
+        SyncEppSelection(eppValue);
+        SyncBoostSelection(boostValue, boostSnap.Options);
+    }
+
+    internal int? GetSelectedEppPercent() =>
+        _cmbEpp.SelectedItem is IntOptionItem item ? item.Value : null;
+
+    internal int? GetSelectedBoostMode() =>
+        _cmbBoost.SelectedItem is IntOptionItem item ? item.Value : null;
+
+    internal Task RefreshWindowsPowerStateAsync() => LoadWindowsPowerState();
+
+    private Task LoadWindowsPowerState()
+    {
+        if (UsePreviewWindowsPowerDefaults)
+            return Task.CompletedTask;
+
+        int version = ++_winPowerLoadVersion;
+        bool isAcPower = _engine.IsAcPower;
+        _lastWinPowerAc = isAcPower;
+        return LoadWindowsPowerStateAsync(isAcPower, version);
+    }
+
+    private async Task LoadWindowsPowerStateAsync(bool isAcPower, int version)
+    {
+        try
+        {
+            var (eppSnap, boostSnap) = await Task.Run(() =>
+                (_powerActions.GetEppSnapshot(), _powerActions.GetBoostModeSnapshot()));
+
+            if (IsDisposed || version != _winPowerLoadVersion) return;
+
+            void Apply()
+            {
+                if (IsDisposed || version != _winPowerLoadVersion) return;
+                ApplyWindowsPowerSnapshots(eppSnap, boostSnap, isAcPower);
+            }
+
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(Apply)); } catch { }
+            }
+            else
+            {
+                Apply();
+            }
+        }
+        catch (Exception ex)
+        {
+            if (version == _winPowerLoadVersion)
+                _lastWinPowerAc = null;
+            Logger.Warn("UI: LoadWindowsPowerStateAsync failed.", ex);
+        }
+    }
+
     private void SwitchLeftTab(int idx)
     {
         idx = Math.Clamp(idx, 0, 2);
@@ -775,6 +1007,9 @@ public sealed class FansPowerForm : NForm
         {
             ResumeLayout(true);
         }
+
+        if (idx == 0 && !UsePreviewWindowsPowerDefaults)
+            _ = LoadWindowsPowerState();
     }
 
     private void ApplySmuPresetToSliders(string key)
@@ -815,7 +1050,7 @@ public sealed class FansPowerForm : NForm
             if (_engine.IsIntelCpu && _btnResetCpu != null)
             {
                 _btnResetCpu.Enabled = false;
-                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
+                _btnApplyCpu.Enabled = false;
                 try
                 {
                     var res = await _engine.ResetIntelPowerCapAsync(_engine.CurrentProfile);
@@ -829,8 +1064,8 @@ public sealed class FansPowerForm : NForm
                 {
                     if (!IsDisposed)
                     {
-                        _btnResetCpu.Enabled = true;
-                        if (_btnApplyCpu != null) _btnApplyCpu.Enabled = true;
+                        _btnResetCpu.Enabled = _intelCapWritable;
+                        _btnApplyCpu.Enabled = true;
                     }
                 }
             }
@@ -845,51 +1080,183 @@ public sealed class FansPowerForm : NForm
     {
         try
         {
-            if (_engine.IsAmdCpu && _sldStapm != null && _sldSlow != null && _sldFast != null && _sldCpuTemp != null)
-            {
-                var limits = new AmdSmuLimits(_sldStapm.Value, _sldSlow.Value, _sldFast.Value, _sldCpuTemp.Value);
-                AmdRyzenSmuManager.SaveFor(_engine.CurrentProfile, !_engine.IsAcPower, limits);
-                SettingsManager.Save("ManageAmdSmu", 1);
-                if (_chkSmuAuto != null) _chkSmuAuto.Checked = true;
-
-                if (_engine.IsPreviewMode)
-                {
-                    _lblCpuFeedback.Text = $"SMU Preview: {limits.StapmWatts}W / {limits.SlowPptWatts}W / {limits.FastPptWatts}W · {limits.TempLimitC}°C";
-                    return;
-                }
-
-                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
-                try
-                {
-                    var res = await AmdRyzenSmuManager.ApplyAsync(_engine.CurrentProfile, !_engine.IsAcPower, limits, "ui");
-                    if (IsDisposed) return;
-                    _lblCpuFeedback.Text = res.Message;
-                    _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
-                }
-                finally
-                {
-                    if (!IsDisposed && _btnApplyCpu != null) _btnApplyCpu.Enabled = true;
-                }
-            }
-            else if (_engine.IsIntelCpu && _sldPl1 != null && _sldPl2 != null)
-            {
-                if (_btnApplyCpu != null) _btnApplyCpu.Enabled = false;
-                try
-                {
-                    var res = await _engine.ApplyIntelPowerCapAsync(_engine.CurrentProfile, _sldPl1.Value, _sldPl2.Value);
-                    if (IsDisposed) return;
-                    _lblCpuFeedback.Text = res.Message;
-                    _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
-                }
-                finally
-                {
-                    if (!IsDisposed && _btnApplyCpu != null) _btnApplyCpu.Enabled = true;
-                }
-            }
+            await ApplyCpuSettingsAsync();
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: OnApplyCpuClick failed.", ex);
+        }
+    }
+
+    internal async Task ApplyCpuSettingsAsync()
+    {
+        if (_applyingCpu || IsDisposed) return;
+
+        int? selectedEpp = GetSelectedEppPercent();
+        int? selectedBoost = GetSelectedBoostMode();
+
+        if (UsePreviewWindowsPowerDefaults)
+        {
+            var previewParts = new List<string>();
+            if (_engine.IsAmdCpu && _sldStapm != null && _sldSlow != null && _sldFast != null && _sldCpuTemp != null)
+            {
+                var limits = new AmdSmuLimits(_sldStapm.Value, _sldSlow.Value, _sldFast.Value, _sldCpuTemp.Value);
+                if (_chkSmuAuto != null)
+                {
+                    bool prevSuppress = _suppressUi;
+                    _suppressUi = true;
+                    try { _chkSmuAuto.Checked = true; }
+                    finally { _suppressUi = prevSuppress; }
+                }
+                previewParts.Add($"SMU {limits.StapmWatts}/{limits.SlowPptWatts}/{limits.FastPptWatts}W · {limits.TempLimitC}°C");
+            }
+            else if (_engine.IsIntelCpu && _intelCapWritable && _sldPl1 != null && _sldPl2 != null)
+            {
+                var intelRes = await _powerActions.ApplyIntelCapAsync(_engine.CurrentProfile, _sldPl1.Value, _sldPl2.Value);
+                if (IsDisposed) return;
+                previewParts.Add(intelRes.Message);
+            }
+
+            if (selectedEpp.HasValue)
+                previewParts.Add($"EPP {selectedEpp.Value}%");
+            if (selectedBoost.HasValue)
+                previewParts.Add($"Boost {FormatBoostOptionLabel(selectedBoost.Value)}");
+
+            _lblCpuFeedback.Text = previewParts.Count > 0
+                ? $"Preview: {string.Join(" · ", previewParts)}"
+                : "Preview: no settings selected.";
+            _lblCpuFeedback.ForeColor = NTheme.Current.Success;
+            return;
+        }
+
+        _applyingCpu = true;
+        _btnApplyCpu.Enabled = false;
+        try
+        {
+            var feedbackParts = new List<string>();
+            bool allOk = true;
+
+            if (_engine.IsAmdCpu && _sldStapm != null && _sldSlow != null && _sldFast != null && _sldCpuTemp != null)
+            {
+                var limits = new AmdSmuLimits(_sldStapm.Value, _sldSlow.Value, _sldFast.Value, _sldCpuTemp.Value);
+                if (_chkSmuAuto != null)
+                {
+                    bool prevSuppress = _suppressUi;
+                    _suppressUi = true;
+                    try { _chkSmuAuto.Checked = true; }
+                    finally { _suppressUi = prevSuppress; }
+                }
+
+                try
+                {
+                    var smuRes = await _powerActions.ApplyAmdSmuAsync(_engine.CurrentProfile, !_engine.IsAcPower, limits, "ui");
+                    if (!smuRes.Ok) allOk = false;
+                    feedbackParts.Add(smuRes.Ok ? "SMU OK" : $"SMU: {smuRes.Message}");
+                }
+                catch (Exception ex)
+                {
+                    allOk = false;
+                    Logger.Warn("UI: AMD SMU apply failed during OnApplyCpuClick.", ex);
+                    feedbackParts.Add($"SMU: {ex.Message}");
+                }
+            }
+            else if (_engine.IsIntelCpu && _intelCapWritable && _sldPl1 != null && _sldPl2 != null)
+            {
+                try
+                {
+                    var intelRes = await _powerActions.ApplyIntelCapAsync(_engine.CurrentProfile, _sldPl1.Value, _sldPl2.Value);
+                    if (!intelRes.Ok) allOk = false;
+                    feedbackParts.Add(intelRes.Ok ? "PL1/PL2 OK" : $"PL1/PL2: {intelRes.Message}");
+                }
+                catch (Exception ex)
+                {
+                    allOk = false;
+                    Logger.Warn("UI: Intel PL1/PL2 apply failed during OnApplyCpuClick.", ex);
+                    feedbackParts.Add($"PL1/PL2: {ex.Message}");
+                }
+            }
+
+            if (selectedEpp.HasValue)
+            {
+                try
+                {
+                    var eppRes = await _powerActions.ApplyEppAsync(selectedEpp.Value);
+                    if (!eppRes.Success) allOk = false;
+                    feedbackParts.Add(eppRes.Success ? $"EPP {eppRes.Value}%" : $"EPP: {eppRes.Message}");
+                }
+                catch (Exception ex)
+                {
+                    allOk = false;
+                    Logger.Warn("UI: EPP apply failed during OnApplyCpuClick.", ex);
+                    feedbackParts.Add($"EPP: {ex.Message}");
+                }
+            }
+
+            if (selectedBoost.HasValue)
+            {
+                try
+                {
+                    var boostRes = await _powerActions.ApplyBoostModeAsync(selectedBoost.Value);
+                    if (!boostRes.Success) allOk = false;
+                    feedbackParts.Add(boostRes.Success
+                        ? $"Boost {FormatBoostOptionLabel(boostRes.Value)}"
+                        : $"Boost: {boostRes.Message}");
+                }
+                catch (Exception ex)
+                {
+                    allOk = false;
+                    Logger.Warn("UI: Boost apply failed during OnApplyCpuClick.", ex);
+                    feedbackParts.Add($"Boost: {ex.Message}");
+                }
+            }
+
+            // Immediately re-read actual PERFEPP and PERFBOOSTMODE from active Windows power scheme
+            // before re-enabling _btnApplyCpu so dropdowns always match real OS state.
+            int refreshVersion = ++_winPowerLoadVersion;
+            bool isAcPower = _engine.IsAcPower;
+            var (eppSnap, boostSnap) = await Task.Run(() =>
+                (_powerActions.GetEppSnapshot(), _powerActions.GetBoostModeSnapshot()));
+
+            if (IsDisposed) return;
+
+            void ApplyFeedbackAndSnapshots()
+            {
+                if (IsDisposed) return;
+                if (refreshVersion == _winPowerLoadVersion)
+                {
+                    _lastWinPowerAc = isAcPower;
+                    ApplyWindowsPowerSnapshots(eppSnap, boostSnap, isAcPower);
+                }
+
+                _lblCpuFeedback.Text = feedbackParts.Count > 0
+                    ? string.Join(" · ", feedbackParts)
+                    : (Loc.IsRussian ? "Нет выбранных параметров." : "No settings selected.");
+                _lblCpuFeedback.ForeColor = allOk ? NTheme.Current.Success : NTheme.Current.Warning;
+            }
+
+            if (InvokeRequired)
+            {
+                try { Invoke(new Action(ApplyFeedbackAndSnapshots)); } catch { }
+            }
+            else
+            {
+                ApplyFeedbackAndSnapshots();
+            }
+        }
+        finally
+        {
+            _applyingCpu = false;
+            if (!IsDisposed)
+            {
+                if (InvokeRequired)
+                {
+                    try { BeginInvoke(new Action(() => { if (!IsDisposed) _btnApplyCpu.Enabled = true; })); } catch { }
+                }
+                else
+                {
+                    _btnApplyCpu.Enabled = true;
+                }
+            }
         }
     }
 
@@ -1028,7 +1395,7 @@ public sealed class FansPowerForm : NForm
 
         _lblEppTitle.Text = Loc.Get("NH_WinPowerMode");
         _lblBoostTitle.Text = Loc.Get("NH_CpuBoost");
-        if (_btnApplyCpu != null) _btnApplyCpu.Text = Loc.Get("NH_Apply");
+        _btnApplyCpu.Text = Loc.Get("NH_Apply");
         if (_btnResetCpu != null) _btnResetCpu.Text = Loc.Get("NH_Reset");
 
         if (_lblNoGpuNotice != null)
@@ -1136,17 +1503,18 @@ public sealed class FansPowerForm : NForm
         }
     }
 
-    public void LoadStateFromEngine() => LoadStateFromEngine(forceIntelReload: true);
+    public void LoadStateFromEngine() => LoadStateFromEngine(forceReload: true);
 
-    private void LoadStateFromEngine(bool forceIntelReload)
+    private void LoadStateFromEngine(bool forceReload)
     {
         if (IsDisposed) return;
         if (InvokeRequired)
         {
-            try { BeginInvoke(new Action(() => LoadStateFromEngine(forceIntelReload))); } catch { }
+            try { BeginInvoke(new Action(() => LoadStateFromEngine(forceReload))); } catch { }
             return;
         }
 
+        bool shouldRefreshWinPower = false;
         _suppressUi = true;
         try
         {
@@ -1160,15 +1528,23 @@ public sealed class FansPowerForm : NForm
             }
             else if (_engine.IsIntelCpu && _sldPl1 != null && _sldPl2 != null)
             {
-                if (forceIntelReload || _lastIntelLoadedProfile != profile)
+                if (forceReload || _lastIntelLoadedProfile != profile)
                 {
                     _lastIntelLoadedProfile = profile;
                     LoadIntelCapState(profile);
                 }
             }
 
-            if (_cmbEpp.SelectedIndex < 0) _cmbEpp.SelectedIndex = 2;
-            if (_cmbBoost.SelectedIndex < 0) _cmbBoost.SelectedIndex = 3;
+            if (UsePreviewWindowsPowerDefaults)
+            {
+                if (_cmbEpp.SelectedIndex < 0) SyncEppSelection(50);
+                if (_cmbBoost.SelectedIndex < 0) SyncBoostSelection(4);
+                _lastWinPowerAc = _engine.IsAcPower;
+            }
+            else if (forceReload || _lastWinPowerAc != _engine.IsAcPower)
+            {
+                shouldRefreshWinPower = true;
+            }
 
             if (_engine.HasNvidiaGpu && _sldCoreOc != null && _sldMemOc != null && _sldGpuTemp != null && _sldGpuCap != null)
             {
@@ -1205,6 +1581,9 @@ public sealed class FansPowerForm : NForm
         {
             _suppressUi = false;
         }
+
+        if (shouldRefreshWinPower)
+            _ = LoadWindowsPowerState();
     }
 
     private void LoadIntelCapState(PowerProfile profile)
@@ -1283,7 +1662,7 @@ public sealed class FansPowerForm : NForm
         }
     }
 
-    private void ApplyIntelCapUi(int maxPl1, int maxPl2, int curPl1, int curPl2, bool writable, string hint)
+    internal void ApplyIntelCapUi(int maxPl1, int maxPl2, int curPl1, int curPl2, bool writable, string hint)
     {
         if (_sldPl1 == null || _sldPl2 == null || _lblIntelHint == null) return;
 
@@ -1291,6 +1670,7 @@ public sealed class FansPowerForm : NForm
         _suppressUi = true;
         try
         {
+            _intelCapWritable = writable;
             _lblIntelHint.Text = hint;
             _sldPl1.Maximum = Math.Max(CpuPowerCap.FloorWatts + 5, maxPl1);
             _sldPl2.Maximum = Math.Max(CpuPowerCap.FloorWatts + 5, maxPl2);
@@ -1301,7 +1681,7 @@ public sealed class FansPowerForm : NForm
 
             _sldPl1.Enabled = writable;
             _sldPl2.Enabled = writable;
-            if (_btnApplyCpu != null) _btnApplyCpu.Enabled = writable;
+            _btnApplyCpu.Enabled = !_applyingCpu;
             if (_btnResetCpu != null) _btnResetCpu.Enabled = writable;
         }
         finally
@@ -1388,7 +1768,7 @@ public sealed class FansPowerForm : NForm
                 BeginInvoke(new Action(() =>
                 {
                     if (IsDisposed || !Visible) return;
-                    LoadStateFromEngine(forceIntelReload: false);
+                    LoadStateFromEngine(forceReload: false);
                 }));
             }
             catch { }
@@ -1396,7 +1776,7 @@ public sealed class FansPowerForm : NForm
         }
 
         if (!Visible) return;
-        LoadStateFromEngine(forceIntelReload: false);
+        LoadStateFromEngine(forceReload: false);
     }
 
     private void OnAppearanceOrLangChanged()

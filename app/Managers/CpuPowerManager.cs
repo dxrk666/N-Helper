@@ -13,33 +13,42 @@ using NHelper.Enums;
 namespace NHelper.Managers;
 
 /// <summary>
-/// Applies the "processor power management" min/max state to the active Windows power scheme.
+/// Manages Windows power-scheme processor settings:
+/// - Processor min/max state (<c>PROCTHROTTLEMIN</c>/<c>PROCTHROTTLEMAX</c>)
+/// - Energy Performance Preference (<c>PERFEPP</c> and hybrid <c>PERFEPP1</c>)
+/// - Processor Performance Boost Mode (<c>PERFBOOSTMODE</c> and hybrid <c>PERFBOOSTMODE1</c>)
 ///
-/// The old implementation wrote 5/100 on every AC/DC event and called it a restore. That both
-/// destroyed the user's original values (this machine ships with 5/99 on DC) and could leave
-/// min &gt; max when switching profiles (e.g. Turbo's min=100 while the previous max was 95).
-/// This version backs up the original values, serializes changes across the tray/UI processes,
-/// orders the writes so min can never exceed max, and verifies the result.
+/// Prefers direct Win32 <c>powrprof.dll</c> calls with explicit GUIDs, falls back to
+/// <c>powercfg.exe</c> with explicit GUIDs on Win32 failure, activates the scheme via
+/// <c>PowerSetActiveScheme</c> (with <c>powercfg /setactive</c> fallback), and verifies
+/// read-back values on both AC and DC.
 /// </summary>
 public static class CpuPowerManager
 {
-    private const string ProcessorSubgroup = "SUB_PROCESSOR";
     private const string MinSetting = "PROCTHROTTLEMIN";
     private const string MaxSetting = "PROCTHROTTLEMAX";
     private const string BoostSetting = "PERFBOOSTMODE";
+    private const string Boost1Setting = "PERFBOOSTMODE1";
     private const string EppSetting = "PERFEPP";
+    private const string Epp1Setting = "PERFEPP1";
     private const string MutexName = AppIdentity.PowerCfgMutex;
     private const string BackupPrefix = "CpuPowerBackup";
     private const string BoostBackupPrefix = "CpuBoostBackup";
     private const string EppBackupPrefix = "CpuEppBackup";
     private const int MinPercent = 0;
     private const int MaxPercent = 100;
-    private const uint ErrorNoMoreItems = 259;
+    private const uint ErrorFileNotFound = 2;
     private const uint ErrorMoreData = 234;
+    private const uint ErrorNoMoreItems = 259;
+    private const uint ErrorNotFound = 1168;
 
     private static readonly object RequestGate = new();
+    private static readonly object TestBackendGate = new();
     private static readonly Regex SchemeRegex = new(
         @"(?<guid>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+        RegexOptions.Compiled);
+    private static readonly Regex HexValueLineRegex = new(
+        @"[:：]\s*0x(?<hex>[0-9a-fA-F]+)\s*$",
         RegexOptions.Compiled);
     private static readonly Regex BackupRegex = new(
         @"^" + BackupPrefix + @"_(?<guid>[0-9a-fA-F-]{36})_(?<side>AC|DC)_(?<kind>Min|Max)$",
@@ -51,12 +60,14 @@ public static class CpuPowerManager
         @"^" + EppBackupPrefix + @"_(?<guid>[0-9a-fA-F-]{36})_(?<side>AC|DC)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    // Locale-independent processor power-setting identifiers.
-    private static readonly Guid ProcessorSubgroupGuid = new("54533251-82be-4824-96c1-47b60b740d00");
+    // Locale-independent Windows processor power-setting GUIDs.
+    internal static readonly Guid ProcessorSubgroupGuid = new("54533251-82be-4824-96c1-47b60b740d00");
+    internal static readonly Guid EppSettingGuid = new("36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
+    internal static readonly Guid Epp1SettingGuid = new("36687f9e-e3a5-4dbf-b1dc-15eb381c6864");
+    internal static readonly Guid BoostSettingGuid = new("be337238-0d82-4146-a960-4f3749d470c7");
+    internal static readonly Guid Boost1SettingGuid = new("be337238-0d82-4146-a960-4f3749d470c8");
     private static readonly Guid MinSettingGuid = new("893dee8e-2bef-41e0-89c6-b55d0929964c");
     private static readonly Guid MaxSettingGuid = new("bc5038f7-23e0-4960-96da-33abaf5935ec");
-    private static readonly Guid BoostSettingGuid = new("be337238-0d82-4146-a960-4f3749d470c7");
-    private static readonly Guid EppSettingGuid = new("36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
 
     private static readonly string[] FallbackBoostModeNames =
     {
@@ -69,10 +80,203 @@ public static class CpuPowerManager
         "Efficient Aggressive At Guaranteed"
     };
 
+    private static readonly IPowerSchemeBackend DefaultBackend = new Win32PowerSchemeBackend();
+    private static readonly IPowerBackupStore DefaultBackupStore = new SettingsManagerBackupStore();
+    private static volatile IPowerSchemeBackend _backend = DefaultBackend;
+    private static volatile IPowerBackupStore _backupStore = DefaultBackupStore;
+
     private static PowerProfile _pendingProfile;
     private static bool _pendingIsOnline;
     private static int _pendingVersion;
     private static long _lastAppliedVersion;
+
+    internal interface IPowerSchemeBackend
+    {
+        uint GetActiveScheme(out Guid schemeGuid);
+        uint ReadAcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, out uint valueIndex);
+        uint ReadDcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, out uint valueIndex);
+        uint WriteAcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, uint valueIndex);
+        uint WriteDcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, uint valueIndex);
+        uint SetActiveScheme(Guid schemeGuid);
+        (int ExitCode, string StdOut, string StdErr) RunPowerCfg(string arguments);
+    }
+
+    internal interface IPowerBackupStore
+    {
+        string[] GetValueNames();
+        int GetInt(string key, int defaultValue);
+        bool TrySaveInt(string key, int value);
+        void Delete(string key);
+    }
+
+    internal sealed class InMemoryPowerBackupStore : IPowerBackupStore
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<string, int> _values = new(StringComparer.OrdinalIgnoreCase);
+
+        public string[] GetValueNames()
+        {
+            lock (_gate) return _values.Keys.ToArray();
+        }
+
+        public int GetInt(string key, int defaultValue)
+        {
+            lock (_gate) return _values.TryGetValue(key, out var val) ? val : defaultValue;
+        }
+
+        public bool TrySaveInt(string key, int value)
+        {
+            lock (_gate)
+            {
+                _values[key] = value;
+                return true;
+            }
+        }
+
+        public void Delete(string key)
+        {
+            lock (_gate) _values.Remove(key);
+        }
+    }
+
+    private sealed class SettingsManagerBackupStore : IPowerBackupStore
+    {
+        public string[] GetValueNames() => SettingsManager.GetValueNames();
+        public int GetInt(string key, int defaultValue) => SettingsManager.Get(key, defaultValue);
+        public bool TrySaveInt(string key, int value) => SettingsManager.TrySave(key, value);
+        public void Delete(string key) => SettingsManager.Delete(key);
+    }
+
+    internal sealed class Win32PowerSchemeBackend : IPowerSchemeBackend
+    {
+        public uint GetActiveScheme(out Guid schemeGuid)
+        {
+            schemeGuid = Guid.Empty;
+            var err = PowerGetActiveScheme(IntPtr.Zero, out var activeGuidPtr);
+            if (err != 0 || activeGuidPtr == IntPtr.Zero)
+                return err != 0 ? err : 1u;
+
+            try
+            {
+                schemeGuid = Marshal.PtrToStructure<Guid>(activeGuidPtr);
+                return 0;
+            }
+            finally
+            {
+                LocalFree(activeGuidPtr);
+            }
+        }
+
+        public uint ReadAcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, out uint valueIndex)
+        {
+            var s = schemeGuid;
+            var sub = subGroupGuid;
+            var setting = powerSettingGuid;
+            return PowerReadACValueIndex(IntPtr.Zero, ref s, ref sub, ref setting, out valueIndex);
+        }
+
+        public uint ReadDcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, out uint valueIndex)
+        {
+            var s = schemeGuid;
+            var sub = subGroupGuid;
+            var setting = powerSettingGuid;
+            return PowerReadDCValueIndex(IntPtr.Zero, ref s, ref sub, ref setting, out valueIndex);
+        }
+
+        public uint WriteAcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, uint valueIndex)
+        {
+            var s = schemeGuid;
+            var sub = subGroupGuid;
+            var setting = powerSettingGuid;
+            return PowerWriteACValueIndex(IntPtr.Zero, ref s, ref sub, ref setting, valueIndex);
+        }
+
+        public uint WriteDcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, uint valueIndex)
+        {
+            var s = schemeGuid;
+            var sub = subGroupGuid;
+            var setting = powerSettingGuid;
+            return PowerWriteDCValueIndex(IntPtr.Zero, ref s, ref sub, ref setting, valueIndex);
+        }
+
+        public uint SetActiveScheme(Guid schemeGuid)
+        {
+            var s = schemeGuid;
+            return PowerSetActiveScheme(IntPtr.Zero, ref s);
+        }
+
+        public (int ExitCode, string StdOut, string StdErr) RunPowerCfg(string arguments)
+        {
+            try
+            {
+                using var process = new Process
+                {
+                    StartInfo = new ProcessStartInfo("powercfg.exe", arguments)
+                    {
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    }
+                };
+
+                process.Start();
+
+                // Read both pipes concurrently; reading one to completion while the other fills
+                // its buffer can deadlock.
+                var stdoutTask = process.StandardOutput.ReadToEndAsync();
+                var stderrTask = process.StandardError.ReadToEndAsync();
+
+                if (!process.WaitForExit(10_000))
+                {
+                    try { process.Kill(); } catch { }
+                    return (-1, string.Empty, "powercfg timed out");
+                }
+
+                var stdOut = stdoutTask.GetAwaiter().GetResult();
+                var stdErr = stderrTask.GetAwaiter().GetResult();
+                return (process.ExitCode, stdOut, stdErr);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"CPU power: could not launch powercfg {arguments}.", ex);
+                return (-1, string.Empty, ex.Message);
+            }
+        }
+    }
+
+    internal static IDisposable UseBackendForTests(IPowerSchemeBackend backend, IPowerBackupStore? backupStore = null)
+    {
+        if (backend == null) throw new ArgumentNullException(nameof(backend));
+        var prevBackend = _backend;
+        var prevBackup = _backupStore;
+        _backend = backend;
+        _backupStore = backupStore ?? new InMemoryPowerBackupStore();
+        return new BackendScope(prevBackend, prevBackup);
+    }
+
+    private sealed class BackendScope : IDisposable
+    {
+        private readonly IPowerSchemeBackend _prevBackend;
+        private readonly IPowerBackupStore _prevBackup;
+        private int _disposed;
+
+        public BackendScope(IPowerSchemeBackend prevBackend, IPowerBackupStore prevBackup)
+        {
+            _prevBackend = prevBackend;
+            _prevBackup = prevBackup;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            _backend = _prevBackend;
+            _backupStore = _prevBackup;
+        }
+    }
+
+    private static IPowerBackupStore ResolveBackupStore(IPowerSchemeBackend backend, IPowerBackupStore? backupStore) =>
+        backupStore ?? (ReferenceEquals(backend, DefaultBackend) ? DefaultBackupStore : new InMemoryPowerBackupStore());
 
     /// <summary>Apply the CPU state for a profile on the current AC/DC side.</summary>
     public static Task ApplyProfileLimitsAsync(PowerProfile profile, bool isOnline)
@@ -102,15 +306,19 @@ public static class CpuPowerManager
     public static void RestoreOriginalSynchronously() => RestoreOriginal();
 
     /// <summary>Reads the boost modes Windows exposes for this model and the current AC/DC values.</summary>
-    public static BoostModeSnapshot GetBoostModeSnapshot()
+    public static BoostModeSnapshot GetBoostModeSnapshot() => GetBoostModeSnapshot(_backend);
+
+    internal static BoostModeSnapshot GetBoostModeSnapshot(IPowerSchemeBackend backend)
     {
         var (options, usedFallback) = ReadBoostOptions();
-        string? scheme = null;
+        Guid? schemeGuid = null;
         string? error = null;
 
         try
         {
-            scheme = GetActiveSchemeGuid();
+            schemeGuid = GetActiveSchemeGuid(backend);
+            if (!schemeGuid.HasValue)
+                error = "Could not determine the active power scheme.";
         }
         catch (Exception ex)
         {
@@ -120,12 +328,14 @@ public static class CpuPowerManager
 
         int? ac = null;
         int? dc = null;
-        if (scheme != null)
+        if (schemeGuid.HasValue)
         {
             try
             {
-                ac = ReadSetting(scheme, BoostSetting, isOnline: true);
-                dc = ReadSetting(scheme, BoostSetting, isOnline: false);
+                ac = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true);
+                dc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false);
+                if (!ac.HasValue && !dc.HasValue)
+                    error ??= "Could not read current CPU boost values.";
             }
             catch (Exception ex)
             {
@@ -134,58 +344,103 @@ public static class CpuPowerManager
             }
         }
 
-        return new BoostModeSnapshot(options, ac, dc, usedFallback, scheme, error);
+        return new BoostModeSnapshot(options, ac, dc, usedFallback, schemeGuid?.ToString("D"), error);
     }
 
     /// <summary>
-    /// Applies one boost value to the requested power source. The original AC and DC values are
-    /// captured together before the first write, so the explicit restore action can put both
-    /// sides back exactly as they were.
+    /// Applies the selected CPU boost mode to BOTH AC and DC on the active Windows power scheme,
+    /// plus best-effort hybrid E-core <c>PERFBOOSTMODE1</c>, activates the scheme, and verifies read-back.
+    /// </summary>
+    public static Task<BoostApplyResult> ApplyBoostModeAsync(int value) =>
+        Task.Run(() => ApplyBoostMode(value, _backend, _backupStore));
+
+    /// <summary>
+    /// Applies the selected CPU boost mode to BOTH AC and DC on the active Windows power scheme.
     /// </summary>
     public static Task<BoostApplyResult> ApplyBoostModeAsync(bool isOnline, int value) =>
-        Task.Run(() => ApplyBoostMode(isOnline, value));
+        ApplyBoostModeAsync(value);
 
     /// <summary>Restores both AC and DC boost values captured before N-Helper changed them.</summary>
-    public static Task<BoostRestoreResult> RestoreBoostOriginalAsync() => Task.Run(RestoreBoostOriginal);
+    public static Task<BoostRestoreResult> RestoreBoostOriginalAsync() =>
+        Task.Run(() => RestoreBoostOriginal(_backend, _backupStore));
 
-    private static BoostApplyResult ApplyBoostMode(bool isOnline, int value)
+    internal static BoostApplyResult ApplyBoostMode(
+        int value,
+        IPowerSchemeBackend backend,
+        IPowerBackupStore? backupStore = null)
     {
-        if (!TryAcquireMutex(TimeSpan.FromSeconds(5), out var mutex))
+        var store = ResolveBackupStore(backend, backupStore);
+        var (options, _) = ReadBoostOptions();
+        var isValid = (value is >= 0 and <= 6) || options.Any(option => option.Value == value);
+        if (!isValid)
+        {
+            Logger.Warn($"CPU boost: rejected invalid boost mode value {value}.");
+            return new BoostApplyResult(false, $"Invalid CPU boost mode value {value} (expected 0..6).", value);
+        }
+
+        var modeName = options.FirstOrDefault(option => option.Value == value)?.Name
+                       ?? (value >= 0 && value < FallbackBoostModeNames.Length
+                           ? FallbackBoostModeNames[value]
+                           : $"Mode {value}");
+
+        if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(5), out var lockHandle))
+        {
+            Logger.Warn("CPU boost: could not acquire the power settings lock.");
             return new BoostApplyResult(false, "Could not acquire the power settings lock.", value);
+        }
 
         try
         {
-            var scheme = GetActiveSchemeGuid();
-            if (scheme == null)
+            var schemeGuid = GetActiveSchemeGuid(backend);
+            if (!schemeGuid.HasValue)
+            {
+                Logger.Warn("CPU boost: could not determine the active power scheme.");
                 return new BoostApplyResult(false, "Could not determine the active power scheme.", value);
-
-            var (options, _) = ReadBoostOptions();
-            var mode = options.FirstOrDefault(option => option.Value == value);
-            if (mode == null)
-                return new BoostApplyResult(false, $"Windows does not expose boost mode {value} on this system.", value);
-
-            if (!EnsureBoostBackup(scheme))
-                return new BoostApplyResult(false, "Could not back up the original boost values; refusing to modify them.", value);
-
-            var previous = ReadSetting(scheme, BoostSetting, isOnline);
-            if (!WriteSetting(scheme, BoostSetting, isOnline, value))
-            {
-                RollBackBoostSide(scheme, isOnline, previous);
-                return new BoostApplyResult(false, "Windows rejected the boost value.", value);
             }
 
-            ActivateScheme(scheme);
-            var applied = ReadSetting(scheme, BoostSetting, isOnline);
-            if (applied == value)
+            EnsureBoostBackup(backend, store, schemeGuid.Value);
+
+            var previousAc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true);
+            var previousDc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false);
+
+            if (!WriteSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true, value, out var acErr))
             {
-                Logger.Info($"CPU boost: {(isOnline ? "AC" : "DC")} -> {mode.Name} ({value}).");
-                return new BoostApplyResult(true, $"{(isOnline ? "AC" : "Battery")} boost set to {mode.Name}.", value);
+                Logger.Warn($"CPU boost: failed to write AC={value} on scheme {schemeGuid.Value:D}: {acErr}");
+                return new BoostApplyResult(false, $"Failed to write AC boost ({acErr}).", value);
             }
 
-            RollBackBoostSide(scheme, isOnline, previous);
-            Logger.Warn($"CPU boost: verification failed for {(isOnline ? "AC" : "DC")} " +
-                        $"(wanted {value}, read {applied?.ToString() ?? "?"}).");
-            return new BoostApplyResult(false, "Windows did not keep the selected boost value.", value);
+            if (!WriteSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false, value, out var dcErr))
+            {
+                Logger.Warn($"CPU boost: failed to write DC={value} on scheme {schemeGuid.Value:D}: {dcErr}; rolling back AC.");
+                RollBackSettingBothSides(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, previousAc, previousDc: null, "CPU boost");
+                return new BoostApplyResult(false, $"Failed to write DC boost ({dcErr}).", value);
+            }
+
+            // Hybrid Intel E-cores (PERFBOOSTMODE1): best-effort, never fails or rolls back primary.
+            TryWriteSecondarySetting(backend, schemeGuid.Value, Boost1SettingGuid, Boost1Setting, value, "CPU boost");
+
+            if (!ActivateScheme(backend, schemeGuid.Value, out var activateErr))
+            {
+                Logger.Warn($"CPU boost: failed to activate scheme {schemeGuid.Value:D} after writing {value} ({activateErr}); rolling back.");
+                RollBackSettingBothSides(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, previousAc, previousDc, "CPU boost");
+                return new BoostApplyResult(false, $"Failed to activate power scheme ({activateErr}).", value);
+            }
+
+            var appliedAc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true);
+            var appliedDc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false);
+            if (appliedAc == value && appliedDc == value)
+            {
+                Logger.Info($"CPU boost: applied AC/DC -> {modeName} ({value}) on scheme {schemeGuid.Value:D}.");
+                return new BoostApplyResult(true, $"CPU boost set to {modeName} ({value}) on AC & Battery.", value);
+            }
+
+            Logger.Warn($"CPU boost: verification failed on scheme {schemeGuid.Value:D} " +
+                        $"(wanted AC/DC={value}, read AC={appliedAc?.ToString() ?? "?"}, DC={appliedDc?.ToString() ?? "?"}); rolling back.");
+            RollBackSettingBothSides(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, previousAc, previousDc, "CPU boost");
+            return new BoostApplyResult(
+                false,
+                $"Windows did not keep boost mode {value} (AC={appliedAc?.ToString() ?? "?"}, DC={appliedDc?.ToString() ?? "?"}).",
+                value);
         }
         catch (Exception ex)
         {
@@ -194,42 +449,28 @@ public static class CpuPowerManager
         }
         finally
         {
-            ReleaseMutex(mutex);
+            lockHandle.Dispose();
         }
     }
 
-    private static void RollBackBoostSide(string scheme, bool isOnline, int? previous)
+    private static BoostRestoreResult RestoreBoostOriginal(IPowerSchemeBackend backend, IPowerBackupStore store)
     {
-        if (!previous.HasValue) return;
-        try
+        if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(3), out var lockHandle))
         {
-            if (WriteSetting(scheme, BoostSetting, isOnline, previous.Value))
-            {
-                ActivateScheme(scheme);
-                Logger.Info($"CPU boost: rolled back {(isOnline ? "AC" : "DC")} to {previous.Value}.");
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("CPU boost: rollback failed.", ex);
-        }
-    }
-
-    private static BoostRestoreResult RestoreBoostOriginal()
-    {
-        if (!TryAcquireMutex(TimeSpan.FromSeconds(3), out var mutex))
+            Logger.Warn("CPU boost: could not acquire the power settings lock for restore.");
             return new BoostRestoreResult(false, "Could not acquire the power settings lock.");
+        }
 
         try
         {
-            var backups = ReadBoostBackups();
+            var backups = ReadBoostBackups(store);
             if (backups.Count == 0)
                 return new BoostRestoreResult(true, "No boost backup was found.");
 
             var restoredSchemes = 0;
             var failedSchemes = 0;
-            string? activeScheme = null;
-            try { activeScheme = GetActiveSchemeGuid(); }
+            Guid? activeScheme = null;
+            try { activeScheme = GetActiveSchemeGuid(backend); }
             catch (Exception ex) { Logger.Warn("CPU boost: could not read the active power scheme before restore.", ex); }
 
             foreach (var group in backups.GroupBy(entry => entry.SchemeGuid, StringComparer.OrdinalIgnoreCase))
@@ -237,29 +478,30 @@ public static class CpuPowerManager
                 var ac = group.FirstOrDefault(entry => entry.Side == "AC");
                 var dc = group.FirstOrDefault(entry => entry.Side == "DC");
 
-                // Both sides are captured together. A partial pair means the app stopped while
-                // writing the backup; refuse to guess at the missing value.
-                if (ac == null || dc == null)
+                if (ac == null || dc == null || !Guid.TryParse(group.Key, out var schemeGuid))
                 {
                     failedSchemes++;
-                    Logger.Warn($"CPU boost: backup for scheme {group.Key} is incomplete; backups retained.");
+                    Logger.Warn($"CPU boost: backup for scheme {group.Key} is incomplete or invalid; backups retained.");
                     continue;
                 }
 
-                var ok = WriteSetting(ac.SchemeGuid, BoostSetting, isOnline: true, ac.Value) &&
-                         WriteSetting(dc.SchemeGuid, BoostSetting, isOnline: false, dc.Value);
+                var ok = WriteSetting(backend, schemeGuid, BoostSettingGuid, BoostSetting, isOnline: true, ac.Value, out _) &&
+                         WriteSetting(backend, schemeGuid, BoostSettingGuid, BoostSetting, isOnline: false, dc.Value, out _);
 
                 if (ok)
                 {
-                    if (ReadSetting(group.Key, BoostSetting, isOnline: true) != ac.Value) ok = false;
-                    if (ReadSetting(group.Key, BoostSetting, isOnline: false) != dc.Value) ok = false;
+                    TryWriteSecondarySetting(backend, schemeGuid, Boost1SettingGuid, Boost1Setting, ac.Value, "CPU boost restore AC", writeAcOnly: true);
+                    TryWriteSecondarySetting(backend, schemeGuid, Boost1SettingGuid, Boost1Setting, dc.Value, "CPU boost restore DC", writeDcOnly: true);
+
+                    if (ReadSetting(backend, schemeGuid, BoostSettingGuid, BoostSetting, isOnline: true) != ac.Value) ok = false;
+                    if (ReadSetting(backend, schemeGuid, BoostSettingGuid, BoostSetting, isOnline: false) != dc.Value) ok = false;
                 }
 
                 if (ok)
                 {
-                    foreach (var entry in group) SettingsManager.Delete(entry.Key);
+                    foreach (var entry in group) store.Delete(entry.Key);
                     restoredSchemes++;
-                    Logger.Info($"CPU boost: restored original values for scheme {group.Key}.");
+                    Logger.Info($"CPU boost: restored original values for scheme {group.Key} (AC={ac.Value}, DC={dc.Value}).");
                 }
                 else
                 {
@@ -270,11 +512,8 @@ public static class CpuPowerManager
 
             // Restore is allowed to touch backups for plans other than the active one. Never leave
             // the machine switched to whichever scheme happened to sort last.
-            if (activeScheme != null)
-            {
-                try { ActivateScheme(activeScheme); }
-                catch (Exception ex) { Logger.Warn("CPU boost: could not reactivate the original power scheme.", ex); }
-            }
+            if (activeScheme.HasValue && !ActivateScheme(backend, activeScheme.Value, out var actErr))
+                Logger.Warn($"CPU boost: could not reactivate the original power scheme {activeScheme.Value:D} ({actErr}).");
 
             if (failedSchemes > 0)
                 return new BoostRestoreResult(false,
@@ -289,7 +528,7 @@ public static class CpuPowerManager
         }
         finally
         {
-            ReleaseMutex(mutex);
+            lockHandle.Dispose();
         }
     }
 
@@ -392,62 +631,77 @@ public static class CpuPowerManager
         }
     }
 
-    private static bool EnsureBoostBackup(string scheme)
+    /// <summary>
+    /// Best-effort backup of the original AC/DC boost values before the first write.
+    /// Logs a warning on read/persist failure and never blocks the user's explicit apply.
+    /// </summary>
+    private static void EnsureBoostBackup(IPowerSchemeBackend backend, IPowerBackupStore store, Guid schemeGuid)
     {
-        var existing = SettingsManager.GetValueNames();
-        var prefix = $"{BoostBackupPrefix}_{scheme}_";
-        var acKey = $"{prefix}AC";
-        var dcKey = $"{prefix}DC";
-
-        var existingForScheme = existing
-            .Where(name => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        if (existingForScheme.Count > 0)
+        try
         {
-            var complete = existingForScheme.Contains(acKey) && existingForScheme.Contains(dcKey);
-            var readable = SettingsManager.Get(acKey, int.MinValue) != int.MinValue &&
-                           SettingsManager.Get(dcKey, int.MinValue) != int.MinValue;
-            if (complete && readable) return true;
+            var scheme = schemeGuid.ToString("D");
+            var existing = store.GetValueNames();
+            var prefix = $"{BoostBackupPrefix}_{scheme}_";
+            var acKey = $"{prefix}AC";
+            var dcKey = $"{prefix}DC";
 
-            Logger.Warn($"CPU boost: incomplete or unreadable backup set for scheme {scheme}; refusing to modify it.");
-            return false;
+            var existingForScheme = existing
+                .Where(name => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            if (existingForScheme.Count > 0)
+            {
+                var complete = existingForScheme.Contains(acKey) && existingForScheme.Contains(dcKey);
+                var readable = store.GetInt(acKey, int.MinValue) != int.MinValue &&
+                               store.GetInt(dcKey, int.MinValue) != int.MinValue;
+                if (!complete || !readable)
+                    Logger.Warn($"CPU boost: existing backup for scheme {scheme} is incomplete or unreadable; continuing with apply.");
+                return;
+            }
+
+            var ac = ReadSetting(backend, schemeGuid, BoostSettingGuid, BoostSetting, isOnline: true);
+            var dc = ReadSetting(backend, schemeGuid, BoostSettingGuid, BoostSetting, isOnline: false);
+            if (!ac.HasValue || !dc.HasValue)
+            {
+                Logger.Warn($"CPU boost: could not read current AC/DC values to back up scheme {scheme} " +
+                            $"(AC={ac?.ToString() ?? "?"}, DC={dc?.ToString() ?? "?"}); continuing with apply.");
+                return;
+            }
+
+            if (!store.TrySaveInt(acKey, ac.Value) || !store.TrySaveInt(dcKey, dc.Value))
+            {
+                Logger.Warn($"CPU boost: could not persist backup for scheme {scheme}; continuing with apply.");
+                store.Delete(acKey);
+                store.Delete(dcKey);
+                return;
+            }
+
+            if (store.GetInt(acKey, int.MinValue) != ac.Value ||
+                store.GetInt(dcKey, int.MinValue) != dc.Value)
+            {
+                Logger.Warn($"CPU boost: backup verification failed for scheme {scheme}; continuing with apply.");
+                store.Delete(acKey);
+                store.Delete(dcKey);
+                return;
+            }
+
+            Logger.Info($"CPU boost: backed up scheme {scheme} (AC={ac.Value}, DC={dc.Value}).");
         }
-
-        var ac = ReadSetting(scheme, BoostSetting, isOnline: true);
-        var dc = ReadSetting(scheme, BoostSetting, isOnline: false);
-        if (ac == null || dc == null) return false;
-
-        if (!SettingsManager.TrySave(acKey, ac.Value) || !SettingsManager.TrySave(dcKey, dc.Value))
+        catch (Exception ex)
         {
-            Logger.Warn($"CPU boost: could not persist the backup for scheme {scheme}; refusing to modify it.");
-            SettingsManager.Delete(acKey);
-            SettingsManager.Delete(dcKey);
-            return false;
+            Logger.Warn($"CPU boost: best-effort backup failed for scheme {schemeGuid:D}; continuing with apply.", ex);
         }
-
-        if (SettingsManager.Get(acKey, int.MinValue) != ac.Value ||
-            SettingsManager.Get(dcKey, int.MinValue) != dc.Value)
-        {
-            Logger.Warn($"CPU boost: backup verification failed for scheme {scheme}; refusing to modify it.");
-            SettingsManager.Delete(acKey);
-            SettingsManager.Delete(dcKey);
-            return false;
-        }
-
-        Logger.Info($"CPU boost: backed up scheme {scheme} (AC {ac}, DC {dc}).");
-        return true;
     }
 
-    private static List<BoostBackupEntry> ReadBoostBackups()
+    private static List<BoostBackupEntry> ReadBoostBackups(IPowerBackupStore store)
     {
         var result = new List<BoostBackupEntry>();
-        foreach (var name in SettingsManager.GetValueNames())
+        foreach (var name in store.GetValueNames())
         {
             var match = BoostBackupRegex.Match(name);
             if (!match.Success) continue;
 
-            var value = SettingsManager.Get(name, int.MinValue);
+            var value = store.GetInt(name, int.MinValue);
             if (value == int.MinValue) continue;
 
             result.Add(new BoostBackupEntry(
@@ -462,7 +716,9 @@ public static class CpuPowerManager
 
     private static void ApplyProfile(int version)
     {
-        if (!TryAcquireMutex(TimeSpan.FromSeconds(5), out var mutex))
+        var backend = _backend;
+        var store = _backupStore;
+        if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(5), out var lockHandle))
         {
             Logger.Warn("CPU power: could not acquire powercfg mutex; skipping apply.");
             return;
@@ -498,21 +754,21 @@ public static class CpuPowerManager
                 return;
             }
 
-            var scheme = GetActiveSchemeGuid();
-            if (scheme == null)
+            var schemeGuid = GetActiveSchemeGuid(backend);
+            if (!schemeGuid.HasValue)
             {
                 Logger.Warn("CPU power: could not determine the active power scheme.");
                 return;
             }
 
-            if (!EnsureBackup(scheme))
+            if (!EnsureBackup(backend, store, schemeGuid.Value))
             {
                 Logger.Warn("CPU power: could not back up the current processor state; refusing to modify it.");
                 return;
             }
 
             var target = GetTarget(profile, isOnline);
-            var applied = ApplySide(scheme, isOnline, target.Min, target.Max);
+            var applied = ApplySide(backend, schemeGuid.Value, isOnline, target.Min, target.Max, isActiveScheme: true);
             if (applied)
             {
                 _lastAppliedVersion = version;
@@ -530,13 +786,15 @@ public static class CpuPowerManager
         }
         finally
         {
-            ReleaseMutex(mutex);
+            lockHandle.Dispose();
         }
     }
 
     private static void RestoreOriginal()
     {
-        if (!TryAcquireMutex(TimeSpan.FromSeconds(3), out var mutex))
+        var backend = _backend;
+        var store = _backupStore;
+        if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(3), out var lockHandle))
         {
             Logger.Warn("CPU power: could not acquire powercfg mutex; skipping restore.");
             return;
@@ -544,30 +802,40 @@ public static class CpuPowerManager
 
         try
         {
-            var backups = ReadBackups();
+            var backups = ReadBackups(store);
             if (backups.Count == 0) return;
+
+            Guid? activeScheme = null;
+            try { activeScheme = GetActiveSchemeGuid(backend); }
+            catch (Exception ex) { Logger.Warn("CPU power: could not read active scheme before restore.", ex); }
 
             foreach (var group in backups.GroupBy(b => b.SchemeGuid, StringComparer.OrdinalIgnoreCase))
             {
-                var scheme = group.Key;
+                if (!Guid.TryParse(group.Key, out var schemeGuid))
+                {
+                    Logger.Warn($"CPU power: ignoring invalid backup scheme GUID '{group.Key}'.");
+                    continue;
+                }
+
+                var isActive = activeScheme.HasValue && activeScheme.Value == schemeGuid;
                 var ac = group.Where(b => b.Side == "AC").ToDictionary(b => b.Kind, b => b.Value, StringComparer.OrdinalIgnoreCase);
                 var dc = group.Where(b => b.Side == "DC").ToDictionary(b => b.Kind, b => b.Value, StringComparer.OrdinalIgnoreCase);
 
                 var ok = true;
                 if (ac.TryGetValue("Min", out var acMin) && ac.TryGetValue("Max", out var acMax))
-                    ok &= ApplySide(scheme, isOnline: true, acMin, acMax);
+                    ok &= ApplySide(backend, schemeGuid, isOnline: true, acMin, acMax, isActiveScheme: isActive);
 
                 if (dc.TryGetValue("Min", out var dcMin) && dc.TryGetValue("Max", out var dcMax))
-                    ok &= ApplySide(scheme, isOnline: false, dcMin, dcMax);
+                    ok &= ApplySide(backend, schemeGuid, isOnline: false, dcMin, dcMax, isActiveScheme: isActive);
 
                 if (ok)
                 {
-                    foreach (var backup in group) SettingsManager.Delete(backup.Key);
-                    Logger.Info($"CPU power: restored original processor state for scheme {scheme}.");
+                    foreach (var backup in group) store.Delete(backup.Key);
+                    Logger.Info($"CPU power: restored original processor state for scheme {group.Key}.");
                 }
                 else
                 {
-                    Logger.Warn($"CPU power: could not fully restore scheme {scheme}; backups retained.");
+                    Logger.Warn($"CPU power: could not fully restore scheme {group.Key}; backups retained.");
                 }
             }
         }
@@ -577,7 +845,7 @@ public static class CpuPowerManager
         }
         finally
         {
-            ReleaseMutex(mutex);
+            lockHandle.Dispose();
         }
     }
 
@@ -603,19 +871,25 @@ public static class CpuPowerManager
             PowerProfile.Quiet => (5, 88),
             PowerProfile.Balanced => (5, 99),
             PowerProfile.Performance => (5, 100),
-            PowerProfile.Turbo => (5, 100),
+            PowerProfile.Turbo => (100, 100),
             _ => (5, 100)
         };
     }
 
-    private static bool ApplySide(string scheme, bool isOnline, int desiredMin, int desiredMax)
+    private static bool ApplySide(
+        IPowerSchemeBackend backend,
+        Guid schemeGuid,
+        bool isOnline,
+        int desiredMin,
+        int desiredMax,
+        bool isActiveScheme)
     {
         desiredMin = Math.Clamp(desiredMin, MinPercent, MaxPercent);
         desiredMax = Math.Clamp(desiredMax, MinPercent, MaxPercent);
         if (desiredMin > desiredMax) desiredMin = desiredMax;
 
-        var currentMin = ReadSetting(scheme, MinSetting, isOnline);
-        var currentMax = ReadSetting(scheme, MaxSetting, isOnline);
+        var currentMin = ReadSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline);
+        var currentMax = ReadSetting(backend, schemeGuid, MaxSettingGuid, MaxSetting, isOnline);
 
         if (currentMin == desiredMin && currentMax == desiredMax)
         {
@@ -629,20 +903,21 @@ public static class CpuPowerManager
                        currentMin > desiredMax || desiredMin > currentMax;
         if (crossing)
         {
-            if (!WriteSetting(scheme, MinSetting, isOnline, 0)) return false;
-            if (!WriteSetting(scheme, MaxSetting, isOnline, desiredMax)) return false;
-            if (!WriteSetting(scheme, MinSetting, isOnline, desiredMin)) return false;
+            if (!WriteSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline, 0, out _)) return false;
+            if (!WriteSetting(backend, schemeGuid, MaxSettingGuid, MaxSetting, isOnline, desiredMax, out _)) return false;
+            if (!WriteSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline, desiredMin, out _)) return false;
         }
         else
         {
-            if (!WriteSetting(scheme, MinSetting, isOnline, desiredMin)) return false;
-            if (!WriteSetting(scheme, MaxSetting, isOnline, desiredMax)) return false;
+            if (!WriteSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline, desiredMin, out _)) return false;
+            if (!WriteSetting(backend, schemeGuid, MaxSettingGuid, MaxSetting, isOnline, desiredMax, out _)) return false;
         }
 
-        ActivateScheme(scheme);
+        if (isActiveScheme && !ActivateScheme(backend, schemeGuid, out _))
+            return false;
 
-        var appliedMin = ReadSetting(scheme, MinSetting, isOnline);
-        var appliedMax = ReadSetting(scheme, MaxSetting, isOnline);
+        var appliedMin = ReadSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline);
+        var appliedMax = ReadSetting(backend, schemeGuid, MaxSettingGuid, MaxSetting, isOnline);
         if (appliedMin == desiredMin && appliedMax == desiredMax) return true;
 
         Logger.Warn($"CPU power: verification failed for {(isOnline ? "AC" : "DC")} " +
@@ -652,22 +927,21 @@ public static class CpuPowerManager
         // the direct order even when the bounds are valid.
         if (!crossing)
         {
-            if (!WriteSetting(scheme, MinSetting, isOnline, 0)) return false;
-            if (!WriteSetting(scheme, MaxSetting, isOnline, desiredMax)) return false;
-            if (!WriteSetting(scheme, MinSetting, isOnline, desiredMin)) return false;
-            ActivateScheme(scheme);
-            appliedMin = ReadSetting(scheme, MinSetting, isOnline);
-            appliedMax = ReadSetting(scheme, MaxSetting, isOnline);
+            if (!WriteSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline, 0, out _)) return false;
+            if (!WriteSetting(backend, schemeGuid, MaxSettingGuid, MaxSetting, isOnline, desiredMax, out _)) return false;
+            if (!WriteSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline, desiredMin, out _)) return false;
+            if (isActiveScheme && !ActivateScheme(backend, schemeGuid, out _)) return false;
+            appliedMin = ReadSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline);
+            appliedMax = ReadSetting(backend, schemeGuid, MaxSettingGuid, MaxSetting, isOnline);
         }
 
         return appliedMin == desiredMin && appliedMax == desiredMax;
     }
 
-    private static bool EnsureBackup(string scheme)
+    private static bool EnsureBackup(IPowerSchemeBackend backend, IPowerBackupStore store, Guid schemeGuid)
     {
-        // If any backup exists for this scheme, it is authoritative: it was captured before
-        // we touched the values. Do not overwrite it with possibly already-managed values.
-        var existing = SettingsManager.GetValueNames();
+        var scheme = schemeGuid.ToString("D");
+        var existing = store.GetValueNames();
         var prefix = $"{BackupPrefix}_{scheme}_";
 
         var existingForScheme = existing
@@ -683,19 +957,17 @@ public static class CpuPowerManager
             };
 
             if (required.All(existingForScheme.Contains) &&
-                required.All(key => SettingsManager.Get(key, int.MinValue) != int.MinValue))
+                required.All(key => store.GetInt(key, int.MinValue) != int.MinValue))
                 return true;
 
-            // A partial set can only be the result of an interrupted very first backup. Do not
-            // capture the remaining (possibly already-managed) values on top of it.
             Logger.Warn($"CPU power: incomplete or unreadable backup set for scheme {scheme}; refusing to modify it.");
             return false;
         }
 
-        var acMin = ReadSetting(scheme, MinSetting, isOnline: true);
-        var acMax = ReadSetting(scheme, MaxSetting, isOnline: true);
-        var dcMin = ReadSetting(scheme, MinSetting, isOnline: false);
-        var dcMax = ReadSetting(scheme, MaxSetting, isOnline: false);
+        var acMin = ReadSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline: true);
+        var acMax = ReadSetting(backend, schemeGuid, MaxSettingGuid, MaxSetting, isOnline: true);
+        var dcMin = ReadSetting(backend, schemeGuid, MinSettingGuid, MinSetting, isOnline: false);
+        var dcMax = ReadSetting(backend, schemeGuid, MaxSettingGuid, MaxSetting, isOnline: false);
 
         if (acMin == null || acMax == null || dcMin == null || dcMax == null)
             return false;
@@ -710,17 +982,17 @@ public static class CpuPowerManager
 
         foreach (var entry in values)
         {
-            if (SettingsManager.TrySave(entry.Key, entry.Value)) continue;
+            if (store.TrySaveInt(entry.Key, entry.Value)) continue;
 
             Logger.Warn($"CPU power: could not persist backup key '{entry.Key}'; refusing to modify the scheme.");
-            foreach (var cleanup in values) SettingsManager.Delete(cleanup.Key);
+            foreach (var cleanup in values) store.Delete(cleanup.Key);
             return false;
         }
 
-        if (values.Any(entry => SettingsManager.Get(entry.Key, int.MinValue) != entry.Value))
+        if (values.Any(entry => store.GetInt(entry.Key, int.MinValue) != entry.Value))
         {
             Logger.Warn($"CPU power: backup verification failed for scheme {scheme}; refusing to modify it.");
-            foreach (var cleanup in values) SettingsManager.Delete(cleanup.Key);
+            foreach (var cleanup in values) store.Delete(cleanup.Key);
             return false;
         }
 
@@ -728,15 +1000,15 @@ public static class CpuPowerManager
         return true;
     }
 
-    private static List<BackupEntry> ReadBackups()
+    private static List<BackupEntry> ReadBackups(IPowerBackupStore store)
     {
         var result = new List<BackupEntry>();
-        foreach (var name in SettingsManager.GetValueNames())
+        foreach (var name in store.GetValueNames())
         {
             var match = BackupRegex.Match(name);
             if (!match.Success) continue;
 
-            var value = SettingsManager.Get(name, int.MinValue);
+            var value = store.GetInt(name, int.MinValue);
             if (value == int.MinValue) continue;
 
             result.Add(new BackupEntry(
@@ -752,30 +1024,32 @@ public static class CpuPowerManager
 
     public static Dictionary<string, object?> GetDiagnosticsSnapshot()
     {
+        var backend = _backend;
+        var store = _backupStore;
         var result = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         var errors = new List<string>();
 
         try
         {
-            var scheme = GetActiveSchemeGuid();
-            result["activeSchemeGuid"] = scheme;
+            var schemeGuid = GetActiveSchemeGuid(backend);
+            result["activeSchemeGuid"] = schemeGuid?.ToString("D");
             result["manageCpuPower"] = SettingsManager.Get("ManageCpuPower", 0) == 1;
 
-            if (scheme != null)
+            if (schemeGuid.HasValue)
             {
                 result["ac"] = new Dictionary<string, object?>
                 {
-                    ["min"] = ReadSetting(scheme, MinSetting, isOnline: true),
-                    ["max"] = ReadSetting(scheme, MaxSetting, isOnline: true)
+                    ["min"] = ReadSetting(backend, schemeGuid.Value, MinSettingGuid, MinSetting, isOnline: true),
+                    ["max"] = ReadSetting(backend, schemeGuid.Value, MaxSettingGuid, MaxSetting, isOnline: true)
                 };
                 result["dc"] = new Dictionary<string, object?>
                 {
-                    ["min"] = ReadSetting(scheme, MinSetting, isOnline: false),
-                    ["max"] = ReadSetting(scheme, MaxSetting, isOnline: false)
+                    ["min"] = ReadSetting(backend, schemeGuid.Value, MinSettingGuid, MinSetting, isOnline: false),
+                    ["max"] = ReadSetting(backend, schemeGuid.Value, MaxSettingGuid, MaxSetting, isOnline: false)
                 };
             }
 
-            result["backups"] = ReadBackups()
+            result["backups"] = ReadBackups(store)
                 .Select(b => new Dictionary<string, object?>
                 {
                     ["key"] = b.Key,
@@ -786,7 +1060,7 @@ public static class CpuPowerManager
                 })
                 .ToList();
 
-            var boost = GetBoostModeSnapshot();
+            var boost = GetBoostModeSnapshot(backend);
             result["boost"] = new Dictionary<string, object?>
             {
                 ["supported"] = boost.Options.Count > 0,
@@ -801,7 +1075,7 @@ public static class CpuPowerManager
                         ["name"] = option.Name
                     })
                     .ToList(),
-                ["backups"] = ReadBoostBackups()
+                ["backups"] = ReadBoostBackups(store)
                     .Select(entry => new Dictionary<string, object?>
                     {
                         ["key"] = entry.Key,
@@ -823,155 +1097,301 @@ public static class CpuPowerManager
         return result;
     }
 
-    private static string? GetActiveSchemeGuid()
+    private static Guid? GetActiveSchemeGuid(IPowerSchemeBackend backend)
     {
-        // PowerGetActiveScheme is locale-independent; parsing localized powercfg output is not.
+        // PowerGetActiveScheme is locale-independent; parsing powercfg output is the fallback.
         try
         {
-            if (PowerGetActiveScheme(IntPtr.Zero, out var activeGuidPtr) == 0 &&
-                activeGuidPtr != IntPtr.Zero)
-            {
-                try
-                {
-                    var guid = Marshal.PtrToStructure<Guid>(activeGuidPtr);
-                    return guid.ToString("D");
-                }
-                finally
-                {
-                    LocalFree(activeGuidPtr);
-                }
-            }
+            var err = backend.GetActiveScheme(out var activeGuid);
+            if (err == 0 && activeGuid != Guid.Empty)
+                return activeGuid;
+
+            Logger.Warn($"CPU power: PowerGetActiveScheme failed with error {err} (0x{err:X8}); falling back to powercfg /getactivescheme.");
         }
         catch (Exception ex)
         {
-            Logger.Warn("CPU power: PowerGetActiveScheme failed; falling back to powercfg.", ex);
+            Logger.Warn("CPU power: PowerGetActiveScheme threw; falling back to powercfg /getactivescheme.", ex);
         }
 
-        var result = RunPowerCfg("/getactivescheme");
-        if (!result.Success) return null;
+        var result = RunPowerCfg(backend, "/getactivescheme");
+        if (result.ExitCode != 0) return null;
 
-        var match = SchemeRegex.Match(result.Output);
-        return match.Success ? match.Groups["guid"].Value : null;
-    }
+        var match = SchemeRegex.Match(result.StdOut);
+        if (match.Success && Guid.TryParse(match.Groups["guid"].Value, out var parsed))
+            return parsed;
 
-    private static int? ReadSetting(string scheme, string setting, bool isOnline)
-    {
-        // Prefer the documented power API. The powercfg text output is localized, so parsing
-        // "Current AC Power Setting Index" silently fails on non-English Windows.
-        try
-        {
-            var schemeGuid = Guid.Parse(scheme);
-            var subgroupGuid = ProcessorSubgroupGuid;
-
-            Guid settingGuid;
-            if (string.Equals(setting, MinSetting, StringComparison.OrdinalIgnoreCase))
-                settingGuid = MinSettingGuid;
-            else if (string.Equals(setting, MaxSetting, StringComparison.OrdinalIgnoreCase))
-                settingGuid = MaxSettingGuid;
-            else if (string.Equals(setting, BoostSetting, StringComparison.OrdinalIgnoreCase))
-                settingGuid = BoostSettingGuid;
-            else if (string.Equals(setting, EppSetting, StringComparison.OrdinalIgnoreCase))
-                settingGuid = EppSettingGuid;
-            else
-                return null;
-
-            uint result;
-            uint value;
-            if (isOnline)
-                result = PowerReadACValueIndex(IntPtr.Zero, ref schemeGuid, ref subgroupGuid, ref settingGuid, out value);
-            else
-                result = PowerReadDCValueIndex(IntPtr.Zero, ref schemeGuid, ref subgroupGuid, ref settingGuid, out value);
-
-            if (result == 0)
-                return (int)value;
-            Logger.Warn($"CPU power: could not read {setting} ({(isOnline ? "AC" : "DC")}) via powrprof (error {result}).");
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"CPU power: PowerRead value call failed for {setting}.", ex);
-        }
-
-        // Fallback for diagnostics only. This parser assumes an English powercfg output.
-        var query = RunPowerCfg($"/query {scheme} {ProcessorSubgroup} {setting}");
-        if (!query.Success) return null;
-
-        var prefix = isOnline
-            ? "Current AC Power Setting Index:"
-            : "Current DC Power Setting Index:";
-
-        foreach (var rawLine in query.Output.Split('\n'))
-        {
-            var line = rawLine.Trim();
-            if (!line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-
-            var value = line[prefix.Length..].Trim();
-            if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) value = value[2..];
-            return int.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var parsed)
-                ? parsed
-                : null;
-        }
-
+        Logger.Warn($"CPU power: could not parse active scheme GUID from powercfg /getactivescheme output: '{result.StdOut.Trim()}'.");
         return null;
     }
 
-    private static bool WriteSetting(string scheme, string setting, bool isOnline, int value)
+    /// <summary>
+    /// Locale-independent parser for <c>powercfg /qh {scheme} {subGuid} {settingGuid}</c>.
+    /// Extracts the last two <c>0x[0-9a-fA-F]+</c> index values (AC first, DC second) regardless of OS language.
+    /// </summary>
+    internal static (int? AcValue, int? DcValue) ParsePowerCfgQueryIndexes(string? output)
     {
-        var verb = isOnline ? "/setacvalueindex" : "/setdcvalueindex";
-        var result = RunPowerCfg($"{verb} {scheme} {ProcessorSubgroup} {setting} {value}");
-        if (result.Success) return true;
+        if (string.IsNullOrWhiteSpace(output))
+            return (null, null);
 
-        Logger.Warn($"CPU power: powercfg failed for {setting}={value} ({verb}): {result.Output.Trim()}");
-        return false;
+        var values = new List<int>();
+        foreach (var rawLine in output.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0) continue;
+
+            var match = HexValueLineRegex.Match(line);
+            if (!match.Success) continue;
+
+            if (uint.TryParse(match.Groups["hex"].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var parsed) &&
+                parsed <= int.MaxValue)
+            {
+                values.Add((int)parsed);
+            }
+        }
+
+        if (values.Count < 2)
+            return (null, null);
+
+        return (values[^2], values[^1]);
     }
 
-    private static void ActivateScheme(string scheme)
+    private static int? ReadSetting(
+        IPowerSchemeBackend backend,
+        Guid schemeGuid,
+        Guid settingGuid,
+        string settingLabel,
+        bool isOnline)
     {
-        // Do not switch the user's active plan merely because we restored a backup for a
-        // different plan. Only the currently active scheme needs re-activation.
-        var active = GetActiveSchemeGuid();
-        if (!string.Equals(active, scheme, StringComparison.OrdinalIgnoreCase)) return;
-
-        var result = RunPowerCfg($"/setactive {scheme}");
-        if (!result.Success)
-            Logger.Warn($"CPU power: powercfg /setactive {scheme} failed: {result.Output.Trim()}");
-    }
-
-    private static (bool Success, string Output) RunPowerCfg(string arguments)
-    {
+        var side = isOnline ? "AC" : "DC";
         try
         {
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo("powercfg.exe", arguments)
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                }
-            };
+            uint value;
+            var err = isOnline
+                ? backend.ReadAcValueIndex(schemeGuid, ProcessorSubgroupGuid, settingGuid, out value)
+                : backend.ReadDcValueIndex(schemeGuid, ProcessorSubgroupGuid, settingGuid, out value);
 
-            process.Start();
+            if (err == 0)
+                return (int)value;
 
-            // Read both pipes concurrently; reading one to completion while the other fills
-            // its buffer can deadlock.
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-
-            if (!process.WaitForExit(10_000))
-            {
-                try { process.Kill(); } catch { }
-                return (false, "powercfg timed out");
-            }
-
-            var output = stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult();
-            return (process.ExitCode == 0, output);
+            Logger.Warn($"CPU power: {(isOnline ? "PowerReadACValueIndex" : "PowerReadDCValueIndex")} failed for " +
+                        $"{settingLabel} ({settingGuid:D}, {side}) on scheme {schemeGuid:D}: error {err} (0x{err:X8}); " +
+                        "falling back to powercfg /qh.");
         }
         catch (Exception ex)
         {
-            Logger.Warn($"CPU power: could not run powercfg {arguments}.", ex);
-            return (false, ex.Message);
+            Logger.Warn($"CPU power: powrprof read threw for {settingLabel} ({side}); falling back to powercfg /qh.", ex);
         }
+
+        var query = RunPowerCfg(backend, $"/qh {schemeGuid:D} {ProcessorSubgroupGuid:D} {settingGuid:D}");
+        if (query.ExitCode != 0)
+            return null;
+
+        var (ac, dc) = ParsePowerCfgQueryIndexes(query.StdOut);
+        var parsed = isOnline ? ac : dc;
+        if (!parsed.HasValue)
+        {
+            Logger.Warn($"CPU power: could not parse {side} index for {settingLabel} ({settingGuid:D}) from powercfg /qh output.");
+        }
+        return parsed;
+    }
+
+    private static bool WriteSetting(
+        IPowerSchemeBackend backend,
+        Guid schemeGuid,
+        Guid settingGuid,
+        string settingLabel,
+        bool isOnline,
+        int value,
+        out string? errorDetail)
+    {
+        var side = isOnline ? "AC" : "DC";
+        uint win32Err;
+        try
+        {
+            win32Err = isOnline
+                ? backend.WriteAcValueIndex(schemeGuid, ProcessorSubgroupGuid, settingGuid, (uint)value)
+                : backend.WriteDcValueIndex(schemeGuid, ProcessorSubgroupGuid, settingGuid, (uint)value);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"CPU power: powrprof write threw for {settingLabel} ({side})={value} on scheme {schemeGuid:D}.", ex);
+            win32Err = uint.MaxValue;
+        }
+
+        if (win32Err == 0)
+        {
+            errorDetail = null;
+            return true;
+        }
+
+        Logger.Warn($"CPU power: {(isOnline ? "PowerWriteACValueIndex" : "PowerWriteDCValueIndex")} failed for " +
+                    $"{settingLabel} ({settingGuid:D}, {side})={value} on scheme {schemeGuid:D}: " +
+                    $"error {win32Err} (0x{win32Err:X8}); falling back to powercfg.exe.");
+
+        var verb = isOnline ? "/setacvalueindex" : "/setdcvalueindex";
+        var result = RunPowerCfg(backend, $"{verb} {schemeGuid:D} {ProcessorSubgroupGuid:D} {settingGuid:D} {value}");
+        if (result.ExitCode == 0)
+        {
+            errorDetail = null;
+            return true;
+        }
+
+        var errText = !string.IsNullOrWhiteSpace(result.StdErr) ? result.StdErr.Trim() : result.StdOut.Trim();
+        errorDetail = $"powrprof error {win32Err} (0x{win32Err:X8}); powercfg exit {result.ExitCode}" +
+                      (string.IsNullOrEmpty(errText) ? string.Empty : $": {errText}");
+        Logger.Warn($"CPU power: failed to write {settingLabel} ({side})={value} via both powrprof and powercfg ({errorDetail}).");
+        return false;
+    }
+
+    private static void TryWriteSecondarySetting(
+        IPowerSchemeBackend backend,
+        Guid schemeGuid,
+        Guid settingGuid,
+        string settingLabel,
+        int value,
+        string logPrefix,
+        bool writeAcOnly = false,
+        bool writeDcOnly = false)
+    {
+        if (!writeDcOnly)
+            TryWriteSecondarySide(backend, schemeGuid, settingGuid, settingLabel, isOnline: true, value, logPrefix);
+        if (!writeAcOnly)
+            TryWriteSecondarySide(backend, schemeGuid, settingGuid, settingLabel, isOnline: false, value, logPrefix);
+    }
+
+    private static void TryWriteSecondarySide(
+        IPowerSchemeBackend backend,
+        Guid schemeGuid,
+        Guid settingGuid,
+        string settingLabel,
+        bool isOnline,
+        int value,
+        string logPrefix)
+    {
+        var side = isOnline ? "AC" : "DC";
+        try
+        {
+            var err = isOnline
+                ? backend.WriteAcValueIndex(schemeGuid, ProcessorSubgroupGuid, settingGuid, (uint)value)
+                : backend.WriteDcValueIndex(schemeGuid, ProcessorSubgroupGuid, settingGuid, (uint)value);
+
+            if (err == 0)
+            {
+                Logger.Info($"{logPrefix}: updated optional hybrid setting {settingLabel} ({side}) -> {value}.");
+                return;
+            }
+
+            if (err == ErrorFileNotFound || err == ErrorNotFound)
+            {
+                Logger.Info($"{logPrefix}: optional hybrid setting {settingLabel} ({side}) absent on this CPU (error {err} / 0x{err:X8}); skipping.");
+                return;
+            }
+
+            Logger.Warn($"{logPrefix}: optional hybrid setting {settingLabel} ({side})={value} powrprof write returned " +
+                        $"error {err} (0x{err:X8}); attempting powercfg fallback.");
+            var verb = isOnline ? "/setacvalueindex" : "/setdcvalueindex";
+            var fallback = RunPowerCfg(backend, $"{verb} {schemeGuid:D} {ProcessorSubgroupGuid:D} {settingGuid:D} {value}");
+            if (fallback.ExitCode == 0)
+                Logger.Info($"{logPrefix}: updated optional hybrid setting {settingLabel} ({side}) -> {value} via powercfg.");
+            else
+                Logger.Warn($"{logPrefix}: optional hybrid setting {settingLabel} ({side}) skipped after fallback failure (exit {fallback.ExitCode}).");
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"{logPrefix}: optional hybrid setting {settingLabel} ({side}) write threw; continuing.", ex);
+        }
+    }
+
+    private static bool ActivateScheme(IPowerSchemeBackend backend, Guid schemeGuid, out string? errorDetail)
+    {
+        uint win32Err;
+        try
+        {
+            win32Err = backend.SetActiveScheme(schemeGuid);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"CPU power: PowerSetActiveScheme({schemeGuid:D}) threw.", ex);
+            win32Err = uint.MaxValue;
+        }
+
+        if (win32Err == 0)
+        {
+            errorDetail = null;
+            return true;
+        }
+
+        Logger.Warn($"CPU power: PowerSetActiveScheme({schemeGuid:D}) failed with error {win32Err} (0x{win32Err:X8}); " +
+                    "falling back to powercfg /setactive.");
+
+        var result = RunPowerCfg(backend, $"/setactive {schemeGuid:D}");
+        if (result.ExitCode == 0)
+        {
+            errorDetail = null;
+            return true;
+        }
+
+        var errText = !string.IsNullOrWhiteSpace(result.StdErr) ? result.StdErr.Trim() : result.StdOut.Trim();
+        errorDetail = $"PowerSetActiveScheme error {win32Err} (0x{win32Err:X8}); powercfg /setactive exit {result.ExitCode}" +
+                      (string.IsNullOrEmpty(errText) ? string.Empty : $": {errText}");
+        Logger.Warn($"CPU power: failed to activate power scheme {schemeGuid:D} ({errorDetail}).");
+        return false;
+    }
+
+    private static void RollBackSettingBothSides(
+        IPowerSchemeBackend backend,
+        Guid schemeGuid,
+        Guid settingGuid,
+        string settingLabel,
+        int? previousAc,
+        int? previousDc,
+        string logPrefix)
+    {
+        var wroteAny = false;
+        try
+        {
+            if (previousAc.HasValue)
+            {
+                if (WriteSetting(backend, schemeGuid, settingGuid, settingLabel, isOnline: true, previousAc.Value, out var err))
+                    wroteAny = true;
+                else
+                    Logger.Warn($"{logPrefix}: rollback of AC to {previousAc.Value} failed ({err}).");
+            }
+
+            if (previousDc.HasValue)
+            {
+                if (WriteSetting(backend, schemeGuid, settingGuid, settingLabel, isOnline: false, previousDc.Value, out var err))
+                    wroteAny = true;
+                else
+                    Logger.Warn($"{logPrefix}: rollback of DC to {previousDc.Value} failed ({err}).");
+            }
+
+            if (wroteAny)
+            {
+                if (ActivateScheme(backend, schemeGuid, out var actErr))
+                    Logger.Info($"{logPrefix}: rolled back {settingLabel} to AC={previousAc?.ToString() ?? "?"}, DC={previousDc?.ToString() ?? "?"} on scheme {schemeGuid:D}.");
+                else
+                    Logger.Warn($"{logPrefix}: rolled back {settingLabel} values but failed to reactivate scheme {schemeGuid:D} ({actErr}).");
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"{logPrefix}: rollback failed.", ex);
+        }
+    }
+
+    private static (int ExitCode, string StdOut, string StdErr) RunPowerCfg(IPowerSchemeBackend backend, string arguments)
+    {
+        var result = backend.RunPowerCfg(arguments);
+        if (result.ExitCode != 0)
+        {
+            var stderr = result.StdErr?.Trim() ?? string.Empty;
+            var stdout = result.StdOut?.Trim() ?? string.Empty;
+            var stdoutPart = string.IsNullOrEmpty(stdout) ? string.Empty : $", stdout: '{stdout}'";
+            Logger.Warn($"CPU power: powercfg {arguments} failed (exit {result.ExitCode}, stderr: '{stderr}'{stdoutPart}).");
+        }
+
+        return result;
     }
 
     [DllImport("powrprof.dll", SetLastError = true)]
@@ -994,6 +1414,27 @@ public static class CpuPowerManager
         out uint valueIndex);
 
     [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerWriteACValueIndex(
+        IntPtr rootPowerKey,
+        ref Guid schemeGuid,
+        ref Guid subGroupGuid,
+        ref Guid powerSettingGuid,
+        uint acValueIndex);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerWriteDCValueIndex(
+        IntPtr rootPowerKey,
+        ref Guid schemeGuid,
+        ref Guid subGroupGuid,
+        ref Guid powerSettingGuid,
+        uint dcValueIndex);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerSetActiveScheme(
+        IntPtr userRootPowerKey,
+        ref Guid schemeGuid);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
     private static extern uint PowerReadPossibleValue(
         IntPtr rootPowerKey,
         ref Guid subGroupGuid,
@@ -1014,6 +1455,53 @@ public static class CpuPowerManager
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr hMem);
+
+    private static bool TryAcquirePowerLock(IPowerSchemeBackend backend, TimeSpan timeout, out IDisposable lockHandle)
+    {
+        if (!ReferenceEquals(backend, DefaultBackend))
+        {
+            if (Monitor.TryEnter(TestBackendGate, timeout))
+            {
+                lockHandle = new MonitorLockHandle(TestBackendGate);
+                return true;
+            }
+            lockHandle = null!;
+            return false;
+        }
+
+        if (TryAcquireMutex(timeout, out var mutex))
+        {
+            lockHandle = new MutexLockHandle(mutex);
+            return true;
+        }
+
+        lockHandle = null!;
+        return false;
+    }
+
+    private sealed class MonitorLockHandle : IDisposable
+    {
+        private readonly object _gate;
+        private int _disposed;
+        public MonitorLockHandle(object gate) => _gate = gate;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                Monitor.Exit(_gate);
+        }
+    }
+
+    private sealed class MutexLockHandle : IDisposable
+    {
+        private readonly Mutex _mutex;
+        private int _disposed;
+        public MutexLockHandle(Mutex mutex) => _mutex = mutex;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                ReleaseMutex(_mutex);
+        }
+    }
 
     private static bool TryAcquireMutex(TimeSpan timeout, out Mutex mutex)
     {
@@ -1074,79 +1562,180 @@ public static class CpuPowerManager
     public sealed record EppRestoreResult(bool Success, string Message);
 
     /// <summary>Reads the active power scheme's AC/DC Energy Performance Preference (PERFEPP, 0..100).</summary>
-    public static EppSnapshot GetEppSnapshot()
+    public static EppSnapshot GetEppSnapshot() => GetEppSnapshot(_backend, _backupStore);
+
+    internal static EppSnapshot GetEppSnapshot(IPowerSchemeBackend backend, IPowerBackupStore? backupStore = null)
     {
-        string? scheme = null;
+        var store = ResolveBackupStore(backend, backupStore);
+        Guid? schemeGuid = null;
         string? error = null;
-        try { scheme = GetActiveSchemeGuid(); }
-        catch (Exception ex) { error = ex.Message; }
-
-        int? ac = null, dc = null;
-        if (scheme != null)
-        {
-            ac = ReadSetting(scheme, EppSetting, isOnline: true);
-            dc = ReadSetting(scheme, EppSetting, isOnline: false);
-        }
-
-        return new EppSnapshot(ac, dc, HasEppBackup(), scheme, error);
-    }
-
-    public static Task<EppApplyResult> ApplyEppAsync(bool isOnline, int percent) =>
-        Task.Run(() => ApplyEpp(isOnline, percent));
-
-    public static Task<EppRestoreResult> RestoreEppOriginalAsync() =>
-        Task.Run(RestoreEppOriginal);
-
-    private static bool HasEppBackup() =>
-        SettingsManager.GetValueNames().Any(n => EppBackupRegex.IsMatch(n));
-
-    private static bool EnsureEppBackup(string scheme)
-    {
-        var acKey = $"{EppBackupPrefix}_{scheme}_AC";
-        var dcKey = $"{EppBackupPrefix}_{scheme}_DC";
-        var existingAc = SettingsManager.Get(acKey, -1);
-        var existingDc = SettingsManager.Get(dcKey, -1);
-        if (existingAc >= 0 && existingDc >= 0) return true;
-
-        var ac = ReadSetting(scheme, EppSetting, isOnline: true);
-        var dc = ReadSetting(scheme, EppSetting, isOnline: false);
-        if (!ac.HasValue || !dc.HasValue) return false;
-
-        return SettingsManager.TrySave(acKey, ac.Value) && SettingsManager.TrySave(dcKey, dc.Value);
-    }
-
-    private static EppApplyResult ApplyEpp(bool isOnline, int rawPercent)
-    {
-        var percent = Math.Clamp(rawPercent, 0, 100);
-        if (!TryAcquireMutex(TimeSpan.FromSeconds(5), out var mutex))
-            return new EppApplyResult(false, "Could not acquire power settings lock.", percent);
 
         try
         {
-            var scheme = GetActiveSchemeGuid();
-            if (scheme == null)
+            schemeGuid = GetActiveSchemeGuid(backend);
+            if (!schemeGuid.HasValue)
+                error = "Could not determine the active power scheme.";
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            Logger.Warn("CPU EPP: could not determine the active power scheme.", ex);
+        }
+
+        int? ac = null;
+        int? dc = null;
+        if (schemeGuid.HasValue)
+        {
+            try
+            {
+                ac = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true);
+                dc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false);
+                if (!ac.HasValue && !dc.HasValue)
+                    error ??= "Could not read current EPP values.";
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                Logger.Warn("CPU EPP: could not read the current EPP values.", ex);
+            }
+        }
+
+        return new EppSnapshot(ac, dc, HasEppBackup(store), schemeGuid?.ToString("D"), error);
+    }
+
+    /// <summary>
+    /// Applies the selected Windows EPP value (0..100%) to BOTH AC and DC on the active power scheme,
+    /// plus best-effort hybrid E-core <c>PERFEPP1</c>, activates the scheme, and verifies read-back.
+    /// </summary>
+    public static Task<EppApplyResult> ApplyEppAsync(int percent) =>
+        Task.Run(() => ApplyEpp(percent, _backend, _backupStore));
+
+    /// <summary>
+    /// Applies the selected Windows EPP value (0..100%) to BOTH AC and DC on the active power scheme.
+    /// </summary>
+    public static Task<EppApplyResult> ApplyEppAsync(bool isOnline, int percent) =>
+        ApplyEppAsync(percent);
+
+    public static Task<EppRestoreResult> RestoreEppOriginalAsync() =>
+        Task.Run(() => RestoreEppOriginal(_backend, _backupStore));
+
+    private static bool HasEppBackup(IPowerBackupStore store) =>
+        store.GetValueNames().Any(n => EppBackupRegex.IsMatch(n));
+
+    /// <summary>
+    /// Best-effort backup of original AC/DC EPP values before the first write.
+    /// Logs a warning on read/persist failure and never blocks the user's explicit apply.
+    /// </summary>
+    private static void EnsureEppBackup(IPowerSchemeBackend backend, IPowerBackupStore store, Guid schemeGuid)
+    {
+        try
+        {
+            var scheme = schemeGuid.ToString("D");
+            var acKey = $"{EppBackupPrefix}_{scheme}_AC";
+            var dcKey = $"{EppBackupPrefix}_{scheme}_DC";
+            var existingAc = store.GetInt(acKey, -1);
+            var existingDc = store.GetInt(dcKey, -1);
+            if (existingAc >= 0 && existingDc >= 0) return;
+
+            var ac = ReadSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: true);
+            var dc = ReadSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: false);
+            if (!ac.HasValue || !dc.HasValue)
+            {
+                Logger.Warn($"CPU EPP: could not read current AC/DC values to back up scheme {scheme} " +
+                            $"(AC={ac?.ToString() ?? "?"}, DC={dc?.ToString() ?? "?"}); continuing with apply.");
+                return;
+            }
+
+            if (!store.TrySaveInt(acKey, ac.Value) || !store.TrySaveInt(dcKey, dc.Value))
+            {
+                Logger.Warn($"CPU EPP: could not persist backup for scheme {scheme}; continuing with apply.");
+                store.Delete(acKey);
+                store.Delete(dcKey);
+                return;
+            }
+
+            if (store.GetInt(acKey, -1) != ac.Value || store.GetInt(dcKey, -1) != dc.Value)
+            {
+                Logger.Warn($"CPU EPP: backup verification failed for scheme {scheme}; continuing with apply.");
+                store.Delete(acKey);
+                store.Delete(dcKey);
+                return;
+            }
+
+            Logger.Info($"CPU EPP: backed up scheme {scheme} (AC={ac.Value}%, DC={dc.Value}%).");
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"CPU EPP: best-effort backup failed for scheme {schemeGuid:D}; continuing with apply.", ex);
+        }
+    }
+
+    internal static EppApplyResult ApplyEpp(
+        int rawPercent,
+        IPowerSchemeBackend backend,
+        IPowerBackupStore? backupStore = null)
+    {
+        var store = ResolveBackupStore(backend, backupStore);
+        var percent = Math.Clamp(rawPercent, MinPercent, MaxPercent);
+
+        if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(5), out var lockHandle))
+        {
+            Logger.Warn("CPU EPP: could not acquire power settings lock.");
+            return new EppApplyResult(false, "Could not acquire power settings lock.", percent);
+        }
+
+        try
+        {
+            var schemeGuid = GetActiveSchemeGuid(backend);
+            if (!schemeGuid.HasValue)
+            {
+                Logger.Warn("CPU EPP: could not determine active power scheme.");
                 return new EppApplyResult(false, "Could not determine active power scheme.", percent);
-
-            if (!EnsureEppBackup(scheme))
-                return new EppApplyResult(false, "Could not back up original EPP values.", percent);
-
-            var previous = ReadSetting(scheme, EppSetting, isOnline);
-            if (!WriteSetting(scheme, EppSetting, isOnline, percent))
-            {
-                if (previous.HasValue) { WriteSetting(scheme, EppSetting, isOnline, previous.Value); ActivateScheme(scheme); }
-                return new EppApplyResult(false, "Windows rejected the EPP value.", percent);
             }
 
-            ActivateScheme(scheme);
-            var applied = ReadSetting(scheme, EppSetting, isOnline);
-            if (applied == percent)
+            EnsureEppBackup(backend, store, schemeGuid.Value);
+
+            var previousAc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true);
+            var previousDc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false);
+
+            if (!WriteSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true, percent, out var acErr))
             {
-                Logger.Info($"CPU EPP: {(isOnline ? "AC" : "DC")} -> {percent}%.");
-                return new EppApplyResult(true, $"{(isOnline ? "AC" : "Battery")} EPP set to {percent}%.", percent);
+                Logger.Warn($"CPU EPP: failed to write AC={percent}% on scheme {schemeGuid.Value:D}: {acErr}");
+                return new EppApplyResult(false, $"Failed to write AC EPP ({acErr}).", percent);
             }
 
-            if (previous.HasValue) { WriteSetting(scheme, EppSetting, isOnline, previous.Value); ActivateScheme(scheme); }
-            return new EppApplyResult(false, "Windows did not keep the selected EPP value.", percent);
+            if (!WriteSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false, percent, out var dcErr))
+            {
+                Logger.Warn($"CPU EPP: failed to write DC={percent}% on scheme {schemeGuid.Value:D}: {dcErr}; rolling back AC.");
+                RollBackSettingBothSides(backend, schemeGuid.Value, EppSettingGuid, EppSetting, previousAc, previousDc: null, "CPU EPP");
+                return new EppApplyResult(false, $"Failed to write DC EPP ({dcErr}).", percent);
+            }
+
+            // Hybrid Intel E-cores (PERFEPP1): best-effort, never fails or rolls back primary.
+            TryWriteSecondarySetting(backend, schemeGuid.Value, Epp1SettingGuid, Epp1Setting, percent, "CPU EPP");
+
+            if (!ActivateScheme(backend, schemeGuid.Value, out var activateErr))
+            {
+                Logger.Warn($"CPU EPP: failed to activate scheme {schemeGuid.Value:D} after writing {percent}% ({activateErr}); rolling back.");
+                RollBackSettingBothSides(backend, schemeGuid.Value, EppSettingGuid, EppSetting, previousAc, previousDc, "CPU EPP");
+                return new EppApplyResult(false, $"Failed to activate power scheme ({activateErr}).", percent);
+            }
+
+            var appliedAc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true);
+            var appliedDc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false);
+            if (appliedAc == percent && appliedDc == percent)
+            {
+                Logger.Info($"CPU EPP: applied AC={percent}%, DC={percent}% on scheme {schemeGuid.Value:D}.");
+                return new EppApplyResult(true, $"EPP set to {percent}% (AC & Battery).", percent);
+            }
+
+            Logger.Warn($"CPU EPP: verification failed on scheme {schemeGuid.Value:D} " +
+                        $"(wanted AC/DC={percent}%, read AC={appliedAc?.ToString() ?? "?"}, DC={appliedDc?.ToString() ?? "?"}); rolling back.");
+            RollBackSettingBothSides(backend, schemeGuid.Value, EppSettingGuid, EppSetting, previousAc, previousDc, "CPU EPP");
+            return new EppApplyResult(
+                false,
+                $"Windows did not keep EPP {percent}% (AC={appliedAc?.ToString() ?? "?"}, DC={appliedDc?.ToString() ?? "?"}).",
+                percent);
         }
         catch (Exception ex)
         {
@@ -1155,23 +1744,26 @@ public static class CpuPowerManager
         }
         finally
         {
-            ReleaseMutex(mutex);
+            lockHandle.Dispose();
         }
     }
 
-    private static EppRestoreResult RestoreEppOriginal()
+    private static EppRestoreResult RestoreEppOriginal(IPowerSchemeBackend backend, IPowerBackupStore store)
     {
-        if (!TryAcquireMutex(TimeSpan.FromSeconds(3), out var mutex))
+        if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(3), out var lockHandle))
+        {
+            Logger.Warn("CPU EPP: could not acquire power settings lock for restore.");
             return new EppRestoreResult(false, "Could not acquire power settings lock.");
+        }
 
         try
         {
             var entries = new List<BoostBackupEntry>();
-            foreach (var name in SettingsManager.GetValueNames())
+            foreach (var name in store.GetValueNames())
             {
                 var m = EppBackupRegex.Match(name);
                 if (!m.Success) continue;
-                var val = SettingsManager.Get(name, -1);
+                var val = store.GetInt(name, -1);
                 if (val is >= 0 and <= 100)
                     entries.Add(new BoostBackupEntry(name, m.Groups["guid"].Value, m.Groups["side"].Value.ToUpperInvariant(), val));
             }
@@ -1179,24 +1771,41 @@ public static class CpuPowerManager
             if (entries.Count == 0)
                 return new EppRestoreResult(true, "No EPP backup found.");
 
+            Guid? activeScheme = null;
+            try { activeScheme = GetActiveSchemeGuid(backend); }
+            catch (Exception ex) { Logger.Warn("CPU EPP: could not read active scheme before restore.", ex); }
+
             var restored = 0;
             foreach (var group in entries.GroupBy(e => e.SchemeGuid, StringComparer.OrdinalIgnoreCase))
             {
                 var ac = group.FirstOrDefault(e => e.Side == "AC");
                 var dc = group.FirstOrDefault(e => e.Side == "DC");
-                if (ac == null || dc == null) continue;
+                if (ac == null || dc == null || !Guid.TryParse(group.Key, out var schemeGuid)) continue;
 
-                var ok = WriteSetting(ac.SchemeGuid, EppSetting, isOnline: true, ac.Value) &&
-                         WriteSetting(dc.SchemeGuid, EppSetting, isOnline: false, dc.Value);
+                var ok = WriteSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: true, ac.Value, out _) &&
+                         WriteSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: false, dc.Value, out _);
                 if (ok)
                 {
-                    ActivateScheme(group.Key);
-                    SettingsManager.Delete(ac.Key);
-                    SettingsManager.Delete(dc.Key);
-                    restored++;
-                    Logger.Info($"CPU EPP: restored scheme {group.Key} to AC={ac.Value}%, DC={dc.Value}%.");
+                    TryWriteSecondarySetting(backend, schemeGuid, Epp1SettingGuid, Epp1Setting, ac.Value, "CPU EPP restore AC", writeAcOnly: true);
+                    TryWriteSecondarySetting(backend, schemeGuid, Epp1SettingGuid, Epp1Setting, dc.Value, "CPU EPP restore DC", writeDcOnly: true);
+
+                    if (ReadSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: true) == ac.Value &&
+                        ReadSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: false) == dc.Value)
+                    {
+                        store.Delete(ac.Key);
+                        store.Delete(dc.Key);
+                        restored++;
+                        Logger.Info($"CPU EPP: restored scheme {group.Key} to AC={ac.Value}%, DC={dc.Value}%.");
+                    }
+                    else
+                    {
+                        Logger.Warn($"CPU EPP: restore verification failed for scheme {group.Key}; backups retained.");
+                    }
                 }
             }
+
+            if (activeScheme.HasValue && !ActivateScheme(backend, activeScheme.Value, out var actErr))
+                Logger.Warn($"CPU EPP: could not reactivate active scheme {activeScheme.Value:D} after restore ({actErr}).");
 
             return restored > 0
                 ? new EppRestoreResult(true, "Original EPP values restored.")
@@ -1209,7 +1818,7 @@ public static class CpuPowerManager
         }
         finally
         {
-            ReleaseMutex(mutex);
+            lockHandle.Dispose();
         }
     }
 }
