@@ -130,6 +130,7 @@ public class FanTransitionLoggingTests
     {
         using var log = new IsolatedLogScope();
         using var engine = CreateEngine();
+        engine.SetAntiThrottle(true, 90);
 
         // Enter Custom mode on Balanced -> 1 INFO line
         await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "user");
@@ -235,6 +236,7 @@ public class FanTransitionLoggingTests
         Assert.Equal(2, warnLines.Length);
 
         // 5. Failed transition in Auto+AntiThrottle does NOT advance state, so recovery logs engage INFO
+        engine.SetAntiThrottle(true, 90);
         await engine.SetFanModeAsync(AppFanMode.Auto);
         var beforeEngageCount = log.ReadFanLines().Length;
         customWriteSucceeds = false;

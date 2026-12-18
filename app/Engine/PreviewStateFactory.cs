@@ -16,6 +16,13 @@ public enum PreviewHardwareProfile
     IgpuOnly = 3
 }
 
+public enum PreviewAcerServicesMode
+{
+    None = 0,
+    Running = 1,
+    Disabled = 2
+}
+
 internal sealed record PreviewHardwareState
 {
     public required string ModelName { get; init; }
@@ -71,7 +78,10 @@ internal sealed record PreviewHardwareState
 
 internal static class PreviewStateFactory
 {
-    internal static PreviewHardwareState Create(PreviewHardwareProfile profile, bool simulateAcerServices = false)
+    internal static PreviewHardwareState Create(PreviewHardwareProfile profile, bool simulateAcerServices = false) =>
+        Create(profile, simulateAcerServices ? PreviewAcerServicesMode.Running : PreviewAcerServicesMode.None);
+
+    internal static PreviewHardwareState Create(PreviewHardwareProfile profile, PreviewAcerServicesMode acerServicesMode)
     {
         var state = profile switch
         {
@@ -235,13 +245,20 @@ internal static class PreviewStateFactory
         {
             IsAcPower = profile != PreviewHardwareProfile.IgpuOnly,
             KeyboardBrightness = state.KeyboardBrightnessSteps.Contains(75) ? 75 : state.KeyboardBrightnessSteps[^1],
-            PreviewAcerServices = simulateAcerServices
-                ? new AcerServiceManager.AcerServiceInfo[]
+            PreviewAcerServices = acerServicesMode switch
+            {
+                PreviewAcerServicesMode.Running => new AcerServiceManager.AcerServiceInfo[]
                 {
                     new("PSSvc", "PredatorSense Service", @"C:\Program Files\Acer\NitroSense Service\PSSvc.exe", "Auto", "Running", false),
                     new("AcerQAAgent", "Quick Access Service", @"C:\Program Files\Acer\Quick Access\QAAgent.exe", "Auto", "Running", false)
-                }
-                : Array.Empty<AcerServiceManager.AcerServiceInfo>()
+                },
+                PreviewAcerServicesMode.Disabled => new AcerServiceManager.AcerServiceInfo[]
+                {
+                    new("PSSvc", "PredatorSense Service", @"C:\Program Files\Acer\NitroSense Service\PSSvc.exe", "Disabled", "Stopped", false),
+                    new("AcerQAAgent", "Quick Access Service", @"C:\Program Files\Acer\Quick Access\QAAgent.exe", "Disabled", "Stopped", false)
+                },
+                _ => Array.Empty<AcerServiceManager.AcerServiceInfo>()
+            }
         };
     }
 

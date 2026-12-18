@@ -354,6 +354,8 @@ public static class NTheme
         return best;
     }
 
+    internal static Color WarningOnSurface(NPalette palette) => EnsureContrast(palette.Warning, palette.Surface, 4.5);
+
     /// <summary>
     /// Walks up the parent chain to find the first opaque background color (never Color.Transparent,
     /// which paints white in GDI+ FillRectangle / DrawToBitmap).

@@ -52,6 +52,9 @@ public class PreReleaseBugFixTests
         using var regGuard = new RegistryValueGuard(NHelperEngine.AntiThrottleEnabledKey, NHelperEngine.AntiThrottleTempKey);
         using var engine = new NHelperEngine(previewMode: true);
 
+        engine.SetAntiThrottle(true, 90);
+        Assert.True(engine.AntiThrottleEnabled);
+
         engine.SetAntiThrottleOverrideForTest(true);
         Assert.True(engine.IsAntiThrottleOverridingAuto);
 

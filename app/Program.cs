@@ -55,7 +55,7 @@ internal static class Program
             return;
         }
 
-        // 3. Offscreen visual UI screenshot capture (--capture <target> <output.png> [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu] [services])
+        // 3. Offscreen visual UI screenshot capture (--capture <target> <output.png> [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu] [services|services-disabled])
         int capIdx = Array.FindIndex(args, a => string.Equals(a, "--capture", StringComparison.OrdinalIgnoreCase));
         if (capIdx >= 0 && capIdx + 2 < args.Length)
         {

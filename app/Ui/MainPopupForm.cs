@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using NHelper.Diagnostics;
@@ -40,6 +41,10 @@ public sealed class MainPopupForm : NForm
     private int _acerRunningCount;
     private string _acerRunningNames = "";
     private bool _acerCheckInFlight;
+    private bool _acerCheckPending;
+    private Task? _acerCheckTask;
+    private readonly CancellationTokenSource _disposeCts = new();
+    internal Func<AcerServiceManager.AcerServiceState>? AcerServicesStateReaderOverride { get; set; }
     private DateTime _suppressAutoHideUntilUtc = DateTime.MinValue;
     private readonly ToolTip _toolTip = new();
 
@@ -232,7 +237,7 @@ public sealed class MainPopupForm : NForm
     {
         base.OnLoad(e);
         if (!_engine.IsPreviewMode)
-            RefreshAcerServicesStatusAsync();
+            _ = RefreshAcerServicesStatusAsync();
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -1592,7 +1597,7 @@ public sealed class MainPopupForm : NForm
             if (_engine.IsPreviewMode)
                 ApplyAcerServiceList(_engine.PreviewAcerServices);
             else if (refreshStartup)
-                RefreshAcerServicesStatusAsync();
+                _ = RefreshAcerServicesStatusAsync();
 
             RebuildDynamicSections();
 
@@ -2005,28 +2010,99 @@ public sealed class MainPopupForm : NForm
             _lblAcerBanner.Text = text;
     }
 
-    private async void RefreshAcerServicesStatusAsync()
+    internal Task RefreshAcerServicesStatusAsync()
     {
-        if (_acerCheckInFlight || IsDisposed || _engine.IsPreviewMode) return;
+        if (IsDisposed || Disposing || (_engine.IsPreviewMode && AcerServicesStateReaderOverride == null))
+            return Task.CompletedTask;
+
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated)
+                return Task.CompletedTask;
+
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed || Disposing)
+                    {
+                        tcs.TrySetResult();
+                        return;
+                    }
+
+                    var inner = RefreshAcerServicesStatusAsync();
+                    inner.ContinueWith(
+                        t =>
+                        {
+                            if (t.IsFaulted)
+                                tcs.TrySetException(t.Exception!.InnerExceptions);
+                            else if (t.IsCanceled)
+                                tcs.TrySetCanceled();
+                            else
+                                tcs.TrySetResult();
+                        },
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }));
+            }
+            catch (ObjectDisposedException)
+            {
+                tcs.TrySetResult();
+            }
+            catch (InvalidOperationException)
+            {
+                tcs.TrySetResult();
+            }
+
+            return tcs.Task;
+        }
+
+        if (_acerCheckInFlight)
+        {
+            _acerCheckPending = true;
+            return _acerCheckTask ?? Task.CompletedTask;
+        }
+
         _acerCheckInFlight = true;
+        var task = RunAcerServicesCheckLoopAsync();
+        if (_acerCheckInFlight)
+            _acerCheckTask = task;
+        return task;
+    }
+
+    private async Task RunAcerServicesCheckLoopAsync()
+    {
         try
         {
-            var state = await Task.Run(AcerServiceManager.GetState).ConfigureAwait(false);
-            if (IsDisposed || !IsHandleCreated) return;
+            if (IsDisposed || Disposing)
+                return;
 
-            void Apply()
+            var ct = _disposeCts.Token;
+            do
             {
-                if (IsDisposed) return;
+                _acerCheckPending = false;
+                if (ct.IsCancellationRequested || IsDisposed || Disposing || !IsHandleCreated)
+                    break;
+
+                var reader = AcerServicesStateReaderOverride ?? AcerServiceManager.GetState;
+                var state = await Task.Run(reader, ct);
+                if (ct.IsCancellationRequested || IsDisposed || Disposing || !IsHandleCreated)
+                    break;
+
                 ApplyAcerServiceList(state.Services);
                 RebuildDynamicSections();
                 if (Visible)
                     PositionNearTray();
             }
-
-            if (InvokeRequired)
-                BeginInvoke(new Action(Apply));
-            else
-                Apply();
+            while (_acerCheckPending && !ct.IsCancellationRequested && !IsDisposed && !Disposing && IsHandleCreated);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
         }
         catch (Exception ex)
         {
@@ -2035,20 +2111,16 @@ public sealed class MainPopupForm : NForm
         finally
         {
             _acerCheckInFlight = false;
+            _acerCheckPending = false;
+            _acerCheckTask = null;
         }
     }
 
     private void OnAcerServicesChanged()
     {
-        if (IsDisposed || _engine.IsPreviewMode || !IsHandleCreated) return;
-        try
-        {
-            if (InvokeRequired)
-                BeginInvoke(new Action(RefreshAcerServicesStatusAsync));
-            else
-                RefreshAcerServicesStatusAsync();
-        }
-        catch { }
+        if (IsDisposed || (_engine.IsPreviewMode && AcerServicesStateReaderOverride == null) || !IsHandleCreated)
+            return;
+        _ = RefreshAcerServicesStatusAsync();
     }
 
     private void OnAppearanceOrLangChanged()
@@ -2070,6 +2142,9 @@ public sealed class MainPopupForm : NForm
     {
         if (disposing)
         {
+            try { _disposeCts.Cancel(); } catch { }
+            _disposeCts.Dispose();
+
             _engine.TelemetryUpdated -= OnEngineTelemetryUpdated;
             _engine.StateChanged -= OnEngineStateChanged;
             AppEvents.AppearanceChanged -= OnAppearanceOrLangChanged;

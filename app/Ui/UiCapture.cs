@@ -11,7 +11,7 @@ namespace NHelper.Ui;
 
 /// <summary>
 /// Offscreen visual screenshot capture:
-/// --capture &lt;target&gt; &lt;output.png&gt; [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu] [services]
+/// --capture &lt;target&gt; &lt;output.png&gt; [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu] [services|services-disabled]
 /// Uses in-memory theme/accent/language overrides so live HKCU\Software\NHelper settings are never modified.
 /// </summary>
 public static class UiCapture
@@ -55,11 +55,14 @@ public static class UiCapture
             var dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
 
-            bool simulateServices = string.Equals(servicesArg, "services", StringComparison.OrdinalIgnoreCase)
-                                    || string.Equals(servicesArg, "acer-services", StringComparison.OrdinalIgnoreCase)
-                                    || string.Equals(servicesArg, "banner", StringComparison.OrdinalIgnoreCase);
+            var servicesMode = (servicesArg ?? string.Empty).Trim().ToLowerInvariant() switch
+            {
+                "services" or "acer-services" or "banner" or "services-running" => PreviewAcerServicesMode.Running,
+                "services-disabled" or "acer-services-disabled" or "disabled-services" or "services-stopped" => PreviewAcerServicesMode.Disabled,
+                _ => PreviewAcerServicesMode.None
+            };
 
-            using var engine = new NHelperEngine(previewMode: true, previewProfile: hwProfile, previewAcerServices: simulateServices);
+            using var engine = new NHelperEngine(previewMode: true, previewProfile: hwProfile, previewAcerServicesMode: servicesMode);
             string key = target.Trim().ToLowerInvariant();
 
             if (key == "osd")

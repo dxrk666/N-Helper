@@ -1591,7 +1591,7 @@ public sealed class FansPowerForm : NForm
         if (_pnlGpu != null) _pnlGpu.BackColor = p.Surface;
         if (_pnlPawn != null) _pnlPawn.BackColor = p.Surface;
         if (_vertDivider != null) _vertDivider.BackColor = p.Divider;
-        if (_lblFansLockedHint != null) _lblFansLockedHint.ForeColor = p.Warning;
+        if (_lblFansLockedHint != null) _lblFansLockedHint.ForeColor = NTheme.WarningOnSurface(p);
         if (_lblCpuExtTelemetry != null)
         {
             _lblCpuExtTelemetry.BackColor = p.Card;
@@ -1692,7 +1692,7 @@ public sealed class FansPowerForm : NForm
 
             bool fansLocked = _engine.IsFanModeLocked;
             _lblFansLockedHint.Visible = fansLocked;
-            _lblFansLockedHint.ForeColor = NTheme.Current.Warning;
+            _lblFansLockedHint.ForeColor = NTheme.WarningOnSurface(NTheme.Current);
             UpdateRightFanLayout(fansLocked);
 
             if (fansLocked)

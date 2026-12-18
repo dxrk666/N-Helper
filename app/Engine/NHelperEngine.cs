@@ -86,6 +86,14 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         bool previewMode = false,
         PreviewHardwareProfile previewProfile = PreviewHardwareProfile.AmdNitroOrange,
         bool previewAcerServices = false)
+        : this(previewMode, previewProfile, previewAcerServices ? PreviewAcerServicesMode.Running : PreviewAcerServicesMode.None)
+    {
+    }
+
+    public NHelperEngine(
+        bool previewMode,
+        PreviewHardwareProfile previewProfile,
+        PreviewAcerServicesMode previewAcerServicesMode)
     {
         _stopToken = _cts.Token;
         _previewMode = previewMode;
@@ -98,7 +106,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         if (previewMode)
         {
-            ApplyPreviewState(PreviewStateFactory.Create(previewProfile, previewAcerServices));
+            ApplyPreviewState(PreviewStateFactory.Create(previewProfile, previewAcerServicesMode));
         }
         else
         {
@@ -179,7 +187,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public bool OverlayEnabled { get; private set; }
     public bool OsdToastsEnabled { get; private set; } = true;
     public bool FnOsdEnabled { get; private set; } = true;
-    public bool AntiThrottleEnabled { get; private set; } = true;
+    public bool AntiThrottleEnabled { get; private set; }
     public int AntiThrottleThresholdC { get; private set; } = 90;
     public string FanRampPreset
     {
@@ -415,14 +423,19 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         OverlayEnabled = SettingsManager.Get(TelemetryOverlayForm.VisibleSettingKey, 0) == 1;
         OsdToastsEnabled = SettingsManager.Get(OsdToastsEnabledKey, 1) == 1;
         FnOsdEnabled = SettingsManager.Get(FnOsdEnabledKey, 1) == 1;
-        AntiThrottleEnabled = SettingsManager.Get(AntiThrottleEnabledKey, 1) == 1;
-        AntiThrottleThresholdC = Math.Clamp(SettingsManager.Get(AntiThrottleTempKey, 90), 75, 98);
+        LoadAntiThrottlePreferences();
         var rampPreset = NormalizeFanRampPreset(SettingsManager.Get(FanRampPresetKey, FanRamp.Balanced));
         lock (_curveCacheGate)
         {
             _fanRampPreset = rampPreset;
         }
         ActiveSceneId = SettingsManager.Get("ActiveScene", "");
+    }
+
+    internal void LoadAntiThrottlePreferences()
+    {
+        AntiThrottleEnabled = SettingsManager.Get(AntiThrottleEnabledKey, 0) == 1;
+        AntiThrottleThresholdC = Math.Clamp(SettingsManager.Get(AntiThrottleTempKey, 90), 75, 98);
     }
 
     private void ReadInitialHardwareState()
@@ -1513,8 +1526,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     {
         AntiThrottleEnabled = enabled;
         AntiThrottleThresholdC = Math.Clamp(thresholdC, 75, 98);
-        SettingsManager.Save(AntiThrottleEnabledKey, enabled ? 1 : 0);
-        SettingsManager.Save(AntiThrottleTempKey, AntiThrottleThresholdC);
+        if (!SkipHostSideEffectsForTest)
+        {
+            SettingsManager.Save(AntiThrottleEnabledKey, enabled ? 1 : 0);
+            SettingsManager.Save(AntiThrottleTempKey, AntiThrottleThresholdC);
+        }
 
         if (!enabled)
         {

@@ -1,8 +1,15 @@
+using System;
+using System.Collections.Generic;
+using System.Security;
+using Microsoft.Win32;
+using NHelper.Engine;
 using NHelper.Helpers;
+using NHelper.Managers;
 using Xunit;
 
 namespace NHelper.Tests;
 
+[Collection("AppEventsStatic")]
 public class AntiThrottleTests
 {
     [Theory]
@@ -118,5 +125,92 @@ public class AntiThrottleTests
         Assert.True(ctl.Evaluate(double.NaN, 50.0).HoldPrevious);
         Assert.True(ctl.Evaluate(double.NaN, 50.0).HoldPrevious);
         Assert.True(ctl.Evaluate(double.NaN, 50.0).SensorFault);
+    }
+
+    [Fact]
+    public void AntiThrottle_DefaultsToDisabledOnFreshInstall_AndPreservesSavedEnabledValue()
+    {
+        // Unconditional pure/in-memory defaults (must pass even when HKCU is read-only).
+        using var engine = new NHelperEngine(previewMode: true);
+        Assert.False(engine.AntiThrottleEnabled);
+        Assert.Equal(90, engine.AntiThrottleThresholdC);
+
+        using var regGuard = new RegistryValueGuard(
+            NHelperEngine.AntiThrottleEnabledKey,
+            NHelperEngine.AntiThrottleTempKey);
+
+        // Gracefully skip HKCU write verification in read-only sandboxes.
+        if (!SettingsManager.TrySave(NHelperEngine.AntiThrottleEnabledKey, 1))
+            return;
+
+        // Saved '1' (existing user opt-in) must be preserved as enabled.
+        Assert.True(AntiThrottleController.IsEnabled);
+        engine.LoadAntiThrottlePreferences();
+        Assert.True(engine.AntiThrottleEnabled);
+
+        // Missing key (fresh install) must default to disabled (false).
+        SettingsManager.Delete(NHelperEngine.AntiThrottleEnabledKey);
+        Assert.False(AntiThrottleController.IsEnabled);
+        engine.LoadAntiThrottlePreferences();
+        Assert.False(engine.AntiThrottleEnabled);
+
+        // Saved '0' stays disabled.
+        Assert.True(SettingsManager.TrySave(NHelperEngine.AntiThrottleEnabledKey, 0));
+        Assert.False(AntiThrottleController.IsEnabled);
+        engine.LoadAntiThrottlePreferences();
+        Assert.False(engine.AntiThrottleEnabled);
+    }
+
+    private sealed class RegistryValueGuard : IDisposable
+    {
+        private readonly bool _accessible;
+        private readonly bool _subKeyExisted;
+        private readonly Dictionary<string, (bool Exists, object? Value, RegistryValueKind Kind)> _saved = new();
+
+        public RegistryValueGuard(params string[] valueNames)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(AppIdentity.RegPath, writable: false);
+                _accessible = true;
+                _subKeyExisted = key != null;
+                foreach (var name in valueNames)
+                {
+                    var val = key?.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    _saved[name] = val != null
+                        ? (true, val, key!.GetValueKind(name))
+                        : (false, null, RegistryValueKind.Unknown);
+                }
+            }
+            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException)
+            {
+                _accessible = false;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (!_accessible) return;
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(AppIdentity.RegPath, writable: true);
+                if (key == null) return;
+                foreach (var (name, entry) in _saved)
+                {
+                    if (entry.Exists && entry.Value != null)
+                        key.SetValue(name, entry.Value, entry.Kind);
+                    else
+                        key.DeleteValue(name, throwOnMissingValue: false);
+                }
+                if (!_subKeyExisted && key.ValueCount == 0 && key.SubKeyCount == 0)
+                {
+                    key.Close();
+                    Registry.CurrentUser.DeleteSubKey(AppIdentity.RegPath, throwOnMissingSubKey: false);
+                }
+            }
+            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException)
+            {
+            }
+        }
     }
 }

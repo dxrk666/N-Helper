@@ -715,7 +715,8 @@ public class V121FixesTests
                 var cmbCorner = GetPrivateField<NComboBox>(extra, "_cmbCorner");
 
                 Assert.Contains("PSSvc", lblAcerStatus.Text);
-                Assert.Equal(NTheme.Current.Warning, lblAcerStatus.ForeColor);
+                Assert.Equal(NTheme.WarningOnSurface(NTheme.Current), lblAcerStatus.ForeColor);
+                Assert.True(NTheme.GetContrastRatio(lblAcerStatus.ForeColor, NTheme.Current.Surface) >= 4.5);
 
                 var expectedCorners = new[]
                 {

@@ -34,7 +34,7 @@ public sealed class AntiThrottleController
 
     public static bool IsEnabled
     {
-        get => SettingsManager.Get(SettingKey, 1) == 1;
+        get => SettingsManager.Get(SettingKey, 0) == 1;
         set => SettingsManager.Save(SettingKey, value ? 1 : 0);
     }
 

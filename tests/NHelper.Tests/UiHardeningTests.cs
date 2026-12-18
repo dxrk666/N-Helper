@@ -13,6 +13,7 @@ using Microsoft.Win32;
 using NHelper.Engine;
 using NHelper.Enums;
 using NHelper.Helpers;
+using NHelper.Localization;
 using NHelper.Managers;
 using NHelper.Ui;
 using NHelper.Ui.Controls;
@@ -778,6 +779,314 @@ public class UiHardeningTests
             Assert.False(tgl.Checked);
             Assert.Equal(2, cmb.SelectedIndex);
         });
+    }
+
+    [Fact]
+    public void MainPopupForm_RefreshAcerServicesStatusAsync_CoalescesOverlappingCallsOnUiThread()
+    {
+        Loc.SetCaptureOverride(Loc.English);
+        try
+        {
+            RunOnSta(() =>
+            {
+                int uiThreadId = Environment.CurrentManagedThreadId;
+                using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange, previewAcerServices: false);
+                using var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false);
+                _ = popup.Handle;
+                Assert.True(popup.IsHandleCreated);
+
+                var lblBanner = GetPrivateField<Label>(popup, "_lblAcerBanner");
+                int? applyThreadId = null;
+                lblBanner.TextChanged += (_, _) => applyThreadId = Environment.CurrentManagedThreadId;
+
+                using var read1Started = new ManualResetEventSlim();
+                using var allowRead1Finish = new ManualResetEventSlim();
+                var gate = new object();
+                int activeReads = 0;
+                int maxConcurrency = 0;
+                int readCount = 0;
+
+                popup.AcerServicesStateReaderOverride = () =>
+                {
+                    int current = Interlocked.Increment(ref activeReads);
+                    int index;
+                    lock (gate)
+                    {
+                        if (current > maxConcurrency) maxConcurrency = current;
+                        readCount++;
+                        index = readCount;
+                    }
+
+                    try
+                    {
+                        if (index == 1)
+                        {
+                            read1Started.Set();
+                            Assert.True(allowRead1Finish.Wait(TimeSpan.FromSeconds(5)));
+                            return new AcerServiceManager.AcerServiceState(
+                                new[]
+                                {
+                                    new AcerServiceManager.AcerServiceInfo("PSSvc", "PredatorSense", "", "Auto", "Running", false)
+                                },
+                                false,
+                                "",
+                                null);
+                        }
+
+                        return new AcerServiceManager.AcerServiceState(
+                            new[]
+                            {
+                                new AcerServiceManager.AcerServiceInfo("PSSvc", "PredatorSense", "", "Auto", "Running", false),
+                                new AcerServiceManager.AcerServiceInfo("AcerQAAgent", "Quick Access", "", "Auto", "Running", false)
+                            },
+                            false,
+                            "",
+                            null);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref activeReads);
+                    }
+                };
+
+                var t1 = popup.RefreshAcerServicesStatusAsync();
+                Assert.True(read1Started.Wait(TimeSpan.FromSeconds(5)));
+
+                // Two overlapping calls while read #1 is blocked coalesce into a single trailing read #2.
+                var t2 = popup.RefreshAcerServicesStatusAsync();
+                var t3 = popup.RefreshAcerServicesStatusAsync();
+                Assert.Same(t1, t2);
+                Assert.Same(t1, t3);
+
+                allowRead1Finish.Set();
+                PumpUntilCompleted(t1);
+
+                Assert.Equal(1, maxConcurrency);
+                Assert.Equal(2, readCount);
+                Assert.Equal(uiThreadId, applyThreadId);
+                Assert.Contains("PSSvc", lblBanner.Text);
+                Assert.Contains("AcerQAAgent", lblBanner.Text);
+            });
+        }
+        finally
+        {
+            Loc.SetCaptureOverride(null);
+        }
+    }
+
+    [Fact]
+    public void MainPopupForm_RefreshAcerServicesStatusAsync_CancelsPendingIterationOnDispose()
+    {
+        RunOnSta(() =>
+        {
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange, previewAcerServices: false);
+            var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false);
+            _ = popup.Handle;
+            Assert.True(popup.IsHandleCreated);
+
+            using var read1Started = new ManualResetEventSlim();
+            using var allowRead1Finish = new ManualResetEventSlim();
+            int callCount = 0;
+
+            popup.AcerServicesStateReaderOverride = () =>
+            {
+                int n = Interlocked.Increment(ref callCount);
+                if (n == 1)
+                {
+                    read1Started.Set();
+                    Assert.True(allowRead1Finish.Wait(TimeSpan.FromSeconds(5)));
+                }
+
+                return new AcerServiceManager.AcerServiceState(
+                    new[]
+                    {
+                        new AcerServiceManager.AcerServiceInfo("PSSvc", "PredatorSense", "", "Auto", "Running", false)
+                    },
+                    false,
+                    "",
+                    null);
+            };
+
+            var t1 = popup.RefreshAcerServicesStatusAsync();
+            Assert.True(read1Started.Wait(TimeSpan.FromSeconds(5)));
+
+            // Queue a pending 2nd iteration, then dispose before releasing read #1.
+            var t2 = popup.RefreshAcerServicesStatusAsync();
+            Assert.Same(t1, t2);
+
+            popup.Dispose();
+            allowRead1Finish.Set();
+            PumpUntilCompleted(t1);
+
+            Assert.Equal(1, Volatile.Read(ref callCount));
+            Assert.True(t1.IsCompletedSuccessfully);
+
+            // Subsequent calls on disposed form return immediately without reading.
+            var afterDispose = popup.RefreshAcerServicesStatusAsync();
+            Assert.True(afterDispose.IsCompletedSuccessfully);
+            Assert.Equal(1, Volatile.Read(ref callCount));
+        });
+    }
+
+    [Theory]
+    [InlineData(ThemePreference.Dark)]
+    [InlineData(ThemePreference.Light)]
+    public void WarningStatusLabels_MeetWcagAaContrast45_InDarkAndLightThemes(ThemePreference theme)
+    {
+        NTheme.SetCaptureOverride(theme);
+        Loc.SetCaptureOverride(Loc.English);
+        try
+        {
+            RunOnSta(() =>
+            {
+                // 1) ExtraForm._lblAcerStatus warning contrast on load, after ApplyTheme, and tag reset on !res.Success
+                using (var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange, PreviewAcerServicesMode.Running))
+                using (var extra = new ExtraForm(engine, () => { }))
+                {
+                    var lblAcerStatus = GetPrivateField<Label>(extra, "_lblAcerStatus");
+
+                    Assert.Equal("status-warning", lblAcerStatus.Tag);
+                    Assert.Equal(NTheme.WarningOnSurface(NTheme.Current), lblAcerStatus.ForeColor);
+                    Assert.True(NTheme.GetContrastRatio(lblAcerStatus.ForeColor, NTheme.Current.Surface) >= 4.5);
+
+                    extra.ApplyTheme();
+                    Assert.Equal(NTheme.WarningOnSurface(NTheme.Current), lblAcerStatus.ForeColor);
+                    Assert.True(NTheme.GetContrastRatio(lblAcerStatus.ForeColor, NTheme.Current.Surface) >= 4.5);
+
+                    // Non-success operation result must clear stale "status-warning" tag and stay TextSecondary across ApplyTheme.
+                    var failTask = extra.HandleAcerServicesActionAsync(
+                        () => Task.FromResult(new AcerServiceManager.AcerServiceOperationResult(false, "Access denied.", 0)),
+                        "AcerStop");
+                    PumpUntilCompleted(failTask);
+
+                    Assert.Equal("Access denied.", lblAcerStatus.Text);
+                    Assert.Null(lblAcerStatus.Tag);
+                    Assert.Equal(NTheme.Current.TextSecondary, lblAcerStatus.ForeColor);
+
+                    extra.ApplyTheme();
+                    Assert.Equal(NTheme.Current.TextSecondary, lblAcerStatus.ForeColor);
+                }
+
+                // 2) FansPowerForm._lblFansLockedHint warning contrast on LoadStateFromEngine and after ApplyTheme
+                using (var quietEngine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange))
+                {
+                    quietEngine.SetPowerModeAsync(PowerProfile.Quiet, showOsd: false).GetAwaiter().GetResult();
+                    using var fans = new FansPowerForm(quietEngine);
+                    var lblHint = GetPrivateField<Label>(fans, "_lblFansLockedHint");
+
+                    Assert.Equal(NTheme.WarningOnSurface(NTheme.Current), lblHint.ForeColor);
+                    Assert.True(NTheme.GetContrastRatio(lblHint.ForeColor, NTheme.Current.Surface) >= 4.5);
+
+                    fans.ApplyTheme();
+                    Assert.Equal(NTheme.WarningOnSurface(NTheme.Current), lblHint.ForeColor);
+                    Assert.True(NTheme.GetContrastRatio(lblHint.ForeColor, NTheme.Current.Surface) >= 4.5);
+                }
+            });
+        }
+        finally
+        {
+            NTheme.SetCaptureOverride(null);
+            Loc.SetCaptureOverride(null);
+        }
+    }
+
+    [Theory]
+    [InlineData(ThemePreference.Dark)]
+    [InlineData(ThemePreference.Light)]
+    public void ExtraForm_AcerServicesButtons_InvertAccentAndEnabledState_AndSurviveThemeSwitch(ThemePreference theme)
+    {
+        NTheme.SetCaptureOverride(theme);
+        NTheme.SetAccentCaptureOverride(AccentPreset.NitroOrange);
+        try
+        {
+            RunOnSta(() =>
+            {
+                static void AssertPrimaryAccent(NTileButton button)
+                {
+                    Assert.True(button.Enabled);
+                    Assert.True(button.AccentFilled);
+                    Assert.False(button.Secondary);
+                    var colors = NTileButton.ResolvePaintColors(
+                        NTheme.Current, button.ActiveColor, button.Enabled,
+                        button.AccentFilled, button.Active, button.Secondary, hovered: false, pressed: false);
+                    Assert.Equal(NTheme.Current.Accent, colors.Fill);
+                }
+
+                static void AssertDisabledSecondary(NTileButton button)
+                {
+                    Assert.False(button.Enabled);
+                    Assert.False(button.AccentFilled);
+                    Assert.True(button.Secondary);
+                    var colors = NTileButton.ResolvePaintColors(
+                        NTheme.Current, button.ActiveColor, button.Enabled,
+                        button.AccentFilled, button.Active, button.Secondary, hovered: false, pressed: false);
+                    Assert.Equal(NTheme.Current.TextMuted, colors.Foreground);
+                    Assert.NotEqual(NTheme.Current.Accent, colors.Fill);
+                }
+
+                var oppositeTheme = theme == ThemePreference.Dark ? ThemePreference.Light : ThemePreference.Dark;
+
+                // 1) Running Acer services: Stop is enabled primary accent, Start is disabled grey/secondary.
+                using (var engineRunning = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange, PreviewAcerServicesMode.Running))
+                using (var extra = new ExtraForm(engineRunning, () => { }))
+                {
+                    var btnStop = GetPrivateField<NTileButton>(extra, "_btnAcerStop");
+                    var btnStart = GetPrivateField<NTileButton>(extra, "_btnAcerStart");
+
+                    AssertPrimaryAccent(btnStop);
+                    AssertDisabledSecondary(btnStart);
+
+                    NTheme.SetCaptureOverride(oppositeTheme);
+                    NTheme.SetAccentCaptureOverride(AccentPreset.PredatorBlue);
+                    extra.ApplyTheme();
+                    AssertPrimaryAccent(btnStop);
+                    AssertDisabledSecondary(btnStart);
+
+                    NTheme.SetCaptureOverride(theme);
+                    NTheme.SetAccentCaptureOverride(AccentPreset.NitroOrange);
+                }
+
+                // 2) Installed & disabled/stopped Acer services: Stop is disabled grey/secondary, Start is enabled primary accent.
+                using (var engineDisabled = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange, PreviewAcerServicesMode.Disabled))
+                using (var extra = new ExtraForm(engineDisabled, () => { }))
+                {
+                    var btnStop = GetPrivateField<NTileButton>(extra, "_btnAcerStop");
+                    var btnStart = GetPrivateField<NTileButton>(extra, "_btnAcerStart");
+
+                    AssertDisabledSecondary(btnStop);
+                    AssertPrimaryAccent(btnStart);
+
+                    NTheme.SetCaptureOverride(oppositeTheme);
+                    NTheme.SetAccentCaptureOverride(AccentPreset.Emerald);
+                    extra.ApplyTheme();
+                    AssertDisabledSecondary(btnStop);
+                    AssertPrimaryAccent(btnStart);
+
+                    NTheme.SetCaptureOverride(theme);
+                    NTheme.SetAccentCaptureOverride(AccentPreset.NitroOrange);
+                }
+
+                // 3) No Acer services installed: both buttons disabled & secondary/grey.
+                using (var engineNone = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange, PreviewAcerServicesMode.None))
+                using (var extra = new ExtraForm(engineNone, () => { }))
+                {
+                    var btnStop = GetPrivateField<NTileButton>(extra, "_btnAcerStop");
+                    var btnStart = GetPrivateField<NTileButton>(extra, "_btnAcerStart");
+
+                    AssertDisabledSecondary(btnStop);
+                    AssertDisabledSecondary(btnStart);
+
+                    extra.ApplyTheme();
+                    AssertDisabledSecondary(btnStop);
+                    AssertDisabledSecondary(btnStart);
+                }
+            });
+        }
+        finally
+        {
+            NTheme.SetCaptureOverride(null);
+            NTheme.SetAccentCaptureOverride(null);
+        }
     }
 
     private static void PumpUntilCompleted(Task task, int timeoutMs = 5000)

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -800,5 +802,134 @@ public class CpuPowerManagerTests
             Assert.Equal(0, genericForm.GetSelectedEppPercent());
             Assert.Equal(1, genericForm.GetSelectedBoostMode());
         });
+    }
+
+    [Fact]
+    public void ReadPossibleBoostValueCore_NormalReadAndErrorMoreDataResize_ReturnsValueAndHandlesErrors()
+    {
+        // Normal single-call read
+        int calls = 0;
+        var normal = CpuPowerManager.ReadPossibleBoostValueCore((IntPtr buf, ref uint size) =>
+        {
+            calls++;
+            Assert.Equal((uint)sizeof(int), size);
+            Marshal.WriteInt32(buf, 4);
+            size = sizeof(int);
+            return 0u;
+        });
+        Assert.Equal(1, calls);
+        Assert.Equal(4, normal);
+
+        // ERROR_MORE_DATA (234) resize to larger buffer
+        calls = 0;
+        var resized = CpuPowerManager.ReadPossibleBoostValueCore((IntPtr buf, ref uint size) =>
+        {
+            calls++;
+            if (calls == 1)
+            {
+                size = 8;
+                return 234u;
+            }
+            Assert.Equal(8u, size);
+            Marshal.WriteInt32(buf, 2);
+            size = sizeof(int);
+            return 0u;
+        });
+        Assert.Equal(2, calls);
+        Assert.Equal(2, resized);
+
+        // ERROR_NO_MORE_ITEMS (259) returns null
+        Assert.Null(CpuPowerManager.ReadPossibleBoostValueCore((IntPtr _, ref uint _) => 259u));
+
+        // Unexpected Win32 error returns null
+        Assert.Null(CpuPowerManager.ReadPossibleBoostValueCore((IntPtr _, ref uint _) => 5u));
+
+        // Short buffer returned with status 0 returns null
+        Assert.Null(CpuPowerManager.ReadPossibleBoostValueCore((IntPtr _, ref uint size) =>
+        {
+            size = 2;
+            return 0u;
+        }));
+    }
+
+    [Fact]
+    public void ReadPossibleBoostValueCore_OverflowSizeOnErrorMoreData_ThrowsWithoutDoubleFree()
+    {
+        int calls = 0;
+        Assert.Throws<OverflowException>(() =>
+            CpuPowerManager.ReadPossibleBoostValueCore((IntPtr _, ref uint size) =>
+            {
+                calls++;
+                size = uint.MaxValue;
+                return 234u;
+            }));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public void ReadPossibleBoostNameCore_NormalReadAndErrorMoreDataResize_PreservesUtf16NullTerminator()
+    {
+        // Normal read where writer omits trailing UTF-16 NUL terminator (relies on zeroed +2 bytes)
+        int calls = 0;
+        var normal = CpuPowerManager.ReadPossibleBoostNameCore((IntPtr buf, ref uint size) =>
+        {
+            calls++;
+            Assert.Equal(512u, size);
+            var bytes = Encoding.Unicode.GetBytes("  Aggressive  ");
+            Marshal.Copy(bytes, 0, buf, bytes.Length);
+            size = (uint)bytes.Length;
+            return 0u;
+        });
+        Assert.Equal(1, calls);
+        Assert.Equal("Aggressive", normal);
+
+        // ERROR_MORE_DATA resize > 512 bytes where writer fills exact byte count WITHOUT trailing NUL
+        var longName = new string('B', 300); // 600 UTF-16 bytes > 512
+        var longBytes = Encoding.Unicode.GetBytes(longName);
+        Assert.Equal(600, longBytes.Length);
+
+        calls = 0;
+        var resized = CpuPowerManager.ReadPossibleBoostNameCore((IntPtr buf, ref uint size) =>
+        {
+            calls++;
+            if (calls == 1)
+            {
+                Assert.Equal(512u, size);
+                size = (uint)longBytes.Length;
+                return 234u;
+            }
+
+            Assert.Equal((uint)longBytes.Length, size);
+            Marshal.Copy(longBytes, 0, buf, longBytes.Length);
+            return 0u;
+        });
+        Assert.Equal(2, calls);
+        Assert.Equal(longName, resized);
+
+        // Non-zero error and whitespace-only strings return null
+        Assert.Null(CpuPowerManager.ReadPossibleBoostNameCore((IntPtr _, ref uint _) => 259u));
+        Assert.Null(CpuPowerManager.ReadPossibleBoostNameCore((IntPtr buf, ref uint size) =>
+        {
+            var ws = Encoding.Unicode.GetBytes("   ");
+            Marshal.Copy(ws, 0, buf, ws.Length);
+            size = (uint)ws.Length;
+            return 0u;
+        }));
+    }
+
+    [Theory]
+    [InlineData(uint.MaxValue)]
+    [InlineData((uint)int.MaxValue)]
+    public void ReadPossibleBoostNameCore_OverflowSizeOnErrorMoreData_ThrowsWithoutDoubleFree(uint overflowSize)
+    {
+        int calls = 0;
+        Assert.Throws<OverflowException>(() =>
+            CpuPowerManager.ReadPossibleBoostNameCore((IntPtr _, ref uint size) =>
+            {
+                calls++;
+                size = overflowSize;
+                return 234u;
+            }));
+        Assert.Equal(1, calls);
     }
 }

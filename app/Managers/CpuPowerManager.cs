@@ -90,6 +90,9 @@ public static class CpuPowerManager
     private static int _pendingVersion;
     private static long _lastAppliedVersion;
 
+    internal delegate uint PossibleBoostValueReader(IntPtr buffer, ref uint bufferSize);
+    internal delegate uint PossibleBoostNameReader(IntPtr buffer, ref uint bufferSize);
+
     internal interface IPowerSchemeBackend
     {
         uint GetActiveScheme(out Guid schemeGuid);
@@ -567,79 +570,83 @@ public static class CpuPowerManager
             .ToList(), true);
     }
 
-    private static IntPtr AllocZeroedHGlobal(int byteCount)
-    {
-        var ptr = Marshal.AllocHGlobal(byteCount);
-        if (byteCount > 0)
-            Marshal.Copy(new byte[byteCount], 0, ptr, byteCount);
-        return ptr;
-    }
-
     private static int? ReadPossibleBoostValue(uint index)
     {
-        uint size = 4;
-        var buffer = AllocZeroedHGlobal(4);
         var subgroupGuid = ProcessorSubgroupGuid;
         var settingGuid = BoostSettingGuid;
+        return ReadPossibleBoostValueCore((IntPtr buffer, ref uint size) =>
+            PowerReadPossibleValue(
+                IntPtr.Zero, ref subgroupGuid, ref settingGuid,
+                out _, index, buffer, ref size));
+    }
+
+    internal static unsafe int? ReadPossibleBoostValueCore(PossibleBoostValueReader reader)
+    {
+        uint size = sizeof(int);
+        void* buffer = NativeMemory.AllocZeroed(size);
         try
         {
-            var result = PowerReadPossibleValue(
-                IntPtr.Zero, ref subgroupGuid, ref settingGuid,
-                out _, index, buffer, ref size);
+            var result = reader((IntPtr)buffer, ref size);
 
             if (result == ErrorMoreData)
             {
-                Marshal.FreeHGlobal(buffer);
-                buffer = IntPtr.Zero;
-                buffer = AllocZeroedHGlobal((int)Math.Max(size, 4));
-                result = PowerReadPossibleValue(
-                    IntPtr.Zero, ref subgroupGuid, ref settingGuid,
-                    out _, index, buffer, ref size);
+                NativeMemory.Free(buffer);
+                buffer = null;
+                uint req = Math.Max(size, (uint)sizeof(int));
+                nuint allocBytes = (nuint)checked((int)req);
+                size = req;
+                buffer = NativeMemory.AllocZeroed(allocBytes);
+                result = reader((IntPtr)buffer, ref size);
             }
 
             if (result == ErrorNoMoreItems) return null;
             if (result != 0 || size < sizeof(int)) return null;
 
-            return Marshal.ReadInt32(buffer);
+            return Marshal.ReadInt32((IntPtr)buffer);
         }
         finally
         {
-            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            if (buffer != null) NativeMemory.Free(buffer);
         }
     }
 
     private static string? ReadPossibleBoostName(uint index)
     {
-        uint size = 512;
-        var buffer = AllocZeroedHGlobal(checked((int)size + 2));
         var subgroupGuid = ProcessorSubgroupGuid;
         var settingGuid = BoostSettingGuid;
+        return ReadPossibleBoostNameCore((IntPtr buffer, ref uint size) =>
+            PowerReadPossibleFriendlyName(
+                IntPtr.Zero, ref subgroupGuid, ref settingGuid,
+                index, buffer, ref size));
+    }
+
+    internal static unsafe string? ReadPossibleBoostNameCore(PossibleBoostNameReader reader)
+    {
+        uint size = 512;
+        void* buffer = NativeMemory.AllocZeroed((nuint)checked((int)size + 2));
         try
         {
-            var result = PowerReadPossibleFriendlyName(
-                IntPtr.Zero, ref subgroupGuid, ref settingGuid,
-                index, buffer, ref size);
+            var result = reader((IntPtr)buffer, ref size);
 
             if (result == ErrorMoreData)
             {
-                Marshal.FreeHGlobal(buffer);
-                buffer = IntPtr.Zero;
-                uint req = Math.Max(size, 4);
+                NativeMemory.Free(buffer);
+                buffer = null;
+                uint req = Math.Max(size, 4u);
+                nuint allocBytes = (nuint)checked((int)req + 2);
                 size = req;
-                buffer = AllocZeroedHGlobal(checked((int)req + 2));
-                result = PowerReadPossibleFriendlyName(
-                    IntPtr.Zero, ref subgroupGuid, ref settingGuid,
-                    index, buffer, ref size);
+                buffer = NativeMemory.AllocZeroed(allocBytes);
+                result = reader((IntPtr)buffer, ref size);
             }
 
             if (result != 0) return null;
 
-            var name = Marshal.PtrToStringUni(buffer)?.Trim();
+            var name = Marshal.PtrToStringUni((IntPtr)buffer)?.Trim();
             return string.IsNullOrWhiteSpace(name) ? null : name;
         }
         finally
         {
-            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            if (buffer != null) NativeMemory.Free(buffer);
         }
     }
 

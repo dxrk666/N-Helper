@@ -32,6 +32,8 @@ public sealed class ExtraForm : NForm
     private bool _usbChargingInFlight;
     private long _usbChargingVersion;
     internal Func<bool, int, bool>? UsbChargingWriterOverride { get; set; }
+    internal Func<Task<AcerServiceManager.AcerServiceOperationResult>>? AcerDisableServicesOverride { get; set; }
+    internal Func<Task<AcerServiceManager.AcerServiceOperationResult>>? AcerRestoreServicesOverride { get; set; }
     private bool _micPinInFlight;
     private int _activeTabIndex;
     private int _acerStateLoadVersion;
@@ -765,32 +767,15 @@ public sealed class ExtraForm : NForm
             Location = new Point(0, y),
             Size = new Size(half, S(34)),
             TileLayout = NTileLayout.TextOnly,
-            AccentFilled = true,
+            Secondary = true,
             ActiveColor = Color.Empty,
+            Enabled = false,
             CornerRadius = 7
         };
         _btnAcerStop.Click += async (_, _) =>
         {
-            if (_engine.IsPreviewMode) return;
-            _btnAcerStop.Enabled = false;
-            try
-            {
-                var res = await AcerServiceManager.DisableAllAsync();
-                if (IsDisposed) return;
-                _lblAcerStatus.Text = res.Message;
-                if (res.Success || res.Changed > 0)
-                    AppEvents.RaiseAcerServicesChanged();
-                if (res.Success)
-                    await RefreshAcerServiceStatusAsync(++_acerStateLoadVersion);
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn("UI: AcerStop failed.", ex);
-            }
-            finally
-            {
-                if (!IsDisposed) _btnAcerStop.Enabled = true;
-            }
+            if (_engine.IsPreviewMode && AcerDisableServicesOverride == null) return;
+            await HandleAcerServicesActionAsync(AcerDisableServicesOverride ?? AcerServiceManager.DisableAllAsync, "AcerStop");
         };
 
         _btnAcerStart = new NTileButton
@@ -799,30 +784,14 @@ public sealed class ExtraForm : NForm
             Size = new Size(w - half - S(10), S(34)),
             TileLayout = NTileLayout.TextOnly,
             Secondary = true,
+            ActiveColor = Color.Empty,
+            Enabled = false,
             CornerRadius = 7
         };
         _btnAcerStart.Click += async (_, _) =>
         {
-            if (_engine.IsPreviewMode) return;
-            _btnAcerStart.Enabled = false;
-            try
-            {
-                var res = await AcerServiceManager.RestoreAllAsync();
-                if (IsDisposed) return;
-                _lblAcerStatus.Text = res.Message;
-                if (res.Success || res.Changed > 0)
-                    AppEvents.RaiseAcerServicesChanged();
-                if (res.Success)
-                    await RefreshAcerServiceStatusAsync(++_acerStateLoadVersion);
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn("UI: AcerStart failed.", ex);
-            }
-            finally
-            {
-                if (!IsDisposed) _btnAcerStart.Enabled = true;
-            }
+            if (_engine.IsPreviewMode && AcerRestoreServicesOverride == null) return;
+            await HandleAcerServicesActionAsync(AcerRestoreServicesOverride ?? AcerServiceManager.RestoreAllAsync, "AcerStart");
         };
 
         p.Controls.Add(_btnAcerStop);
@@ -1339,11 +1308,13 @@ public sealed class ExtraForm : NForm
                 if (c is Label lbl)
                 {
                     lbl.ForeColor = Equals(lbl.Tag, "status-warning")
-                        ? p.Warning
+                        ? NTheme.WarningOnSurface(p)
                         : (lbl.Font.Bold ? p.TextPrimary : p.TextSecondary);
                 }
             }
         }
+
+        ApplyAcerServiceButtonStyles();
     }
 
     public void LoadAllData()
@@ -1763,7 +1734,64 @@ public sealed class ExtraForm : NForm
         }
     }
 
-    private void ApplyAcerServicesStatusUi(IReadOnlyList<AcerServiceManager.AcerServiceInfo> services)
+    internal async Task HandleAcerServicesActionAsync(
+        Func<Task<AcerServiceManager.AcerServiceOperationResult>> action,
+        string actionName)
+    {
+        if (IsDisposed) return;
+        _btnAcerStop.Enabled = false;
+        _btnAcerStart.Enabled = false;
+        try
+        {
+            var res = await action();
+            if (IsDisposed) return;
+            _lblAcerStatus.Text = res.Message;
+            _lblAcerStatus.Tag = null;
+            _lblAcerStatus.ForeColor = NTheme.Current.TextSecondary;
+            if (res.Success || res.Changed > 0)
+                AppEvents.RaiseAcerServicesChanged();
+            if (res.Success)
+                await RefreshAcerServiceStatusAsync(++_acerStateLoadVersion);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"UI: {actionName} failed.", ex);
+        }
+        finally
+        {
+            if (!IsDisposed)
+                ApplyAcerServiceButtonStyles();
+        }
+    }
+
+    private static void SetAcerServiceButtonStyle(NTileButton button, bool primary)
+    {
+        button.Enabled = primary;
+        button.AccentFilled = primary;
+        button.Secondary = !primary;
+        button.Active = false;
+        button.ActiveColor = Color.Empty;
+        button.Invalidate();
+    }
+
+    private void ApplyAcerServiceButtonStyles()
+    {
+        if (_btnAcerStop == null || _btnAcerStart == null) return;
+
+        var services = _lastAcerServices;
+        if (services == null || services.Count == 0)
+        {
+            SetAcerServiceButtonStyle(_btnAcerStop, primary: false);
+            SetAcerServiceButtonStyle(_btnAcerStart, primary: false);
+            return;
+        }
+
+        bool anyRunning = services.Any(s => s.NeedsStop);
+        SetAcerServiceButtonStyle(_btnAcerStop, primary: anyRunning);
+        SetAcerServiceButtonStyle(_btnAcerStart, primary: !anyRunning);
+    }
+
+    internal void ApplyAcerServicesStatusUi(IReadOnlyList<AcerServiceManager.AcerServiceInfo> services)
     {
         _lastAcerServices = services;
         var running = services.Where(s => s.NeedsStop).ToList();
@@ -1772,7 +1800,7 @@ public sealed class ExtraForm : NForm
             var names = string.Join(", ", running.Select(s => s.Name));
             _lblAcerStatus.Text = string.Format(Loc.Get("NH_AcerStatusRunningNames"), running.Count, names);
             _lblAcerStatus.Tag = "status-warning";
-            _lblAcerStatus.ForeColor = NTheme.Current.Warning;
+            _lblAcerStatus.ForeColor = NTheme.WarningOnSurface(NTheme.Current);
         }
         else
         {
@@ -1780,6 +1808,8 @@ public sealed class ExtraForm : NForm
             _lblAcerStatus.Tag = null;
             _lblAcerStatus.ForeColor = NTheme.Current.TextSecondary;
         }
+
+        ApplyAcerServiceButtonStyles();
     }
 
     private async Task RefreshAcerServiceStatusAsync(int version)
