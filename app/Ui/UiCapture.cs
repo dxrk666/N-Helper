@@ -4,13 +4,14 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Windows.Forms;
 using NHelper.Engine;
+using NHelper.Enums;
 using NHelper.Localization;
 
 namespace NHelper.Ui;
 
 /// <summary>
 /// Offscreen visual screenshot capture:
-/// --capture &lt;target&gt; &lt;output.png&gt; [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu]
+/// --capture &lt;target&gt; &lt;output.png&gt; [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu] [services]
 /// Uses in-memory theme/accent/language overrides so live HKCU\Software\NHelper settings are never modified.
 /// </summary>
 public static class UiCapture
@@ -21,7 +22,8 @@ public static class UiCapture
         string? themeArg = null,
         string? langArg = null,
         string? accentArg = null,
-        string? profileArg = null)
+        string? profileArg = null,
+        string? servicesArg = null)
     {
         try
         {
@@ -53,7 +55,11 @@ public static class UiCapture
             var dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
 
-            using var engine = new NHelperEngine(previewMode: true, previewProfile: hwProfile);
+            bool simulateServices = string.Equals(servicesArg, "services", StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(servicesArg, "acer-services", StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(servicesArg, "banner", StringComparison.OrdinalIgnoreCase);
+
+            using var engine = new NHelperEngine(previewMode: true, previewProfile: hwProfile, previewAcerServices: simulateServices);
             string key = target.Trim().ToLowerInvariant();
 
             if (key == "osd")
@@ -62,7 +68,7 @@ public static class UiCapture
                 using var bmp = osd.RenderToastBitmap(
                     Loc.Get("Loc_ModePerformance"),
                     $"{AppIdentity.ProductName} · {engine.ModelName}",
-                    NTheme.BrandAccent,
+                    NTheme.GetModeColor(PowerProfile.Performance),
                     1.5f);
                 bmp.Save(outputPath, ImageFormat.Png);
                 return 0;
@@ -70,7 +76,7 @@ public static class UiCapture
 
             if (key == "logo")
             {
-                using var bmp = NLogoRenderer.RenderBadgeBitmap(256, NTheme.BrandAccent);
+                using var bmp = NLogoRenderer.RenderBadgeBitmap(256, NTheme.Current.Accent);
                 bmp.Save(outputPath, ImageFormat.Png);
                 return 0;
             }
@@ -89,7 +95,7 @@ public static class UiCapture
                 using var combined = new Bitmap(totalW, totalH, PixelFormat.Format32bppArgb);
                 using (var g = Graphics.FromImage(combined))
                 {
-                    g.Clear(NTheme.Current.IsDark ? Color.FromArgb(14, 14, 18) : Color.FromArgb(224, 226, 234));
+                    g.Clear(NTheme.Current.IsDark ? NTheme.Current.ChartBg : NTheme.Current.Surface);
                     g.DrawImage(bFans, pad, totalH - pad - bFans.Height);
                     g.DrawImage(bMain, pad + bFans.Width + gap, totalH - pad - bMain.Height);
                 }

@@ -581,10 +581,10 @@
     <sys:String x:Key="NH_Reset">Reset</sys:String>
     <sys:String x:Key="NH_SmuPresets">Ryzen SMU Presets</sys:String>
     <sys:String x:Key="NH_PresetCool">Cool</sys:String>
-    <sys:String x:Key="NH_PresetQuiet">Quiet</sys:String>
-    <sys:String x:Key="NH_PresetBalanced">Bal.</sys:String>
-    <sys:String x:Key="NH_PresetPerf">Perf.</sys:String>
-    <sys:String x:Key="NH_PresetMax">Max</sys:String>
+    <sys:String x:Key="NH_PresetQuiet">Low</sys:String>
+    <sys:String x:Key="NH_PresetBalanced">Medium</sys:String>
+    <sys:String x:Key="NH_PresetPerf">High</sys:String>
+    <sys:String x:Key="NH_PresetMax">Limit</sys:String>
     <sys:String x:Key="NH_SmuStapm">STAPM (Sustained)</sys:String>
     <sys:String x:Key="NH_SmuSlow">Slow PPT (Avg)</sys:String>
     <sys:String x:Key="NH_SmuFast">Fast PPT (Burst)</sys:String>
@@ -697,4 +697,113 @@
     <sys:String x:Key="NH_OsdTouchpadTitle">Touchpad</sys:String>
     <sys:String x:Key="NH_OsdTouchpadOn">Enabled</sys:String>
     <sys:String x:Key="NH_OsdTouchpadOff">Disabled</sys:String>
+
+    <!-- v1.2.1 Localization Foundation -->
+    <!-- PSSvc banner & Acer services -->
+    <sys:String x:Key="NH_AcerBannerText">Acer services active ({0}) — click to disable</sys:String>
+    <sys:String x:Key="NH_AcerBannerTip">Acer / NitroSense / PredatorSense services (such as PSSvc) can conflict with N-Helper modes and fans. Click to open System tab.</sys:String>
+    <sys:String x:Key="NH_AcerBannerDismissTip">Hide until next launch</sys:String>
+    <sys:String x:Key="NH_AcerStatusRunningNames">Running Acer services ({0}): {1}</sys:String>
+    <sys:String x:Key="NH_AcerStatusNoneRunning">Acer services: {0} found, 0 running</sys:String>
+
+    <!-- CPU tab context & SMU preset tooltips -->
+    <sys:String x:Key="NH_CpuContextHeader">CPU TDP Presets · {0} ({1})</sys:String>
+    <sys:String x:Key="NH_SmuPresetTooltip">{0}: STAPM {1}W · Slow {2}W · Fast {3}W · Max {4} °C</sys:String>
+    <sys:String x:Key="NH_PowerSourceAc">AC</sys:String>
+    <sys:String x:Key="NH_PowerSourceDc">Battery</sys:String>
+    <sys:String x:Key="NH_GpuIntegrated">Integrated Graphics</sys:String>
+    <sys:String x:Key="NH_PawnBackendDriver">Driver</sys:String>
+    <sys:String x:Key="NH_CpuResetDone">Reset to stock limits.</sys:String>
+    <sys:String x:Key="NH_CpuNoSelection">No settings selected.</sys:String>
+
+    <!-- EPP & Boost localized options -->
+    <sys:String x:Key="NH_EppMaxPerf">0% — Max Performance</sys:String>
+    <sys:String x:Key="NH_EppPerf">33% — Performance</sys:String>
+    <sys:String x:Key="NH_EppBalanced">50% — Balanced</sys:String>
+    <sys:String x:Key="NH_EppPowerSaver">80% — Power Saver</sys:String>
+    <sys:String x:Key="NH_EppMaxSaving">100% — Maximum Power Saving</sys:String>
+    <sys:String x:Key="NH_EppCurrentWindows">{0}% — Current (Windows)</sys:String>
+    <sys:String x:Key="NH_BoostDisabled">Disabled</sys:String>
+    <sys:String x:Key="NH_BoostEnabled">Enabled</sys:String>
+    <sys:String x:Key="NH_BoostAggressive">Aggressive</sys:String>
+    <sys:String x:Key="NH_BoostEffEnabled">Efficient Enabled</sys:String>
+    <sys:String x:Key="NH_BoostEffAggressive">Efficient Aggressive</sys:String>
+    <sys:String x:Key="NH_BoostAggGuaranteed">Aggressive At Guaranteed</sys:String>
+    <sys:String x:Key="NH_BoostEffAggGuaranteed">Efficient Aggressive At Guaranteed</sys:String>
+    <sys:String x:Key="NH_BoostModeFallback">Mode {0}</sys:String>
+
+    <!-- RGB Effects -->
+    <sys:String x:Key="NH_RgbEffectStatic">Static</sys:String>
+    <sys:String x:Key="NH_RgbEffectBreathing">Breathing</sys:String>
+    <sys:String x:Key="NH_RgbEffectWave">Wave</sys:String>
+    <sys:String x:Key="NH_RgbEffectZoom">Zoom</sys:String>
+    <sys:String x:Key="NH_RgbEffectNeon">Neon</sys:String>
+    <sys:String x:Key="NH_RgbEffectRipple">Ripple</sys:String>
+
+    <!-- DTS Presets -->
+    <sys:String x:Key="NH_DtsAuto">Automatic</sys:String>
+    <sys:String x:Key="NH_DtsMusic">Music</sys:String>
+    <sys:String x:Key="NH_DtsVoice">Voice</sys:String>
+    <sys:String x:Key="NH_DtsMovie">Movies</sys:String>
+    <sys:String x:Key="NH_DtsStrategy">Strategy</sys:String>
+    <sys:String x:Key="NH_DtsRpg">RPG</sys:String>
+    <sys:String x:Key="NH_DtsShooter">Shooter</sys:String>
+    <sys:String x:Key="NH_DtsCustom">Custom Audio</sys:String>
+    <sys:String x:Key="NH_DtsOff">Off</sys:String>
+
+    <!-- WinLock OSD, App status, Boot Logo, App Rules -->
+    <sys:String x:Key="NH_OsdWinLockTitle">WinLock</sys:String>
+    <sys:String x:Key="NH_OsdWinLockOn">Windows key locked</sys:String>
+    <sys:String x:Key="NH_OsdWinLockOff">Windows key unlocked</sys:String>
+    <sys:String x:Key="NH_StatusProfileApp">App: {0}</sys:String>
+    <sys:String x:Key="NH_RuleAutoHz">Auto Hz</sys:String>
+    <sys:String x:Key="NH_RuleSmuNone">SMU: —</sys:String>
+    <sys:String x:Key="NH_BootLogoBtn">Boot Logo...</sys:String>
+    <sys:String x:Key="NH_BootLogoTitle">Boot Logo</sys:String>
+
+    <!-- EC Mode ToolTips -->
+    <sys:String x:Key="NH_TipModeEco">Eco EC mode — maximum battery savings, fans locked to Auto</sys:String>
+    <sys:String x:Key="NH_TipModeQuiet">Quiet EC mode — reduced power and noise, fans locked to Auto</sys:String>
+    <sys:String x:Key="NH_TipModeBalanced">Balanced EC mode — everyday balance of performance and noise</sys:String>
+    <sys:String x:Key="NH_TipModePerformance">Performance EC mode — higher power limits and faster fan response</sys:String>
+    <sys:String x:Key="NH_TipModeTurbo">Turbo EC mode — maximum hardware power and cooling (AC only)</sys:String>
+
+    <!-- Action & Control ToolTips -->
+    <sys:String x:Key="NH_TipFansPower">Open Fans + Power window (CPU limits, GPU OC, fan curves, PawnIO)</sys:String>
+    <sys:String x:Key="NH_TipGpuHybrid">Switch BIOS MUX to Hybrid (Optimus) — requires reboot</sys:String>
+    <sys:String x:Key="NH_TipGpuDiscrete">Switch BIOS MUX to Discrete GPU only — requires reboot</sys:String>
+    <sys:String x:Key="NH_TipGpuOptimus">Open NVIDIA App to change Advanced Optimus display mode</sys:String>
+    <sys:String x:Key="NH_TipGpuWhisper">Toggle NVIDIA WhisperMode (quiet frame pacing in games)</sys:String>
+    <sys:String x:Key="NH_TipScreenAuto">Switch refresh rate automatically between AC and Battery</sys:String>
+    <sys:String x:Key="NH_TipScreenOverdrive">Reduce LCD pixel response time to minimize motion blur</sys:String>
+    <sys:String x:Key="NH_TipRgbEffect">Select keyboard RGB lighting effect</sys:String>
+    <sys:String x:Key="NH_TipRgbColor">Pick keyboard RGB lighting color</sys:String>
+    <sys:String x:Key="NH_TipRgbLevel">Cycle RGB keyboard brightness (0 / 25 / 50 / 75 / 100%)</sys:String>
+    <sys:String x:Key="NH_TipKbdAutoOff">Turn off keyboard backlight after 30 seconds of inactivity</sys:String>
+    <sys:String x:Key="NH_TipDts">Select Acer TrueHarmony / DTS APO4 sound preset</sys:String>
+    <sys:String x:Key="NH_TipBatLimit80">Limit battery charging to 80% to extend battery lifespan</sys:String>
+    <sys:String x:Key="NH_TipBatCalibrate">Run full battery gauge calibration via Acer EC (keep AC plugged in)</sys:String>
+    <sys:String x:Key="NH_TipOsd">Toggle non-injected fullscreen telemetry overlay (anti-cheat safe)</sys:String>
+    <sys:String x:Key="NH_TipWinLock">Lock or unlock the Windows key during gaming</sys:String>
+    <sys:String x:Key="NH_TipStartup">Start N-Helper silently in system tray at Windows logon (Task Scheduler)</sys:String>
+    <sys:String x:Key="NH_TipExtra">Open Extra Settings (App profiles, Scenes, Hotkeys, System, Theme)</sys:String>
+    <sys:String x:Key="NH_TipQuit">Exit N-Helper and restore automatic fan control</sys:String>
+    <sys:String x:Key="NH_TipEpp">Windows Energy Performance Preference (0% = max performance, 80% = battery saver)</sys:String>
+    <sys:String x:Key="NH_TipSmuAuto">Automatically re-apply saved AMD SMU limits on mode switch, startup, and wake</sys:String>
+    <sys:String x:Key="NH_TipAutoAc">Automatically unload PawnIO.sys when anti-cheat processes launch</sys:String>
+    <sys:String x:Key="NH_TipAntiThrottle">Smoothly boost fans in Auto mode when CPU/GPU reaches the threshold temperature</sys:String>
+    <sys:String x:Key="NH_TipCurveProfile">Select which power profile's custom fan curves to edit (Quiet and Eco stay on Auto)</sys:String>
+    <sys:String x:Key="NH_TipFanAuto">Let Acer EC firmware control fan speeds automatically</sys:String>
+    <sys:String x:Key="NH_TipFanMax">Run CPU and GPU fans at maximum speed (100%)</sys:String>
+    <sys:String x:Key="NH_TipFanCustom">Drive fans from the custom temperature-to-speed curves below</sys:String>
+    <sys:String x:Key="NH_TipRuleOd">Enable LCD Overdrive while this app is running</sys:String>
+    <sys:String x:Key="NH_TipRuleWinLock">Lock Windows key while this app is running</sys:String>
+    <sys:String x:Key="NH_TipAcerStop">Reversibly stop and disable Acer / NitroSense / PredatorSense services (saves backup)</sys:String>
+    <sys:String x:Key="NH_TipAcerStart">Restore previously disabled Acer services from backup</sys:String>
+    <sys:String x:Key="NH_TipUsbCharge">Allow USB ports to charge devices while laptop is powered off</sys:String>
+    <sys:String x:Key="NH_TipKeepAwake">Prevent Windows sleep and display turn-off while enabled</sys:String>
+    <sys:String x:Key="NH_TipMicPin">Pin microphone input level against apps that auto-adjust gain</sys:String>
+    <sys:String x:Key="NH_TipBios">Inspect and edit Acer WMI BIOS settings (opt-in safety guards)</sys:String>
+    <sys:String x:Key="NH_TipBootLogo">Customize or restore the Acer EFI boot logo</sys:String>
+    <sys:String x:Key="NH_TipDiag">Export redacted diagnostics archive (.zip) for troubleshooting</sys:String>
 </ResourceDictionary>

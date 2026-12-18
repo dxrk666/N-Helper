@@ -880,6 +880,7 @@ internal static class LightingSync
         // One enumerator call, used for both fields, so the two cannot disagree.
         var defaultEndpoint = WasapiAudioCapture.DefaultRenderEndpointId();
         var settings = GetCachedSettings();
+        var preset = LightingPresetRestorer.TryResolveSavedPreset();
 
         return new Dictionary<string, object?>
         {
@@ -888,6 +889,10 @@ internal static class LightingSync
             ["soundMode"] = settings.SoundMode,
             ["lightingSource"] = SettingsManager.Get("KbLightingSource", "Global"),
             ["style"] = SettingsManager.Get("KbStyle", "Static"),
+            ["rgbConfigured"] = preset.HasValue,
+            ["rgbEffect"] = preset?.Effect.ToString(),
+            ["rgbBrightness"] = preset?.Brightness,
+            ["rgbColor"] = preset is { } p ? $"#{p.Color.R:X2}{p.Color.G:X2}{p.Color.B:X2}" : null,
             ["endpointCaptured"] = _lastEndpoint,
             ["defaultEndpoint"] = defaultEndpoint,
             ["captureMatchesDefault"] = _lastEndpoint.Length > 0 &&

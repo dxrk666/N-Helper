@@ -148,7 +148,8 @@ public sealed class TrayApplicationContext : ApplicationContext
                 openExtra: OpenExtraForm,
                 requestQuit: QuitApplication,
                 hasOwnedChildFocused: HasSecondaryWindowActive,
-                onHidden: ScheduleMemoryTrimIfIdle);
+                onHidden: ScheduleMemoryTrimIfIdle,
+                openExtraAtTab: tab => OpenExtraForm(tab));
         }
 
         _mainPopup.RefreshFromEngine(refreshStartup: true);
@@ -192,7 +193,9 @@ public sealed class TrayApplicationContext : ApplicationContext
         WindowActivationHelper.BringToForeground(_fansForm);
     }
 
-    private void OpenExtraForm()
+    private void OpenExtraForm() => OpenExtraForm(null);
+
+    private void OpenExtraForm(int? initialTab)
     {
         if (_extraForm == null || _extraForm.IsDisposed)
         {
@@ -205,6 +208,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         _extraForm.LoadAllData();
+        if (initialTab.HasValue)
+            _extraForm.SelectTab(initialTab.Value);
         if (_mainPopup is { IsDisposed: false, Visible: true })
             _extraForm.PositionNear(_mainPopup);
         else
@@ -301,16 +306,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         foreach (var mode in allowed)
         {
-            var label = mode switch
-            {
-                PowerProfile.Eco => Loc.Get("NH_ModeEco"),
-                PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
-                PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
-                PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
-                PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
-                _ => mode.ToString()
-            };
-            AddModeItem(menu, mode, label);
+            AddModeItem(menu, mode, LocalizeMode(mode));
         }
 
         menu.Items.Add(new ToolStripSeparator());
@@ -379,13 +375,24 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         var t = _engine.Telemetry;
+        string modeLabel = LocalizeMode(profile);
         string tip = t.CpuTempC > 0
-            ? $"{AppIdentity.ProductName} · {profile}\nCPU {t.CpuTempC}°C · GPU {(t.GpuSleepingD3 ? "D3" : $"{t.GpuTempC}°C")}"
-            : $"{AppIdentity.ProductName} · {profile}";
+            ? $"{AppIdentity.ProductName} · {modeLabel}\nCPU {t.CpuTempC}°C · GPU {(t.GpuSleepingD3 ? "D3" : $"{t.GpuTempC}°C")}"
+            : $"{AppIdentity.ProductName} · {modeLabel}";
         tip = tip.Length > 63 ? tip[..63] : tip;
         if (!string.Equals(_trayIcon.Text, tip, StringComparison.Ordinal))
             _trayIcon.Text = tip;
     }
+
+    private static string LocalizeMode(PowerProfile mode) => mode switch
+    {
+        PowerProfile.Eco => Loc.Get("NH_ModeEco"),
+        PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
+        PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
+        PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
+        PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
+        _ => mode.ToString()
+    };
 
     private void OnTelemetryUpdated(NTelemetrySnapshot snapshot) => RunOnUi(() => RefreshTrayIcon(force: false));
     private void OnStateChanged() => RunOnUi(() => { RebuildTrayMenu(force: false); RefreshTrayIcon(force: false); });

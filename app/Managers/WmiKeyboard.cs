@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using NHelper.Diagnostics;
 
 namespace NHelper.Managers;
@@ -55,9 +56,25 @@ internal static class WmiKeyboard
     /// <summary>
     /// The record last written, so a sync loop that rewrites the same effect and brightness every
     /// frame costs four zone calls instead of five and no settle wait. Only an identical record is
-    /// skipped, so a real change always goes out.
+    /// skipped (unless <c>force</c> is set), so a real change or forced restore always goes out.
     /// </summary>
+    private static readonly object RecordGate = new();
     private static byte[]? _writtenRecord;
+
+    internal static Func<string, byte[], bool>? WriteGamingArrayOverride { get; set; }
+    internal static Action<int>? SleepOverride { get; set; }
+
+    internal static void ResetRecordCacheForTest()
+    {
+        lock (RecordGate)
+        {
+            _writtenRecord = null;
+        }
+    }
+
+    internal static bool WriteRecordForTest(
+        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color, bool force = false) =>
+        WriteRecord(effect, brightness, speed, leftwards, color, force);
 
     /// <summary>
     /// Whether this machine is a WMI four-zone keyboard: SMBIOS says RGB, the keyboard type is one
@@ -117,12 +134,12 @@ internal static class WmiKeyboard
     /// One colour per zone, in Static. The record has to be written first: it is what puts the
     /// keyboard in Static at the chosen brightness, with no colour of its own.
     /// </summary>
-    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, int brightness)
+    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, int brightness, bool force = false)
     {
         if (!IsAvailable()) return false;
 
         var ok = !_effectWritable ||
-                 WriteRecord(KeyboardEffect.Static, brightness, 0, leftwards: false, default);
+                 WriteRecord(KeyboardEffect.Static, brightness, 0, leftwards: false, default, force);
 
         // A zone switched off in Acer's software would take the colour and stay dark, leaving a
         // swatch that looks broken. All four are lit once per process, in the integer form only.
@@ -173,7 +190,7 @@ internal static class WmiKeyboard
 
     /// <summary>One effect across all four zones.</summary>
     public static bool SetEffect(
-        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color)
+        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color, bool force = false)
     {
         if (!EffectWritable) return false;
 
@@ -188,7 +205,7 @@ internal static class WmiKeyboard
             return false;
         }
 
-        return WriteRecord(effect, brightness, speed, leftwards, color);
+        return WriteRecord(effect, brightness, speed, leftwards, color, force);
     }
 
     /// <summary>The current effect, speed and brightness, and the effect's colour, when the firmware answers.</summary>
@@ -237,21 +254,28 @@ internal static class WmiKeyboard
     }
 
     private static bool WriteRecord(
-        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color)
+        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color, bool force = false)
     {
         var record = Record(effect, brightness, speed, leftwards, color);
 
-        // A sync frame rewrites the same record 25 times a second; only a different one goes out.
-        if (_writtenRecord is { } previous && record.AsSpan().SequenceEqual(previous))
-            return true;
+        // A sync frame rewrites the same record 25 times a second; only a different one (or a forced write) goes out.
+        lock (RecordGate)
+        {
+            if (!force && _writtenRecord is { } previous && record.AsSpan().SequenceEqual(previous))
+                return true;
+        }
 
-        var ok = AcerWmiManager.WriteGamingArray(AcerWmiProtocol.SetGamingKBBacklight, record);
+        var ok = (WriteGamingArrayOverride ?? AcerWmiManager.WriteGamingArray)(
+            AcerWmiProtocol.SetGamingKBBacklight, record);
         if (!ok) return false;
 
-        _writtenRecord = record;
+        lock (RecordGate)
+        {
+            _writtenRecord = record;
+        }
 
         // Acer's service waits before the next lighting write on the same controller.
-        System.Threading.Thread.Sleep(30);
+        (SleepOverride ?? Thread.Sleep)(30);
         return true;
     }
 }

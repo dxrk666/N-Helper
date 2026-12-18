@@ -35,6 +35,8 @@ public sealed class ExtraForm : NForm
     private bool _micPinInFlight;
     private int _activeTabIndex;
     private int _acerStateLoadVersion;
+    private IReadOnlyList<AcerServiceManager.AcerServiceInfo>? _lastAcerServices;
+    private readonly ToolTip _toolTip = new();
     private Font? _labelRegularFont;
     private Font? _labelBoldFont;
     private Font? _listFont;
@@ -135,6 +137,14 @@ public sealed class ExtraForm : NForm
     private NTileButton _btnCheckUpdates = null!;
     private NTileButton _btnOpenGitHub = null!;
     private NTileButton _btnOpenSponsors = null!;
+
+    private static readonly string[] OverlayCornerKeys =
+    {
+        "TopLeft",
+        "TopRight",
+        "BottomLeft",
+        "BottomRight"
+    };
 
     private static readonly string[] HotkeyKeys =
     {
@@ -321,13 +331,12 @@ public sealed class ExtraForm : NForm
         var hzList = new List<int> { 0 };
         hzList.AddRange(_engine.SupportedRefreshRates.Where(r => r > 0).Distinct().OrderBy(r => r));
         _ruleHzOptions = hzList.ToArray();
-        _cmbRuleHz.Items.Add("Auto Hz");
+        _cmbRuleHz.Items.Add(Loc.Get("NH_RuleAutoHz"));
         foreach (var r in _ruleHzOptions.Skip(1))
             _cmbRuleHz.Items.Add($"{r} Hz");
         _cmbRuleHz.SelectedIndex = 0;
 
         _cmbRuleSmu = new NComboBox { Location = new Point(S(190), y), Size = new Size(S(96), S(28)), Enabled = _engine.IsAmdCpu };
-        _cmbRuleSmu.Items.AddRange(new object[] { "SMU: —", "SMU: Cool", "SMU: Quiet", "SMU: Bal.", "SMU: Max" });
         _cmbRuleSmu.SelectedIndex = 0;
 
         _chkRuleOverdrive = new CheckBox { Location = new Point(S(292), y + S(4)), Size = new Size(S(46), S(20)), Text = "OD" };
@@ -537,11 +546,12 @@ public sealed class ExtraForm : NForm
 
         _lblOverlayCorner = MakeLabel(0, y + S(5), S(210), S(20));
         _cmbCorner = new NComboBox { Location = new Point(S(220), y), Size = new Size(w - S(220), S(28)) };
-        _cmbCorner.Items.AddRange(new object[] { "TopLeft", "TopRight", "BottomLeft", "BottomRight" });
         _cmbCorner.SelectedIndexChanged += (_, _) =>
         {
-            if (_suppressUi || _cmbCorner.SelectedItem is not string c) return;
-            SettingsManager.Save(TelemetryOverlayForm.CornerSettingKey, c);
+            if (_suppressUi) return;
+            int idx = _cmbCorner.SelectedIndex;
+            if (idx < 0 || idx >= OverlayCornerKeys.Length) return;
+            SettingsManager.Save(TelemetryOverlayForm.CornerSettingKey, OverlayCornerKeys[idx]);
             _engine.RefreshOverlay();
         };
         p.Controls.Add(_lblOverlayCorner);
@@ -620,6 +630,10 @@ public sealed class ExtraForm : NForm
                 var res = await AcerServiceManager.DisableAllAsync();
                 if (IsDisposed) return;
                 _lblAcerStatus.Text = res.Message;
+                if (res.Success || res.Changed > 0)
+                    AppEvents.RaiseAcerServicesChanged();
+                if (res.Success)
+                    await RefreshAcerServiceStatusAsync(++_acerStateLoadVersion);
             }
             catch (Exception ex)
             {
@@ -648,6 +662,10 @@ public sealed class ExtraForm : NForm
                 var res = await AcerServiceManager.RestoreAllAsync();
                 if (IsDisposed) return;
                 _lblAcerStatus.Text = res.Message;
+                if (res.Success || res.Changed > 0)
+                    AppEvents.RaiseAcerServicesChanged();
+                if (res.Success)
+                    await RefreshAcerServiceStatusAsync(++_acerStateLoadVersion);
             }
             catch (Exception ex)
             {
@@ -1009,6 +1027,26 @@ public sealed class ExtraForm : NForm
             });
             _cmbRuleProfile.SelectedIndex = Math.Min(prevRuleP, _cmbRuleProfile.Items.Count - 1);
 
+            int prevRuleHz = Math.Max(0, _cmbRuleHz.SelectedIndex);
+            _cmbRuleHz.Items.Clear();
+            _cmbRuleHz.Items.Add(Loc.Get("NH_RuleAutoHz"));
+            foreach (var r in _ruleHzOptions.Skip(1))
+                _cmbRuleHz.Items.Add($"{r} Hz");
+            _cmbRuleHz.SelectedIndex = Math.Min(prevRuleHz, _cmbRuleHz.Items.Count - 1);
+
+            int prevRuleSmu = Math.Max(0, _cmbRuleSmu.SelectedIndex);
+            _cmbRuleSmu.Items.Clear();
+            _cmbRuleSmu.Items.AddRange(new object[]
+            {
+                Loc.Get("NH_RuleSmuNone"),
+                "SMU: " + Loc.Get("NH_PresetCool"),
+                "SMU: " + Loc.Get("NH_PresetQuiet"),
+                "SMU: " + Loc.Get("NH_PresetBalanced"),
+                "SMU: " + Loc.Get("NH_PresetPerf"),
+                "SMU: " + Loc.Get("NH_PresetMax")
+            });
+            _cmbRuleSmu.SelectedIndex = Math.Min(prevRuleSmu, _cmbRuleSmu.Items.Count - 1);
+
             _lblNitroKey.Text = Loc.Get("NH_NitroKeyLabel");
             int prevNk = Math.Max(0, _cmbNitroKey.SelectedIndex);
             _cmbNitroKey.Items.Clear();
@@ -1032,6 +1070,16 @@ public sealed class ExtraForm : NForm
 
             _lblOverlayEnable.Text = Loc.Get("NH_OverlayEnable");
             _lblOverlayCorner.Text = Loc.Get("NH_OverlayCorner");
+            int prevCorner = Math.Max(0, _cmbCorner.SelectedIndex);
+            _cmbCorner.Items.Clear();
+            _cmbCorner.Items.AddRange(new object[]
+            {
+                Loc.Get("Loc_CornerTopLeft"),
+                Loc.Get("Loc_CornerTopRight"),
+                Loc.Get("Loc_CornerBottomLeft"),
+                Loc.Get("Loc_CornerBottomRight")
+            });
+            _cmbCorner.SelectedIndex = Math.Min(prevCorner, _cmbCorner.Items.Count - 1);
             _lblOsdToasts.Text = Loc.Get("NH_OsdToasts");
             _lblFnOsd.Text = Loc.Get("NH_FnOsd");
             _btnTestOsd.Text = Loc.IsRussian ? "Показать тест OSD" : "Preview OSD Toast";
@@ -1048,7 +1096,7 @@ public sealed class ExtraForm : NForm
             _lblKeepAwake.Text = Loc.IsRussian ? "Keep Awake (не давать ноуту и экрану спать)" : "Keep Awake (prevent sleep & screen off)";
             _lblMicPin.Text = Loc.IsRussian ? "Фиксация уровня микрофона (Mic Pin)" : "Pin Microphone Input Level (Mic Pin)";
             _btnBios.Text = Loc.IsRussian ? "BIOS (WMI)..." : "BIOS (WMI)...";
-            _btnBootLogo.Text = "Boot Logo...";
+            _btnBootLogo.Text = Loc.Get("NH_BootLogoBtn");
             _btnLogs.Text = Loc.IsRussian ? "Логи" : "Logs";
             _btnDiag.Text = Loc.IsRussian ? "Диагностика" : "Diagnostics";
 
@@ -1095,6 +1143,31 @@ public sealed class ExtraForm : NForm
         }
 
         RefreshHotkeyLabels();
+        if (_lastAcerServices != null)
+            ApplyAcerServicesStatusUi(_lastAcerServices);
+        RefreshRulesList();
+        RefreshScenesList();
+        RefreshAutoSceneCombos();
+
+        _toolTip.SetToolTip(_tglAppProfiles, Loc.Get("Loc_AppProfilesDesc"));
+        _toolTip.SetToolTip(_chkRuleOverdrive, Loc.Get("NH_TipRuleOd"));
+        _toolTip.SetToolTip(_chkRuleWinLock, Loc.Get("NH_TipRuleWinLock"));
+        _toolTip.SetToolTip(_cmbNitroKey, Loc.Get("Loc_NitroToggleDesc"));
+        _toolTip.SetToolTip(_tglOverlay, Loc.Get("NH_TipOsd"));
+        _toolTip.SetToolTip(_tglOsdToasts, Loc.Get("Loc_OverlayTrayDesc"));
+        _toolTip.SetToolTip(_tglFnOsd, Loc.Get("NH_FnOsd"));
+        _toolTip.SetToolTip(_btnAcerStop, Loc.Get("NH_TipAcerStop"));
+        _toolTip.SetToolTip(_btnAcerStart, Loc.Get("NH_TipAcerStart"));
+        _toolTip.SetToolTip(_tglUsbCharge, Loc.Get("NH_TipUsbCharge"));
+        _toolTip.SetToolTip(_tglKeepAwake, Loc.Get("NH_TipKeepAwake"));
+        _toolTip.SetToolTip(_tglMicPin, Loc.Get("NH_TipMicPin"));
+        _toolTip.SetToolTip(_btnBios, Loc.Get("NH_TipBios"));
+        _toolTip.SetToolTip(_btnBootLogo, Loc.Get("NH_TipBootLogo"));
+        _toolTip.SetToolTip(_btnDiag, Loc.Get("NH_TipDiag"));
+        _toolTip.SetToolTip(_tglAutoHide, Loc.Get("NH_PinTooltip"));
+        _toolTip.SetToolTip(_btnExportJson, Loc.Get("Loc_SettingsBackupDesc"));
+        _toolTip.SetToolTip(_btnImportJson, Loc.Get("Loc_SettingsBackupDesc"));
+        _toolTip.SetToolTip(_btnCheckUpdates, Loc.Get("NH_VersionCheckTooltip"));
     }
 
     public override void ApplyTheme()
@@ -1108,7 +1181,11 @@ public sealed class ExtraForm : NForm
             foreach (Control c in page.Controls)
             {
                 if (c is Label lbl)
-                    lbl.ForeColor = lbl.Font.Bold ? p.TextPrimary : p.TextSecondary;
+                {
+                    lbl.ForeColor = Equals(lbl.Tag, "status-warning")
+                        ? p.Warning
+                        : (lbl.Font.Bold ? p.TextPrimary : p.TextSecondary);
+                }
             }
         }
     }
@@ -1141,7 +1218,7 @@ public sealed class ExtraForm : NForm
             // Overlay
             _tglOverlay.Checked = _engine.OverlayEnabled;
             var corner = SettingsManager.Get(TelemetryOverlayForm.CornerSettingKey, "TopLeft");
-            int ci = _cmbCorner.Items.IndexOf(corner);
+            int ci = Array.FindIndex(OverlayCornerKeys, k => string.Equals(k, corner, StringComparison.OrdinalIgnoreCase));
             _cmbCorner.SelectedIndex = ci >= 0 ? ci : 0;
             _tglOsdToasts.Checked = _engine.OsdToastsEnabled;
             _tglFnOsd.Checked = _engine.FnOsdEnabled;
@@ -1174,16 +1251,13 @@ public sealed class ExtraForm : NForm
                 _lblBatteryHealth.Text = Loc.IsRussian ? "Здоровье батареи: н/д" : "Battery health: n/a";
             }
 
+            _lblSystemSummary.Text = $"{_engine.ModelName} · {_engine.CpuName} · {_engine.GpuName} · v{AppVersion.Display}";
             if (_engine.IsPreviewMode)
             {
-                _lblAcerStatus.Text = Loc.IsRussian
-                    ? "Службы Acer: 0 активных (отключены и не мешают N-Helper)"
-                    : "Acer services: 0 running (disabled)";
-                _lblSystemSummary.Text = $"{_engine.ModelName} · {_engine.CpuName} · {_engine.GpuName} · v{AppVersion.Display}";
+                ApplyAcerServicesStatusUi(_engine.PreviewAcerServices);
             }
             else
             {
-                _lblSystemSummary.Text = $"{_engine.ModelName} · {_engine.CpuName} · {_engine.GpuName} · v{AppVersion.Display}";
                 int version = ++_acerStateLoadVersion;
                 _ = RefreshAcerServiceStatusAsync(version);
             }
@@ -1214,10 +1288,12 @@ public sealed class ExtraForm : NForm
             foreach (var r in _rules)
             {
                 var hz = r.RefreshHz > 0 ? $" · {r.RefreshHz}Hz" : "";
-                var smu = !string.IsNullOrWhiteSpace(r.AmdSmuPreset) ? $" · SMU:{r.AmdSmuPreset}" : "";
+                var smu = !string.IsNullOrWhiteSpace(r.AmdSmuPreset)
+                    ? $" · SMU:{FormatSmuPresetName(r.AmdSmuPreset)}"
+                    : "";
                 var od = r.LcdOverdrive == true ? " · OD" : "";
                 var wl = r.WinKeyLock ? " · WinLock" : "";
-                _lstRules.Items.Add($"{r.Executable}  →  {r.Profile}{hz}{smu}{od}{wl}");
+                _lstRules.Items.Add($"{r.Executable}  →  {FormatProfileName(r.Profile)}{hz}{smu}{od}{wl}");
             }
         }
         finally
@@ -1225,6 +1301,26 @@ public sealed class ExtraForm : NForm
             _lstRules.EndUpdate();
         }
     }
+
+    private static string FormatProfileName(PowerProfile profile) => profile switch
+    {
+        PowerProfile.Eco => Loc.Get("NH_ModeEco"),
+        PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
+        PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
+        PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
+        PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
+        _ => profile.ToString()
+    };
+
+    private static string FormatSmuPresetName(string? presetKey) => (presetKey ?? "").Trim().ToLowerInvariant() switch
+    {
+        "cool" => Loc.Get("NH_PresetCool"),
+        "quiet" => Loc.Get("NH_PresetQuiet"),
+        "balanced" => Loc.Get("NH_PresetBalanced"),
+        "performance" or "perf" => Loc.Get("NH_PresetPerf"),
+        "max" => Loc.Get("NH_PresetMax"),
+        _ => presetKey ?? ""
+    };
 
     private void RefreshScenesList()
     {
@@ -1347,7 +1443,7 @@ public sealed class ExtraForm : NForm
         int hz = _cmbRuleHz.SelectedIndex >= 0 && _cmbRuleHz.SelectedIndex < _ruleHzOptions.Length
             ? _ruleHzOptions[_cmbRuleHz.SelectedIndex]
             : 0;
-        string[] smuMap = { "", "Cool", "Quiet", "Balanced", "Max" };
+        string[] smuMap = { "", "Cool", "Quiet", "Balanced", "Performance", "Max" };
         var smuKey = _engine.IsAmdCpu ? smuMap[Math.Clamp(_cmbRuleSmu.SelectedIndex, 0, smuMap.Length - 1)] : "";
 
         _rules.RemoveAll(r => string.Equals(r.Executable, exe, StringComparison.OrdinalIgnoreCase));
@@ -1501,17 +1597,39 @@ public sealed class ExtraForm : NForm
         }
     }
 
+    private void ApplyAcerServicesStatusUi(IReadOnlyList<AcerServiceManager.AcerServiceInfo> services)
+    {
+        _lastAcerServices = services;
+        var running = services.Where(s => s.NeedsStop).ToList();
+        if (running.Count > 0)
+        {
+            var names = string.Join(", ", running.Select(s => s.Name));
+            _lblAcerStatus.Text = string.Format(Loc.Get("NH_AcerStatusRunningNames"), running.Count, names);
+            _lblAcerStatus.Tag = "status-warning";
+            _lblAcerStatus.ForeColor = NTheme.Current.Warning;
+        }
+        else
+        {
+            _lblAcerStatus.Text = string.Format(Loc.Get("NH_AcerStatusNoneRunning"), services.Count);
+            _lblAcerStatus.Tag = null;
+            _lblAcerStatus.ForeColor = NTheme.Current.TextSecondary;
+        }
+    }
+
     private async Task RefreshAcerServiceStatusAsync(int version)
     {
+        if (_engine.IsPreviewMode)
+        {
+            ApplyAcerServicesStatusUi(_engine.PreviewAcerServices);
+            return;
+        }
+
         try
         {
             var st = await Task.Run(AcerServiceManager.GetState);
             if (IsDisposed || version != _acerStateLoadVersion) return;
 
-            int running = st.Services.Count(s => s.NeedsStop);
-            _lblAcerStatus.Text = Loc.IsRussian
-                ? $"Найдено служб Acer: {st.Services.Count}, запущено сейчас: {running}"
-                : $"Acer services found: {st.Services.Count}, currently running: {running}";
+            ApplyAcerServicesStatusUi(st.Services);
         }
         catch (Exception ex)
         {
@@ -1699,7 +1817,8 @@ public sealed class ExtraForm : NForm
                     ? "Установлен стандартный логотип Acer.\n\nДа — выбрать картинку загрузки (JPG/PNG/GIF)\nНет — восстановить настройки по умолчанию"
                     : "Default Acer boot logo is active.\n\nYes — choose custom boot image (JPG/PNG/GIF)\nNo — restore defaults");
 
-            var res = MessageBox.Show(this, prompt, "Boot Logo", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3);
+            var title = Loc.Get("NH_BootLogoTitle");
+            var res = MessageBox.Show(this, prompt, title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3);
             if (res == DialogResult.Cancel || IsDisposed) return;
 
             if (res == DialogResult.No)
@@ -1713,7 +1832,7 @@ public sealed class ExtraForm : NForm
 
                 MessageBox.Show(
                     restoreResult.ok ? (Loc.IsRussian ? "Стандартный логотип Acer восстановлен." : "Acer default boot logo restored.") : restoreResult.err,
-                    "Boot Logo", MessageBoxButtons.OK, restoreResult.ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                    title, MessageBoxButtons.OK, restoreResult.ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
                 return;
             }
 
@@ -1734,7 +1853,7 @@ public sealed class ExtraForm : NForm
 
             MessageBox.Show(
                 applyResult.applied ? (Loc.IsRussian ? "Новый Boot Logo записан в EFI-раздел! Применится при следующей перезагрузке." : "Boot Logo written to EFI partition! It will appear on next reboot.") : applyResult.applyErr,
-                "Boot Logo",
+                title,
                 MessageBoxButtons.OK,
                 applyResult.applied ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
@@ -1826,6 +1945,7 @@ public sealed class ExtraForm : NForm
             AppEvents.AppearanceChanged -= OnAppearanceOrLangChanged;
             AppEvents.LanguageChanged -= OnAppearanceOrLangChanged;
             _runningAppsMenu?.Dispose();
+            _toolTip.Dispose();
         }
         base.Dispose(disposing);
     }

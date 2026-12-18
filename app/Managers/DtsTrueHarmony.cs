@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading;
 using Microsoft.Win32;
 using NHelper.Diagnostics;
+using NHelper.Localization;
 
 namespace NHelper.Managers;
 
@@ -142,6 +143,19 @@ internal static class DtsTrueHarmony
         }
     }
 
+    private static readonly (string Key, string LocKey)[] LocalizedPresetKeys =
+    [
+        ("APO4-Automatic", "NH_DtsAuto"),
+        ("APO4-Music", "NH_DtsMusic"),
+        ("APO4-Voice", "NH_DtsVoice"),
+        ("APO4-Movie", "NH_DtsMovie"),
+        ("APO4-Game1", "NH_DtsStrategy"),
+        ("APO4-Game2", "NH_DtsRpg"),
+        ("APO4-Game3", "NH_DtsShooter"),
+        ("APO4-Custom Audio", "NH_DtsCustom"),
+        ("APO4-Off", "NH_DtsOff")
+    ];
+
     public static string LabelFor(string baseName)
     {
         foreach (var (key, label) in Presets)
@@ -151,6 +165,17 @@ internal static class DtsTrueHarmony
         }
 
         return baseName.Replace("APO4-", "");
+    }
+
+    public static string LocalizedLabelFor(string baseName)
+    {
+        foreach (var (key, locKey) in LocalizedPresetKeys)
+        {
+            if (string.Equals(key, baseName, StringComparison.OrdinalIgnoreCase))
+                return Loc.Get(locKey);
+        }
+
+        return LabelFor(baseName);
     }
 
     /// <summary>What the controller reports, for a diagnostics bundle - no state is changed.</summary>

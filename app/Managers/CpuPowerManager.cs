@@ -567,10 +567,18 @@ public static class CpuPowerManager
             .ToList(), true);
     }
 
+    private static IntPtr AllocZeroedHGlobal(int byteCount)
+    {
+        var ptr = Marshal.AllocHGlobal(byteCount);
+        if (byteCount > 0)
+            Marshal.Copy(new byte[byteCount], 0, ptr, byteCount);
+        return ptr;
+    }
+
     private static int? ReadPossibleBoostValue(uint index)
     {
         uint size = 4;
-        var buffer = Marshal.AllocHGlobal(4);
+        var buffer = AllocZeroedHGlobal(4);
         var subgroupGuid = ProcessorSubgroupGuid;
         var settingGuid = BoostSettingGuid;
         try
@@ -582,7 +590,8 @@ public static class CpuPowerManager
             if (result == ErrorMoreData)
             {
                 Marshal.FreeHGlobal(buffer);
-                buffer = Marshal.AllocHGlobal((int)Math.Max(size, 4));
+                buffer = IntPtr.Zero;
+                buffer = AllocZeroedHGlobal((int)Math.Max(size, 4));
                 result = PowerReadPossibleValue(
                     IntPtr.Zero, ref subgroupGuid, ref settingGuid,
                     out _, index, buffer, ref size);
@@ -602,7 +611,7 @@ public static class CpuPowerManager
     private static string? ReadPossibleBoostName(uint index)
     {
         uint size = 512;
-        var buffer = Marshal.AllocHGlobal((int)size);
+        var buffer = AllocZeroedHGlobal(checked((int)size + 2));
         var subgroupGuid = ProcessorSubgroupGuid;
         var settingGuid = BoostSettingGuid;
         try
@@ -614,7 +623,10 @@ public static class CpuPowerManager
             if (result == ErrorMoreData)
             {
                 Marshal.FreeHGlobal(buffer);
-                buffer = Marshal.AllocHGlobal((int)Math.Max(size, 4));
+                buffer = IntPtr.Zero;
+                uint req = Math.Max(size, 4);
+                size = req;
+                buffer = AllocZeroedHGlobal(checked((int)req + 2));
                 result = PowerReadPossibleFriendlyName(
                     IntPtr.Zero, ref subgroupGuid, ref settingGuid,
                     index, buffer, ref size);
@@ -693,9 +705,9 @@ public static class CpuPowerManager
         }
     }
 
-    private static List<BoostBackupEntry> ReadBoostBackups(IPowerBackupStore store)
+    private static List<SchemeSideBackupEntry> ReadBoostBackups(IPowerBackupStore store)
     {
-        var result = new List<BoostBackupEntry>();
+        var result = new List<SchemeSideBackupEntry>();
         foreach (var name in store.GetValueNames())
         {
             var match = BoostBackupRegex.Match(name);
@@ -704,7 +716,7 @@ public static class CpuPowerManager
             var value = store.GetInt(name, int.MinValue);
             if (value == int.MinValue) continue;
 
-            result.Add(new BoostBackupEntry(
+            result.Add(new SchemeSideBackupEntry(
                 name,
                 match.Groups["guid"].Value,
                 match.Groups["side"].Value.ToUpperInvariant(),
@@ -1534,7 +1546,7 @@ public static class CpuPowerManager
 
     private sealed record BackupEntry(string Key, string SchemeGuid, string Side, string Kind, int Value);
 
-    private sealed record BoostBackupEntry(string Key, string SchemeGuid, string Side, int Value);
+    private sealed record SchemeSideBackupEntry(string Key, string SchemeGuid, string Side, int Value);
 
     public sealed record BoostModeOption(int Value, string Name)
     {
@@ -1748,7 +1760,7 @@ public static class CpuPowerManager
         }
     }
 
-    private static EppRestoreResult RestoreEppOriginal(IPowerSchemeBackend backend, IPowerBackupStore store)
+    internal static EppRestoreResult RestoreEppOriginal(IPowerSchemeBackend backend, IPowerBackupStore store)
     {
         if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(3), out var lockHandle))
         {
@@ -1758,58 +1770,80 @@ public static class CpuPowerManager
 
         try
         {
-            var entries = new List<BoostBackupEntry>();
+            var entries = new List<SchemeSideBackupEntry>();
             foreach (var name in store.GetValueNames())
             {
                 var m = EppBackupRegex.Match(name);
                 if (!m.Success) continue;
                 var val = store.GetInt(name, -1);
                 if (val is >= 0 and <= 100)
-                    entries.Add(new BoostBackupEntry(name, m.Groups["guid"].Value, m.Groups["side"].Value.ToUpperInvariant(), val));
+                    entries.Add(new SchemeSideBackupEntry(name, m.Groups["guid"].Value, m.Groups["side"].Value.ToUpperInvariant(), val));
             }
 
             if (entries.Count == 0)
                 return new EppRestoreResult(true, "No EPP backup found.");
 
+            var restoredSchemes = 0;
+            var failedSchemes = 0;
             Guid? activeScheme = null;
             try { activeScheme = GetActiveSchemeGuid(backend); }
             catch (Exception ex) { Logger.Warn("CPU EPP: could not read active scheme before restore.", ex); }
 
-            var restored = 0;
             foreach (var group in entries.GroupBy(e => e.SchemeGuid, StringComparer.OrdinalIgnoreCase))
             {
                 var ac = group.FirstOrDefault(e => e.Side == "AC");
                 var dc = group.FirstOrDefault(e => e.Side == "DC");
-                if (ac == null || dc == null || !Guid.TryParse(group.Key, out var schemeGuid)) continue;
+                if (ac == null || dc == null || !Guid.TryParse(group.Key, out var schemeGuid))
+                {
+                    failedSchemes++;
+                    Logger.Warn($"CPU EPP: backup for scheme {group.Key} is incomplete or invalid; backups retained.");
+                    continue;
+                }
 
-                var ok = WriteSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: true, ac.Value, out _) &&
-                         WriteSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: false, dc.Value, out _);
+                var acOk = WriteSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: true, ac.Value, out var acError);
+                if (!acOk)
+                    Logger.Warn($"CPU EPP: failed to restore AC={ac.Value}% on scheme {group.Key}: {acError}");
+
+                var dcOk = WriteSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: false, dc.Value, out var dcError);
+                if (!dcOk)
+                    Logger.Warn($"CPU EPP: failed to restore DC={dc.Value}% on scheme {group.Key}: {dcError}");
+
+                var ok = acOk && dcOk;
                 if (ok)
                 {
                     TryWriteSecondarySetting(backend, schemeGuid, Epp1SettingGuid, Epp1Setting, ac.Value, "CPU EPP restore AC", writeAcOnly: true);
                     TryWriteSecondarySetting(backend, schemeGuid, Epp1SettingGuid, Epp1Setting, dc.Value, "CPU EPP restore DC", writeDcOnly: true);
 
-                    if (ReadSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: true) == ac.Value &&
-                        ReadSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: false) == dc.Value)
-                    {
-                        store.Delete(ac.Key);
-                        store.Delete(dc.Key);
-                        restored++;
-                        Logger.Info($"CPU EPP: restored scheme {group.Key} to AC={ac.Value}%, DC={dc.Value}%.");
-                    }
-                    else
-                    {
+                    if (ReadSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: true) != ac.Value) ok = false;
+                    if (ReadSetting(backend, schemeGuid, EppSettingGuid, EppSetting, isOnline: false) != dc.Value) ok = false;
+
+                    if (!ok)
                         Logger.Warn($"CPU EPP: restore verification failed for scheme {group.Key}; backups retained.");
-                    }
+                }
+                else
+                {
+                    Logger.Warn($"CPU EPP: could not fully restore scheme {group.Key}; backups retained.");
+                }
+
+                if (ok)
+                {
+                    foreach (var entry in group) store.Delete(entry.Key);
+                    restoredSchemes++;
+                    Logger.Info($"CPU EPP: restored scheme {group.Key} to AC={ac.Value}%, DC={dc.Value}%.");
+                }
+                else
+                {
+                    failedSchemes++;
                 }
             }
 
             if (activeScheme.HasValue && !ActivateScheme(backend, activeScheme.Value, out var actErr))
                 Logger.Warn($"CPU EPP: could not reactivate active scheme {activeScheme.Value:D} after restore ({actErr}).");
 
-            return restored > 0
-                ? new EppRestoreResult(true, "Original EPP values restored.")
-                : new EppRestoreResult(false, "Could not restore EPP values.");
+            return failedSchemes > 0
+                ? new EppRestoreResult(false,
+                    $"Restored {restoredSchemes} scheme(s), but {failedSchemes} could not be restored. Backups were kept.")
+                : new EppRestoreResult(true, "Original EPP values restored.");
         }
         catch (Exception ex)
         {

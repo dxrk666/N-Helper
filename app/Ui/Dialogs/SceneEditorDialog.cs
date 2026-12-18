@@ -41,6 +41,7 @@ public sealed class SceneEditorDialog : NForm
     private static readonly int[] BoostValues = { 0, 1, 2, 4 };
 
     private readonly string _gpuLabel;
+    private readonly ToolTip _toolTip = new();
 
     public SceneEditorDialog(Scene? existing = null, string? gpuName = null)
     {
@@ -130,7 +131,8 @@ public sealed class SceneEditorDialog : NForm
         // CPU Boost
         _chkCpu = new CheckBox { Location = new Point(pad, y + S(4)), Size = new Size(S(150), S(22)), Text = Loc.Get("NH_CpuBoost"), Checked = ResultScene.SetCpu };
         _cmbBoost = new NComboBox { Location = new Point(pad + col2, y), Size = new Size(cw - col2, S(28)) };
-        _cmbBoost.Items.AddRange(new object[] { "Disabled (0)", "Enabled (1)", "Aggressive (2)", "Efficient Aggressive (4)" });
+        foreach (var v in BoostValues)
+            _cmbBoost.Items.Add(FansPowerForm.FormatBoostOptionLabel(v));
         int bi = Array.IndexOf(BoostValues, ResultScene.CpuBoost);
         _cmbBoost.SelectedIndex = bi >= 0 ? bi : 3;
         Controls.Add(_chkCpu);
@@ -147,6 +149,10 @@ public sealed class SceneEditorDialog : NForm
         _numMem = MakeNum(pad + nw + S(6), y, nw, -500, 1000, ResultScene.GpuMemory);
         _numTemp = MakeNum(pad + (nw + S(6)) * 2, y, nw, 0, 87, ResultScene.GpuThermal);
         _numCap = MakeNum(pad + (nw + S(6)) * 3, y, nw, 0, 2550, ResultScene.GpuClock);
+        _toolTip.SetToolTip(_numCore, Loc.Get("NH_GpuCoreOc"));
+        _toolTip.SetToolTip(_numMem, Loc.Get("NH_GpuMemOc"));
+        _toolTip.SetToolTip(_numTemp, Loc.Get("NH_GpuTempTarget"));
+        _toolTip.SetToolTip(_numCap, Loc.Get("NH_GpuClockCap"));
         Controls.Add(_numCore);
         Controls.Add(_numMem);
         Controls.Add(_numTemp);
@@ -156,7 +162,8 @@ public sealed class SceneEditorDialog : NForm
         // DTS Audio
         _chkAudio = new CheckBox { Location = new Point(pad, y + S(4)), Size = new Size(S(150), S(22)), Text = Loc.Get("NH_AudioDtsLabel"), Checked = ResultScene.SetAudio };
         _cmbAudio = new NComboBox { Location = new Point(pad + col2, y), Size = new Size(cw - col2, S(28)) };
-        foreach (var preset in DtsTrueHarmony.Presets) _cmbAudio.Items.Add(preset.Label);
+        foreach (var preset in DtsTrueHarmony.Presets)
+            _cmbAudio.Items.Add(DtsTrueHarmony.LocalizedLabelFor(preset.Key));
         int ai = Array.FindIndex(DtsTrueHarmony.Presets, p => string.Equals(p.Key, ResultScene.Audio, StringComparison.OrdinalIgnoreCase));
         _cmbAudio.SelectedIndex = ai >= 0 ? ai : 0;
         Controls.Add(_chkAudio);
@@ -231,5 +238,12 @@ public sealed class SceneEditorDialog : NForm
 
         DialogResult = DialogResult.OK;
         Close();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            _toolTip.Dispose();
+        base.Dispose(disposing);
     }
 }

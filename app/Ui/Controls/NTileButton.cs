@@ -350,17 +350,18 @@ public sealed class NTileButton : Control, INThemedControl
                 ? new Font(Font.FontFamily, Font.Size, FontStyle.Bold, Font.Unit)
                 : (Font)Font.Clone();
 
+            float padX = 2f * scale;
             if (!string.IsNullOrEmpty(_subText))
             {
-                var r1 = new RectangleF(4f * scale, Height * 0.14f, Width - 8f * scale, Height * 0.44f);
-                var r2 = new RectangleF(4f * scale, Height * 0.56f, Width - 8f * scale, Height * 0.34f);
+                var r1 = new RectangleF(padX, Height * 0.14f, Width - padX * 2f, Height * 0.44f);
+                var r2 = new RectangleF(padX, Height * 0.56f, Width - padX * 2f, Height * 0.34f);
                 g.DrawString(Text, labelFont, textBrush, r1, sf);
                 using var subFont = new Font(Font.FontFamily, Math.Max(7f, Font.Size - 1.5f), FontStyle.Regular, Font.Unit);
                 g.DrawString(_subText, subFont, subBrush, r2, sf);
             }
             else
             {
-                g.DrawString(Text, labelFont, textBrush, new RectangleF(4f * scale, 0, Width - 8f * scale, Height), sf);
+                g.DrawString(Text, labelFont, textBrush, new RectangleF(padX, 0, Width - padX * 2f, Height), sf);
             }
         }
 

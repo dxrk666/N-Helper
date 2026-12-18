@@ -581,10 +581,10 @@
     <sys:String x:Key="NH_Reset">Сброс</sys:String>
     <sys:String x:Key="NH_SmuPresets">Пресеты Ryzen SMU</sys:String>
     <sys:String x:Key="NH_PresetCool">Холод</sys:String>
-    <sys:String x:Key="NH_PresetQuiet">Тихий</sys:String>
-    <sys:String x:Key="NH_PresetBalanced">Баланс</sys:String>
-    <sys:String x:Key="NH_PresetPerf">Произв.</sys:String>
-    <sys:String x:Key="NH_PresetMax">Макс</sys:String>
+    <sys:String x:Key="NH_PresetQuiet">Низкий</sys:String>
+    <sys:String x:Key="NH_PresetBalanced">Средний</sys:String>
+    <sys:String x:Key="NH_PresetPerf">Высокий</sys:String>
+    <sys:String x:Key="NH_PresetMax">Предел</sys:String>
     <sys:String x:Key="NH_SmuStapm">STAPM (длительный)</sys:String>
     <sys:String x:Key="NH_SmuSlow">Slow PPT (средний)</sys:String>
     <sys:String x:Key="NH_SmuFast">Fast PPT (пик)</sys:String>
@@ -669,7 +669,7 @@
     <sys:String x:Key="NH_GpuNotDetected">Дискретная видеокарта NVIDIA не обнаружена на этом ноутбуке. Управление частотами и температурой dGPU отключено.</sys:String>
     <sys:String x:Key="NH_CoolBoost">CoolBoost</sys:String>
     <sys:String x:Key="NH_RgbColor">Цвет</sys:String>
-    <sys:String x:Key="NH_IntelCapHeader">Intel Power Cap (MSR 0x610 · lower-only)</sys:String>
+    <sys:String x:Key="NH_IntelCapHeader">Лимиты Intel (MSR 0x610 · только снижение)</sys:String>
     <sys:String x:Key="NH_IntelPl1">PL1 (длительная мощность)</sys:String>
     <sys:String x:Key="NH_IntelPl2">PL2 (кратковременный буст)</sys:String>
     <sys:String x:Key="NH_IntelMsrLocked">Регистр MSR 0x610 заблокирован BIOS до перезагрузки.</sys:String>
@@ -697,4 +697,113 @@
     <sys:String x:Key="NH_OsdTouchpadTitle">Тачпад</sys:String>
     <sys:String x:Key="NH_OsdTouchpadOn">Включён</sys:String>
     <sys:String x:Key="NH_OsdTouchpadOff">Выключен</sys:String>
+
+    <!-- v1.2.1 Локализация -->
+    <!-- Баннер PSSvc и службы Acer -->
+    <sys:String x:Key="NH_AcerBannerText">Службы Acer ({0}) — отключить</sys:String>
+    <sys:String x:Key="NH_AcerBannerTip">Службы Acer / NitroSense / PredatorSense (например, PSSvc) могут конфликтовать с режимами и кулерами N-Helper. Нажмите, чтобы открыть вкладку «Система».</sys:String>
+    <sys:String x:Key="NH_AcerBannerDismissTip">Скрыть до следующего запуска</sys:String>
+    <sys:String x:Key="NH_AcerStatusRunningNames">Запущены службы Acer ({0}): {1}</sys:String>
+    <sys:String x:Key="NH_AcerStatusNoneRunning">Службы Acer: найдено {0}, запущено 0</sys:String>
+
+    <!-- Контекст вкладки CPU и подсказки пресетов SMU -->
+    <sys:String x:Key="NH_CpuContextHeader">Лимиты CPU · {0} ({1})</sys:String>
+    <sys:String x:Key="NH_SmuPresetTooltip">{0}: STAPM {1} Вт · Slow {2} Вт · Fast {3} Вт · до {4} °C</sys:String>
+    <sys:String x:Key="NH_PowerSourceAc">Сеть</sys:String>
+    <sys:String x:Key="NH_PowerSourceDc">Батарея</sys:String>
+    <sys:String x:Key="NH_GpuIntegrated">Встроенная графика</sys:String>
+    <sys:String x:Key="NH_PawnBackendDriver">Драйвер</sys:String>
+    <sys:String x:Key="NH_CpuResetDone">Лимиты сброшены к заводским.</sys:String>
+    <sys:String x:Key="NH_CpuNoSelection">Нет выбранных параметров.</sys:String>
+
+    <!-- Варианты EPP и Boost -->
+    <sys:String x:Key="NH_EppMaxPerf">0% — Макс. произв.</sys:String>
+    <sys:String x:Key="NH_EppPerf">33% — Производительность</sys:String>
+    <sys:String x:Key="NH_EppBalanced">50% — Баланс</sys:String>
+    <sys:String x:Key="NH_EppPowerSaver">80% — Энергосбережение</sys:String>
+    <sys:String x:Key="NH_EppMaxSaving">100% — Макс. экономия</sys:String>
+    <sys:String x:Key="NH_EppCurrentWindows">{0}% — Текущий (Windows)</sys:String>
+    <sys:String x:Key="NH_BoostDisabled">Выкл</sys:String>
+    <sys:String x:Key="NH_BoostEnabled">Вкл</sys:String>
+    <sys:String x:Key="NH_BoostAggressive">Агрессивный</sys:String>
+    <sys:String x:Key="NH_BoostEffEnabled">Эффект. вкл</sys:String>
+    <sys:String x:Key="NH_BoostEffAggressive">Эффект. агрессивный</sys:String>
+    <sys:String x:Key="NH_BoostAggGuaranteed">Агрессивный (баз.)</sys:String>
+    <sys:String x:Key="NH_BoostEffAggGuaranteed">Эффект. агрессивный (баз.)</sys:String>
+    <sys:String x:Key="NH_BoostModeFallback">Режим {0}</sys:String>
+
+    <!-- Эффекты RGB -->
+    <sys:String x:Key="NH_RgbEffectStatic">Статика</sys:String>
+    <sys:String x:Key="NH_RgbEffectBreathing">Дыхание</sys:String>
+    <sys:String x:Key="NH_RgbEffectWave">Волна</sys:String>
+    <sys:String x:Key="NH_RgbEffectZoom">Импульс</sys:String>
+    <sys:String x:Key="NH_RgbEffectNeon">Неон</sys:String>
+    <sys:String x:Key="NH_RgbEffectRipple">Рябь</sys:String>
+
+    <!-- Пресеты DTS -->
+    <sys:String x:Key="NH_DtsAuto">Авто</sys:String>
+    <sys:String x:Key="NH_DtsMusic">Музыка</sys:String>
+    <sys:String x:Key="NH_DtsVoice">Голос</sys:String>
+    <sys:String x:Key="NH_DtsMovie">Фильмы</sys:String>
+    <sys:String x:Key="NH_DtsStrategy">Стратегия</sys:String>
+    <sys:String x:Key="NH_DtsRpg">RPG</sys:String>
+    <sys:String x:Key="NH_DtsShooter">Шутер</sys:String>
+    <sys:String x:Key="NH_DtsCustom">Пользовательский</sys:String>
+    <sys:String x:Key="NH_DtsOff">Выкл</sys:String>
+
+    <!-- OSD WinLock, статус профиля, Boot Logo, правила -->
+    <sys:String x:Key="NH_OsdWinLockTitle">Блокировка Win</sys:String>
+    <sys:String x:Key="NH_OsdWinLockOn">Клавиша Win заблокирована</sys:String>
+    <sys:String x:Key="NH_OsdWinLockOff">Клавиша Win разблокирована</sys:String>
+    <sys:String x:Key="NH_StatusProfileApp">Профиль: {0}</sys:String>
+    <sys:String x:Key="NH_RuleAutoHz">Авто Гц</sys:String>
+    <sys:String x:Key="NH_RuleSmuNone">SMU: —</sys:String>
+    <sys:String x:Key="NH_BootLogoBtn">Логотип...</sys:String>
+    <sys:String x:Key="NH_BootLogoTitle">Логотип загрузки</sys:String>
+
+    <!-- Подсказки режимов EC -->
+    <sys:String x:Key="NH_TipModeEco">Режим EC «Эко» — максимальная автономность, вентиляторы в «Авто»</sys:String>
+    <sys:String x:Key="NH_TipModeQuiet">Режим EC «Тихий» — сниженный шум и нагрев, вентиляторы в «Авто»</sys:String>
+    <sys:String x:Key="NH_TipModeBalanced">Режим EC «Баланс» — оптимальное сочетание скорости и шума</sys:String>
+    <sys:String x:Key="NH_TipModePerformance">Режим EC «Произв.» — повышенные лимиты мощности и более агрессивное охлаждение</sys:String>
+    <sys:String x:Key="NH_TipModeTurbo">Режим EC «Турбо» — максимальная мощность и охлаждение (только от сети)</sys:String>
+
+    <!-- Подсказки действий и элементов управления -->
+    <sys:String x:Key="NH_TipFansPower">Открыть «Кулеры и мощность» (лимиты CPU, GPU OC, кривые, PawnIO)</sys:String>
+    <sys:String x:Key="NH_TipGpuHybrid">Переключить BIOS MUX в гибридный режим (Optimus) — нужна перезагрузка</sys:String>
+    <sys:String x:Key="NH_TipGpuDiscrete">Переключить BIOS MUX только на дискретную GPU — нужна перезагрузка</sys:String>
+    <sys:String x:Key="NH_TipGpuOptimus">Открыть NVIDIA App для смены режима Advanced Optimus</sys:String>
+    <sys:String x:Key="NH_TipGpuWhisper">Вкл/выкл NVIDIA WhisperMode (тихий режим и ограничение FPS)</sys:String>
+    <sys:String x:Key="NH_TipScreenAuto">Автопереключение частоты экрана между сетью (AC) и батареей (DC)</sys:String>
+    <sys:String x:Key="NH_TipScreenOverdrive">Ускорить отклик матрицы экрана (меньше шлейфов в динамике)</sys:String>
+    <sys:String x:Key="NH_TipRgbEffect">Выбор светового эффекта RGB-клавиатуры</sys:String>
+    <sys:String x:Key="NH_TipRgbColor">Выбор цвета RGB-подсветки клавиатуры</sys:String>
+    <sys:String x:Key="NH_TipRgbLevel">Переключить яркость RGB-клавиатуры (0 / 25 / 50 / 75 / 100%)</sys:String>
+    <sys:String x:Key="NH_TipKbdAutoOff">Отключать подсветку клавиатуры через 30 секунд бездействия</sys:String>
+    <sys:String x:Key="NH_TipDts">Выбор звукового пресета Acer TrueHarmony / DTS APO4</sys:String>
+    <sys:String x:Key="NH_TipBatLimit80">Ограничить заряд батареи до 80% для продления её ресурса</sys:String>
+    <sys:String x:Key="NH_TipBatCalibrate">Полная калибровка контроллера батареи через Acer EC (держите зарядку)</sys:String>
+    <sys:String x:Key="NH_TipOsd">Вкл/выкл оверлей телеметрии поверх игр (без инжекта, безопасно для античитов)</sys:String>
+    <sys:String x:Key="NH_TipWinLock">Заблокировать или разблокировать клавишу Windows в играх</sys:String>
+    <sys:String x:Key="NH_TipStartup">Тихий запуск N-Helper в трее при входе в Windows (Планировщик задач)</sys:String>
+    <sys:String x:Key="NH_TipExtra">Открыть «Дополнительно» (профили, сцены, клавиши, система, тема)</sys:String>
+    <sys:String x:Key="NH_TipQuit">Выйти из N-Helper и вернуть автоматическое управление кулерами</sys:String>
+    <sys:String x:Key="NH_TipEpp">Приоритет энергоэффективности Windows (0% = макс. скорость, 80% = экономия)</sys:String>
+    <sys:String x:Key="NH_TipSmuAuto">Автоматически применять сохранённые лимиты AMD SMU при смене режима и запуске</sys:String>
+    <sys:String x:Key="NH_TipAutoAc">Автоматически выгружать PawnIO.sys при запуске античитов</sys:String>
+    <sys:String x:Key="NH_TipAntiThrottle">Плавно ускорять кулеры в режиме «Авто» при достижении порога температуры</sys:String>
+    <sys:String x:Key="NH_TipCurveProfile">Выберите профиль для редактирования кривых (в «Тихом» и «Эко» кулеры на «Авто»)</sys:String>
+    <sys:String x:Key="NH_TipFanAuto">Передать управление кулерами контроллеру EC (авто)</sys:String>
+    <sys:String x:Key="NH_TipFanMax">Включить вентиляторы CPU и GPU на максимальные обороты (100%)</sys:String>
+    <sys:String x:Key="NH_TipFanCustom">Управлять кулерами по пользовательским кривым ниже</sys:String>
+    <sys:String x:Key="NH_TipRuleOd">Включать LCD Overdrive на время работы этой программы</sys:String>
+    <sys:String x:Key="NH_TipRuleWinLock">Блокировать клавишу Windows на время работы этой программы</sys:String>
+    <sys:String x:Key="NH_TipAcerStop">Обратимо остановить и отключить службы Acer / NitroSense / PredatorSense (с бэкапом)</sys:String>
+    <sys:String x:Key="NH_TipAcerStart">Восстановить ранее отключённые службы Acer из резервной копии</sys:String>
+    <sys:String x:Key="NH_TipUsbCharge">Заряжать устройства от USB при выключенном ноутбуке до указанного порога</sys:String>
+    <sys:String x:Key="NH_TipKeepAwake">Не давать Windows переходить в сон и выключать экран</sys:String>
+    <sys:String x:Key="NH_TipMicPin">Фиксировать громкость микрофона, если программы сами меняют усиление</sys:String>
+    <sys:String x:Key="NH_TipBios">Просмотр и изменение параметров Acer WMI BIOS (с защитными подтверждениями)</sys:String>
+    <sys:String x:Key="NH_TipBootLogo">Заменить или восстановить стандартный логотип загрузки Acer (EFI)</sys:String>
+    <sys:String x:Key="NH_TipDiag">Сохранить архив диагностики (.zip) с логами и ответами прошивки</sys:String>
 </ResourceDictionary>

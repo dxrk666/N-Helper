@@ -82,7 +82,7 @@ public sealed class Scene
                     : (CoolBoostOn ? "CoolBoost on" : "CoolBoost off"));
             if (SetCpu) parts.Add(CpuSummary());
             if (SetGpu) parts.Add(GpuSummary());
-            if (SetAudio && !string.IsNullOrWhiteSpace(Audio)) parts.Add(DtsTrueHarmony.LabelFor(Audio));
+            if (SetAudio && !string.IsNullOrWhiteSpace(Audio)) parts.Add(DtsTrueHarmony.LocalizedLabelFor(Audio));
             return parts.Count == 0
                 ? (Loc.IsRussian ? "Ничего не меняет" : "Changes nothing yet")
                 : string.Join(" · ", parts);

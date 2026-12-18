@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
@@ -59,12 +60,13 @@ internal sealed record PreviewHardwareState
     public bool WinKeyLocked { get; init; }
     public bool OverlayEnabled { get; init; }
     public bool OsdToastsEnabled { get; init; } = true;
+    public IReadOnlyList<AcerServiceManager.AcerServiceInfo> PreviewAcerServices { get; init; } = Array.Empty<AcerServiceManager.AcerServiceInfo>();
     public required NTelemetrySnapshot Telemetry { get; init; }
 }
 
 internal static class PreviewStateFactory
 {
-    internal static PreviewHardwareState Create(PreviewHardwareProfile profile)
+    internal static PreviewHardwareState Create(PreviewHardwareProfile profile, bool simulateAcerServices = false)
     {
         var state = profile switch
         {
@@ -209,7 +211,14 @@ internal static class PreviewStateFactory
         return state with
         {
             IsAcPower = profile != PreviewHardwareProfile.IgpuOnly,
-            KeyboardBrightness = state.KeyboardBrightnessSteps.Contains(75) ? 75 : state.KeyboardBrightnessSteps[^1]
+            KeyboardBrightness = state.KeyboardBrightnessSteps.Contains(75) ? 75 : state.KeyboardBrightnessSteps[^1],
+            PreviewAcerServices = simulateAcerServices
+                ? new AcerServiceManager.AcerServiceInfo[]
+                {
+                    new("PSSvc", "PredatorSense Service", @"C:\Program Files\Acer\NitroSense Service\PSSvc.exe", "Auto", "Running", false),
+                    new("AcerQAAgent", "Quick Access Service", @"C:\Program Files\Acer\Quick Access\QAAgent.exe", "Auto", "Running", false)
+                }
+                : Array.Empty<AcerServiceManager.AcerServiceInfo>()
         };
     }
 

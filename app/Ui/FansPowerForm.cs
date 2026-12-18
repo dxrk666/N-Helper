@@ -24,12 +24,14 @@ public sealed class FansPowerForm : NForm
 {
     private readonly NHelperEngine _engine;
     private readonly CpuPowerActions _powerActions;
+    private readonly ToolTip _toolTip = new();
     private bool _suppressUi;
     private volatile bool _isVisible;
     private int _activeLeftTab;
     private int _intelCapLoadVersion;
     private int _winPowerLoadVersion;
     private bool? _lastWinPowerAc;
+    private IReadOnlyList<CpuPowerManager.BoostModeOption>? _lastBoostOptions;
     private bool _intelCapWritable;
     private bool _applyingCpu;
     private PowerProfile? _lastIntelLoadedProfile;
@@ -37,6 +39,9 @@ public sealed class FansPowerForm : NForm
     private Font? _labelBoldFont;
     private Font? _cpuTelemetryFont;
     private PowerProfile _editingProfile;
+    private int _rightColX;
+    private int _rightColW;
+    private int _fanRowY;
 
     internal sealed record IntOptionItem(int Value, string Label, bool IsDynamic = false)
     {
@@ -52,20 +57,20 @@ public sealed class FansPowerForm : NForm
         Func<PowerProfile, int, int, Task<CpuPowerCap.Result>> ApplyIntelCapAsync,
         bool SkipPreviewPowerShortCircuit = false);
 
-    private static readonly IntOptionItem[] StandardEppOptions =
+    private static IReadOnlyList<IntOptionItem> BuildStandardEppOptions() => new IntOptionItem[]
     {
-        new(0, "0% — Max Performance"),
-        new(33, "33% — Performance"),
-        new(50, "50% — Balanced"),
-        new(80, "80% — Power Saver")
+        new(0, FormatEppOptionLabel(0)),
+        new(33, FormatEppOptionLabel(33)),
+        new(50, FormatEppOptionLabel(50)),
+        new(80, FormatEppOptionLabel(80))
     };
 
-    private static readonly IntOptionItem[] StandardBoostOptions =
+    private static IReadOnlyList<IntOptionItem> BuildStandardBoostOptions() => new IntOptionItem[]
     {
-        new(0, "Disabled (0)"),
-        new(1, "Enabled (1)"),
-        new(2, "Aggressive (2)"),
-        new(4, "Efficient Aggressive (4)")
+        new(0, FormatBoostOptionLabel(0)),
+        new(1, FormatBoostOptionLabel(1)),
+        new(2, FormatBoostOptionLabel(2)),
+        new(4, FormatBoostOptionLabel(4))
     };
 
     // Left Column
@@ -76,6 +81,7 @@ public sealed class FansPowerForm : NForm
 
     // CPU Tab — Shared
     private Label _lblCpuExtTelemetry = null!;
+    private Label? _lblCpuContext;
     private Label _lblEppTitle = null!;
     private NComboBox _cmbEpp = null!;
     private Label _lblBoostTitle = null!;
@@ -148,6 +154,8 @@ public sealed class FansPowerForm : NForm
     private NTileButton _btnFanAuto = null!;
     private NTileButton _btnFanMax = null!;
     private NTileButton _btnFanCustom = null!;
+    private NTileButton _btnCoolBoost = null!;
+    private Label _lblFansLockedHint = null!;
     private NFanCurveCanvas _cpuCanvas = null!;
     private NFanCurveCanvas _gpuCanvas = null!;
     private NTileButton _btnResetCurves = null!;
@@ -155,11 +163,9 @@ public sealed class FansPowerForm : NForm
 
     private PowerProfile[] _profileItems =
     {
-        PowerProfile.Quiet,
         PowerProfile.Balanced,
         PowerProfile.Performance,
-        PowerProfile.Turbo,
-        PowerProfile.Eco
+        PowerProfile.Turbo
     };
 
     public FansPowerForm(NHelperEngine engine)
@@ -175,14 +181,14 @@ public sealed class FansPowerForm : NForm
         ShowInTaskbar = false;
         Text = Loc.Get("NH_FansWindowTitle");
 
-        // Build supported profile list from host laptop capabilities
+        // Build supported profile list from host laptop capabilities (excluding fan-locked modes)
         var allModes = new List<PowerProfile>();
         foreach (var m in _engine.GetAllowedModes(true).Concat(_engine.GetAllowedModes(false)))
         {
             if (!allModes.Contains(m)) allModes.Add(m);
         }
-        if (allModes.Count > 0)
-            _profileItems = allModes.ToArray();
+        var editableModes = allModes.Where(m => !AcerWmiManager.FansLockedForMode(m)).ToArray();
+        _profileItems = editableModes.Length > 0 ? editableModes : new[] { PowerProfile.Balanced };
         if (!_profileItems.Contains(_editingProfile))
             _editingProfile = _profileItems[0];
 
@@ -265,6 +271,8 @@ public sealed class FansPowerForm : NForm
         Controls.Add(_vertDivider);
 
         // --- Right Column: Fan Curves ---
+        _rightColX = rightX;
+        _rightColW = rightW;
         int ry = pad;
         _hdrCurves = new NSectionHeader
         {
@@ -286,12 +294,11 @@ public sealed class FansPowerForm : NForm
         Controls.Add(_hdrCurves);
         Controls.Add(_cmbCurveProfile);
         ry += S(36);
+        _fanRowY = ry;
 
-        int btnW = (rightW - S(8)) / 3;
+        int gap = S(4);
         _btnFanAuto = new NTileButton
         {
-            Location = new Point(rightX, ry),
-            Size = new Size(btnW, S(32)),
             TileLayout = NTileLayout.TextOnly,
             ActiveColor = NTheme.InfoBlue,
             CornerRadius = 7
@@ -300,8 +307,6 @@ public sealed class FansPowerForm : NForm
 
         _btnFanMax = new NTileButton
         {
-            Location = new Point(rightX + btnW + S(4), ry),
-            Size = new Size(btnW, S(32)),
             TileLayout = NTileLayout.TextOnly,
             ActiveColor = NTheme.HotRed,
             CornerRadius = 7
@@ -310,17 +315,49 @@ public sealed class FansPowerForm : NForm
 
         _btnFanCustom = new NTileButton
         {
-            Location = new Point(rightX + (btnW + S(4)) * 2, ry),
-            Size = new Size(rightW - (btnW + S(4)) * 2, S(32)),
             TileLayout = NTileLayout.TextOnly,
             ActiveColor = Color.Empty,
             CornerRadius = 7
         };
         _btnFanCustom.Click += (_, _) => _ = _engine.SetFanModeAsync(AppFanMode.Custom);
 
+        _btnCoolBoost = new NTileButton
+        {
+            TileLayout = NTileLayout.TextOnly,
+            ActiveColor = NTheme.InfoBlue,
+            CornerRadius = 7,
+            Visible = _engine.CoolBoostSupported
+        };
+        _btnCoolBoost.Click += (_, _) => _ = _engine.SetCoolBoostAsync(!_engine.CoolBoostEnabled);
+
+        if (_engine.CoolBoostSupported)
+        {
+            int w4 = (rightW - gap * 3) / 4;
+            _btnFanAuto.Bounds = new Rectangle(rightX, ry, w4, S(32));
+            _btnFanMax.Bounds = new Rectangle(rightX + w4 + gap, ry, w4, S(32));
+            _btnFanCustom.Bounds = new Rectangle(rightX + (w4 + gap) * 2, ry, w4, S(32));
+            int cbX = rightX + (w4 + gap) * 3;
+            _btnCoolBoost.Bounds = new Rectangle(cbX, ry, rightX + rightW - cbX, S(32));
+        }
+        else
+        {
+            int btnW = (rightW - S(8)) / 3;
+            _btnFanAuto.Bounds = new Rectangle(rightX, ry, btnW, S(32));
+            _btnFanMax.Bounds = new Rectangle(rightX + btnW + gap, ry, btnW, S(32));
+            _btnFanCustom.Bounds = new Rectangle(rightX + (btnW + gap) * 2, ry, rightW - (btnW + gap) * 2, S(32));
+        }
+
         Controls.Add(_btnFanAuto);
         Controls.Add(_btnFanMax);
         Controls.Add(_btnFanCustom);
+        Controls.Add(_btnCoolBoost);
+
+        _lblFansLockedHint = MakeLabel(rightX, ry + S(36), rightW, S(20));
+        _lblFansLockedHint.AutoEllipsis = true;
+        _lblFansLockedHint.TextAlign = ContentAlignment.MiddleLeft;
+        _lblFansLockedHint.Visible = false;
+        Controls.Add(_lblFansLockedHint);
+
         ry += S(42);
 
         int canvasH = S(226);
@@ -402,24 +439,30 @@ public sealed class FansPowerForm : NForm
             _pnlCpu.Controls.Add(_lblSmuPresets);
             y += S(22);
 
-            int pw = (w - S(16)) / 5;
+            int gap = S(3);
+            int totalGap = gap * 4;
+            int basePw = (w - totalGap) / 5;
+            int rem = w - totalGap - basePw * 5;
+            int btnX = 0;
             for (int i = 0; i < 5; i++)
             {
+                int pw = basePw + (i < rem ? 1 : 0);
                 string key = _smuPresetKeys[i];
                 var btn = new NTileButton
                 {
-                    Location = new Point(i * (pw + S(4)), y),
-                    Size = new Size(pw, S(28)),
+                    Location = new Point(btnX, y),
+                    Size = new Size(pw, S(36)),
                     TileLayout = NTileLayout.TextOnly,
                     CornerRadius = 6,
                     Secondary = true,
                     ActiveColor = Color.Empty
                 };
+                btnX += pw + gap;
                 btn.Click += (_, _) => ApplySmuPresetToSliders(key);
                 _smuPresetBtns[i] = btn;
                 _pnlCpu.Controls.Add(btn);
             }
-            y += S(38);
+            y += S(44);
 
             (_lblStapmTitle, _lblStapmVal, _sldStapm) = AddSliderRow(_pnlCpu, w, ref y, 15, 54, 1, v => $"{v} W");
             (_lblSlowTitle, _lblSlowVal, _sldSlow) = AddSliderRow(_pnlCpu, w, ref y, 15, 54, 1, v => $"{v} W");
@@ -429,6 +472,10 @@ public sealed class FansPowerForm : NForm
         }
         else if (_engine.IsIntelCpu)
         {
+            _lblCpuContext = MakeLabel(0, y, w, S(18), bold: true);
+            _pnlCpu.Controls.Add(_lblCpuContext);
+            y += S(22);
+
             _lblIntelHeader = MakeLabel(0, y, w, S(20), bold: true);
             _pnlCpu.Controls.Add(_lblIntelHeader);
             y += S(26);
@@ -452,6 +499,10 @@ public sealed class FansPowerForm : NForm
         }
         else
         {
+            _lblCpuContext = MakeLabel(0, y, w, S(18), bold: true);
+            _pnlCpu.Controls.Add(_lblCpuContext);
+            y += S(22);
+
             _lblCpuStockNotice = MakeLabel(0, y, w, S(56));
             _pnlCpu.Controls.Add(_lblCpuStockNotice);
             y += S(64);
@@ -463,8 +514,6 @@ public sealed class FansPowerForm : NForm
         y += S(20);
 
         _cmbEpp = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
-        foreach (var opt in StandardEppOptions)
-            _cmbEpp.Items.Add(opt);
         _pnlCpu.Controls.Add(_cmbEpp);
         y += S(34);
 
@@ -473,8 +522,6 @@ public sealed class FansPowerForm : NForm
         y += S(20);
 
         _cmbBoost = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
-        foreach (var opt in StandardBoostOptions)
-            _cmbBoost.Items.Add(opt);
         _pnlCpu.Controls.Add(_cmbBoost);
         y += S(38);
 
@@ -816,33 +863,28 @@ public sealed class FansPowerForm : NForm
         },
         ApplyIntelCapAsync: engine.ApplyIntelPowerCapAsync);
 
-    internal static string FormatEppOptionLabel(int percent)
+    internal static string FormatEppOptionLabel(int percent) => percent switch
     {
-        var preset = Array.Find(StandardEppOptions, o => o.Value == percent);
-        if (preset != null) return preset.Label;
-
-        return percent switch
-        {
-            100 => "100% — Maximum Power Saving",
-            _ => $"{percent}% — Current (Windows)"
-        };
-    }
+        0 => Loc.Get("NH_EppMaxPerf"),
+        33 => Loc.Get("NH_EppPerf"),
+        50 => Loc.Get("NH_EppBalanced"),
+        80 => Loc.Get("NH_EppPowerSaver"),
+        100 => Loc.Get("NH_EppMaxSaving"),
+        _ => string.Format(Loc.Get("NH_EppCurrentWindows"), percent)
+    };
 
     internal static string FormatBoostOptionLabel(int value, IReadOnlyList<CpuPowerManager.BoostModeOption>? osOptions = null)
     {
-        var preset = Array.Find(StandardBoostOptions, o => o.Value == value);
-        if (preset != null) return preset.Label;
-
         var name = value switch
         {
-            0 => "Disabled",
-            1 => "Enabled",
-            2 => "Aggressive",
-            3 => "Efficient Enabled",
-            4 => "Efficient Aggressive",
-            5 => "Aggressive At Guaranteed",
-            6 => "Efficient Aggressive At Guaranteed",
-            _ => osOptions?.FirstOrDefault(o => o.Value == value)?.Name ?? $"Mode {value}"
+            0 => Loc.Get("NH_BoostDisabled"),
+            1 => Loc.Get("NH_BoostEnabled"),
+            2 => Loc.Get("NH_BoostAggressive"),
+            3 => Loc.Get("NH_BoostEffEnabled"),
+            4 => Loc.Get("NH_BoostEffAggressive"),
+            5 => Loc.Get("NH_BoostAggGuaranteed"),
+            6 => Loc.Get("NH_BoostEffAggGuaranteed"),
+            _ => osOptions?.FirstOrDefault(o => o.Value == value)?.Name ?? string.Format(Loc.Get("NH_BoostModeFallback"), value)
         };
         return $"{name} ({value})";
     }
@@ -853,7 +895,7 @@ public sealed class FansPowerForm : NForm
         _suppressUi = true;
         try
         {
-            var items = new List<IntOptionItem>(StandardEppOptions);
+            var items = new List<IntOptionItem>(BuildStandardEppOptions());
             int selectedIndex = -1;
 
             if (eppPercent.HasValue)
@@ -894,7 +936,7 @@ public sealed class FansPowerForm : NForm
         _suppressUi = true;
         try
         {
-            var items = new List<IntOptionItem>(StandardBoostOptions);
+            var items = new List<IntOptionItem>(BuildStandardBoostOptions());
             int selectedIndex = -1;
 
             if (boostMode.HasValue && boostMode.Value >= 0)
@@ -934,6 +976,7 @@ public sealed class FansPowerForm : NForm
         CpuPowerManager.BoostModeSnapshot boostSnap,
         bool isAcPower)
     {
+        _lastBoostOptions = boostSnap.Options;
         int? eppValue = isAcPower ? eppSnap.AcPercent : eppSnap.DcPercent;
         int? boostValue = isAcPower ? boostSnap.AcValue : boostSnap.DcValue;
         SyncEppSelection(eppValue);
@@ -1016,8 +1059,6 @@ public sealed class FansPowerForm : NForm
     {
         if (AmdRyzenSmuManager.TryGetPreset(key, out var limits))
             SetSmuSliders(limits);
-        else if (string.Equals(key, "Performance", StringComparison.OrdinalIgnoreCase))
-            SetSmuSliders(new AmdSmuLimits(45, 50, 60, 90));
     }
 
     private void SetSmuSliders(AmdSmuLimits l)
@@ -1042,7 +1083,7 @@ public sealed class FansPowerForm : NForm
                 var def = AmdRyzenSmuManager.GetDefaultLimits(_engine.CurrentProfile, !_engine.IsAcPower);
                 SetSmuSliders(def);
                 AmdRyzenSmuManager.ClearSavedFor(_engine.CurrentProfile, !_engine.IsAcPower);
-                _lblCpuFeedback.Text = Loc.IsRussian ? "Лимиты сброшены к заводским." : "Reset to stock limits.";
+                _lblCpuFeedback.Text = Loc.Get("NH_CpuResetDone");
                 _lblCpuFeedback.ForeColor = NTheme.Current.TextSecondary;
                 return;
             }
@@ -1230,7 +1271,7 @@ public sealed class FansPowerForm : NForm
 
                 _lblCpuFeedback.Text = feedbackParts.Count > 0
                     ? string.Join(" · ", feedbackParts)
-                    : (Loc.IsRussian ? "Нет выбранных параметров." : "No settings selected.");
+                    : Loc.Get("NH_CpuNoSelection");
                 _lblCpuFeedback.ForeColor = allOk ? NTheme.Current.Success : NTheme.Current.Warning;
             }
 
@@ -1338,7 +1379,7 @@ public sealed class FansPowerForm : NForm
             });
             if (IsDisposed) return;
 
-            if (_lblGpuFeedback != null) _lblGpuFeedback.Text = msg ?? "Reset";
+            if (_lblGpuFeedback != null) _lblGpuFeedback.Text = msg ?? Loc.Get("NH_Reset");
         }
         catch (Exception ex)
         {
@@ -1363,24 +1404,89 @@ public sealed class FansPowerForm : NForm
         _lblGpuCapVal!.Text = _sldGpuCap.Value < 1000 ? Loc.Get("NH_GpuNoCap") : $"{_sldGpuCap.Value} MHz";
     }
 
+    private static string LocalizedModeName(PowerProfile profile) => profile switch
+    {
+        PowerProfile.Eco => Loc.Get("NH_ModeEco"),
+        PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
+        PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
+        PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
+        PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
+        _ => profile.ToString()
+    };
+
+    private void UpdateCpuContextHeader()
+    {
+        var text = string.Format(
+            Loc.Get("NH_CpuContextHeader"),
+            LocalizedModeName(_engine.CurrentProfile),
+            _engine.IsAcPower ? Loc.Get("NH_PowerSourceAc") : Loc.Get("NH_PowerSourceDc"));
+
+        if (_lblSmuPresets != null)
+            _lblSmuPresets.Text = text;
+        if (_lblCpuContext != null)
+            _lblCpuContext.Text = text;
+    }
+
+    private void UpdateRightFanLayout(bool fansLocked)
+    {
+        int cpuY = fansLocked ? _fanRowY + S(60) : _fanRowY + S(42);
+        int canvasH = fansLocked ? S(212) : S(226);
+        int gpuY = cpuY + canvasH + S(10);
+        int btnY = gpuY + canvasH + S(12);
+
+        var cpuBounds = new Rectangle(_rightColX, cpuY, _rightColW, canvasH);
+        var gpuBounds = new Rectangle(_rightColX, gpuY, _rightColW, canvasH);
+        if (_cpuCanvas.Bounds != cpuBounds) _cpuCanvas.Bounds = cpuBounds;
+        if (_gpuCanvas.Bounds != gpuBounds) _gpuCanvas.Bounds = gpuBounds;
+        if (_btnResetCurves.Top != btnY) _btnResetCurves.Top = btnY;
+        if (_btnApplyCurves.Top != btnY) _btnApplyCurves.Top = btnY;
+    }
+
     public void ApplyLocalization()
     {
         Text = Loc.Get("NH_FansWindowTitle");
         _leftTabs.SetTabs(Loc.Get("NH_TabCpu"), Loc.Get("NH_TabGpu"), Loc.Get("NH_TabPawn"));
+        UpdateCpuContextHeader();
 
         if (_lblSmuPresets != null)
         {
-            _lblSmuPresets.Text = Loc.Get("NH_SmuPresets");
-            _smuPresetBtns[0]!.Text = Loc.Get("NH_PresetCool");
-            _smuPresetBtns[1]!.Text = Loc.Get("NH_PresetQuiet");
-            _smuPresetBtns[2]!.Text = Loc.Get("NH_PresetBalanced");
-            _smuPresetBtns[3]!.Text = Loc.Get("NH_PresetPerf");
-            _smuPresetBtns[4]!.Text = Loc.Get("NH_PresetMax");
+            string[] presetLocKeys =
+            {
+                "NH_PresetCool",
+                "NH_PresetQuiet",
+                "NH_PresetBalanced",
+                "NH_PresetPerf",
+                "NH_PresetMax"
+            };
+            for (int i = 0; i < _smuPresetBtns.Length; i++)
+            {
+                var btn = _smuPresetBtns[i];
+                if (btn == null) continue;
+                string label = Loc.Get(presetLocKeys[i]);
+                btn.Text = label;
+                if (AmdRyzenSmuManager.TryGetPreset(_smuPresetKeys[i], out var lim))
+                {
+                    btn.SubText = Loc.IsRussian ? $"{lim.StapmWatts} Вт" : $"{lim.StapmWatts}W";
+                    _toolTip.SetToolTip(
+                        btn,
+                        string.Format(
+                            Loc.Get("NH_SmuPresetTooltip"),
+                            label,
+                            lim.StapmWatts,
+                            lim.SlowPptWatts,
+                            lim.FastPptWatts,
+                            lim.TempLimitC));
+                }
+            }
             _lblStapmTitle!.Text = Loc.Get("NH_SmuStapm");
             _lblSlowTitle!.Text = Loc.Get("NH_SmuSlow");
             _lblFastTitle!.Text = Loc.Get("NH_SmuFast");
             _lblCpuTempTitle!.Text = Loc.Get("NH_SmuTemp");
-            if (_chkSmuAuto != null) _chkSmuAuto.Text = Loc.Get("NH_AutoApply");
+            if (_chkSmuAuto != null)
+            {
+                _chkSmuAuto.Text = Loc.Get("NH_AutoApply");
+                _toolTip.SetToolTip(_chkSmuAuto, Loc.Get("NH_TipSmuAuto"));
+            }
         }
 
         if (_lblIntelHeader != null)
@@ -1395,6 +1501,8 @@ public sealed class FansPowerForm : NForm
 
         _lblEppTitle.Text = Loc.Get("NH_WinPowerMode");
         _lblBoostTitle.Text = Loc.Get("NH_CpuBoost");
+        SyncEppSelection(GetSelectedEppPercent());
+        SyncBoostSelection(GetSelectedBoostMode(), _lastBoostOptions);
         _btnApplyCpu.Text = Loc.Get("NH_Apply");
         if (_btnResetCpu != null) _btnResetCpu.Text = Loc.Get("NH_Reset");
 
@@ -1440,17 +1548,7 @@ public sealed class FansPowerForm : NForm
             int prevProf = Array.IndexOf(_profileItems, _editingProfile);
             _cmbCurveProfile.Items.Clear();
             foreach (var prof in _profileItems)
-            {
-                _cmbCurveProfile.Items.Add(prof switch
-                {
-                    PowerProfile.Eco => Loc.Get("NH_ModeEco"),
-                    PowerProfile.Quiet => Loc.Get("NH_ModeQuiet"),
-                    PowerProfile.Balanced => Loc.Get("NH_ModeBalanced"),
-                    PowerProfile.Performance => Loc.Get("NH_ModePerformance"),
-                    PowerProfile.Turbo => Loc.Get("NH_ModeTurbo"),
-                    _ => prof.ToString()
-                });
-            }
+                _cmbCurveProfile.Items.Add(LocalizedModeName(prof));
             _cmbCurveProfile.SelectedIndex = Math.Max(0, prevProf);
         }
         finally
@@ -1462,10 +1560,25 @@ public sealed class FansPowerForm : NForm
         _btnFanAuto.Text = Loc.Get("NH_FanAuto");
         _btnFanMax.Text = Loc.Get("NH_FanMax");
         _btnFanCustom.Text = Loc.Get("NH_FanCustom");
+        _btnCoolBoost.Text = Loc.Get("NH_CoolBoost");
+        _lblFansLockedHint.Text = Loc.Get("Loc_QuietFansLockedHint");
         _cpuCanvas.Title = Loc.Get("NH_CpuFanGraph");
         _gpuCanvas.Title = Loc.Get("NH_GpuFanGraph");
         _btnResetCurves.Text = Loc.Get("NH_ResetCurves");
         _btnApplyCurves.Text = Loc.Get("NH_ApplyCurves");
+
+        _toolTip.SetToolTip(_cmbEpp, Loc.Get("NH_TipEpp"));
+        _toolTip.SetToolTip(_cmbBoost, Loc.Get("Loc_BoostModeTip"));
+        _toolTip.SetToolTip(_tglAutoAc, Loc.Get("NH_TipAutoAc"));
+        _toolTip.SetToolTip(_tglAntiThrottle, Loc.Get("NH_TipAntiThrottle"));
+        _toolTip.SetToolTip(_cmbFanRamp, Loc.Get("Loc_RampTooltip"));
+        _toolTip.SetToolTip(_cmbCurveProfile, Loc.Get("NH_TipCurveProfile"));
+        _toolTip.SetToolTip(_btnFanAuto, Loc.Get("NH_TipFanAuto"));
+        _toolTip.SetToolTip(_btnFanMax, Loc.Get("NH_TipFanMax"));
+        _toolTip.SetToolTip(_btnFanCustom, Loc.Get("NH_TipFanCustom"));
+        _toolTip.SetToolTip(_btnCoolBoost, Loc.Get("Loc_CoolBoostTip"));
+        _toolTip.SetToolTip(_cpuCanvas, Loc.Get("Loc_FanCurveTip"));
+        _toolTip.SetToolTip(_gpuCanvas, Loc.Get("Loc_FanCurveTip"));
 
         UpdateGpuSliderLabels();
     }
@@ -1478,6 +1591,7 @@ public sealed class FansPowerForm : NForm
         if (_pnlGpu != null) _pnlGpu.BackColor = p.Surface;
         if (_pnlPawn != null) _pnlPawn.BackColor = p.Surface;
         if (_vertDivider != null) _vertDivider.BackColor = p.Divider;
+        if (_lblFansLockedHint != null) _lblFansLockedHint.ForeColor = p.Warning;
         if (_lblCpuExtTelemetry != null)
         {
             _lblCpuExtTelemetry.BackColor = p.Card;
@@ -1519,6 +1633,13 @@ public sealed class FansPowerForm : NForm
         try
         {
             var profile = _engine.CurrentProfile;
+            UpdateCpuContextHeader();
+            if (!_profileItems.Contains(_editingProfile))
+                _editingProfile = _profileItems[0];
+            int profIdx = Array.IndexOf(_profileItems, _editingProfile);
+            if (profIdx >= 0 && _cmbCurveProfile.SelectedIndex != profIdx)
+                _cmbCurveProfile.SelectedIndex = profIdx;
+
             if (_engine.IsAmdCpu)
             {
                 var smu = AmdRyzenSmuManager.LoadFor(profile, !_engine.IsAcPower);
@@ -1566,13 +1687,36 @@ public sealed class FansPowerForm : NForm
             var ramp = SettingsManager.Get(NHelperEngine.FanRampPresetKey, "Balanced");
             _cmbFanRamp.SelectedIndex = ramp switch { "Off" => 0, "Gentle" => 1, "Fast" => 3, _ => 2 };
 
-            _btnFanAuto.Active = _engine.CurrentFanMode == AppFanMode.Auto;
-            _btnFanMax.Active = _engine.CurrentFanMode == AppFanMode.Max;
-            _btnFanCustom.Active = _engine.CurrentFanMode == AppFanMode.Custom;
+            _btnCoolBoost.Visible = _engine.CoolBoostSupported;
+            _btnCoolBoost.Active = _engine.CoolBoostSupported && _engine.CoolBoostEnabled;
 
-            bool editable = _engine.CurrentFanMode == AppFanMode.Custom || _engine.IsPreviewMode;
-            _cpuCanvas.Interactive = editable;
-            _gpuCanvas.Interactive = editable;
+            bool fansLocked = _engine.IsFanModeLocked;
+            _lblFansLockedHint.Visible = fansLocked;
+            _lblFansLockedHint.ForeColor = NTheme.Current.Warning;
+            UpdateRightFanLayout(fansLocked);
+
+            if (fansLocked)
+            {
+                _btnFanAuto.Active = true;
+                _btnFanMax.Active = false;
+                _btnFanCustom.Active = false;
+                _btnFanMax.Enabled = false;
+                _btnFanCustom.Enabled = false;
+                _cpuCanvas.Interactive = false;
+                _gpuCanvas.Interactive = false;
+            }
+            else
+            {
+                _btnFanMax.Enabled = true;
+                _btnFanCustom.Enabled = true;
+                _btnFanAuto.Active = _engine.CurrentFanMode == AppFanMode.Auto;
+                _btnFanMax.Active = _engine.CurrentFanMode == AppFanMode.Max;
+                _btnFanCustom.Active = _engine.CurrentFanMode == AppFanMode.Custom;
+
+                bool editable = _engine.CurrentFanMode == AppFanMode.Custom || _engine.IsPreviewMode;
+                _cpuCanvas.Interactive = editable;
+                _gpuCanvas.Interactive = editable;
+            }
 
             LoadCurvesFor(_editingProfile);
             UpdateTelemetry(_engine.Telemetry);
@@ -1598,9 +1742,10 @@ public sealed class FansPowerForm : NForm
             int maxPl2 = _engine.Telemetry.IntelAskPl2W ?? 115;
             int curPl1 = _engine.Telemetry.IntelPl1W ?? 45;
             int curPl2 = _engine.Telemetry.IntelPl2W ?? 80;
+            string modeName = LocalizedModeName(profile);
             string hint = Loc.IsRussian
-                ? $"Потолок прошивки для {profile}: PL1 {maxPl1}W / PL2 {maxPl2}W (безопасное снижение)."
-                : $"Firmware ceiling for {profile}: PL1 {maxPl1}W / PL2 {maxPl2}W (lower-only safe cap).";
+                ? $"Потолок прошивки для {modeName}: PL1 {maxPl1}W / PL2 {maxPl2}W (безопасное снижение)."
+                : $"Firmware ceiling for {modeName}: PL1 {maxPl1}W / PL2 {maxPl2}W (lower-only safe cap).";
             ApplyIntelCapUi(maxPl1, maxPl2, curPl1, curPl2, writable: true, hint);
             return;
         }
@@ -1724,7 +1869,7 @@ public sealed class FansPowerForm : NForm
 
         if (!_engine.HasNvidiaGpu)
         {
-            _lblGpuLiveCard.Text = $"{_engine.IgpuName} · Integrated Graphics";
+            _lblGpuLiveCard.Text = $"{_engine.IgpuName} · {Loc.Get("NH_GpuIntegrated")}";
         }
         else
         {
@@ -1733,7 +1878,7 @@ public sealed class FansPowerForm : NForm
                 : $"{_engine.GpuName} · {t.GpuTempC}°C · {t.GpuClockMhz ?? 0} MHz · {t.GpuWatts?.ToString("0") ?? "--"}W";
         }
 
-        string backend = _engine.IsAmdCpu ? "SMU + MSR" : _engine.IsIntelCpu ? "MSR + MCHBAR" : "Driver";
+        string backend = _engine.IsAmdCpu ? "SMU + MSR" : _engine.IsIntelCpu ? "MSR + MCHBAR" : Loc.Get("NH_PawnBackendDriver");
         _lblPawnStatus.Text = t.PawnState switch
         {
             PawnIoDriverState.Running => $"● {Loc.Get("NH_StatusPawnOk")} ({_engine.CpuName} · {backend})",
@@ -1803,6 +1948,7 @@ public sealed class FansPowerForm : NForm
             _engine.StateChanged -= OnStateChanged;
             AppEvents.AppearanceChanged -= OnAppearanceOrLangChanged;
             AppEvents.LanguageChanged -= OnAppearanceOrLangChanged;
+            _toolTip.Dispose();
         }
         base.Dispose(disposing);
     }

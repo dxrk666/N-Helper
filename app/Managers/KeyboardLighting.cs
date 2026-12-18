@@ -25,10 +25,10 @@ internal static class KeyboardLighting
     /// </summary>
     public static bool EffectsWritable => AcerKeyboard.IsAvailable() || WmiKeyboard.EffectWritable;
 
-    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, int brightness) =>
+    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, int brightness, bool force = false) =>
         AcerKeyboard.IsAvailable()
             ? AcerKeyboard.SetZoneColors(colors, brightness)
-            : WmiKeyboard.SetZoneColors(colors, brightness);
+            : WmiKeyboard.SetZoneColors(colors, brightness, force);
 
     public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, IReadOnlyList<int> brightness) =>
         AcerKeyboard.IsAvailable()
@@ -40,8 +40,9 @@ internal static class KeyboardLighting
         AcerKeyboard.IsAvailable() || WmiKeyboard.SupportsEffect(effect);
 
     public static bool SetEffect(
-        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color) =>
+        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color,
+        bool force = false) =>
         AcerKeyboard.IsAvailable()
             ? AcerKeyboard.SetEffect(effect, brightness, speed, leftwards, color)
-            : WmiKeyboard.SetEffect(effect, brightness, speed, leftwards, color);
+            : WmiKeyboard.SetEffect(effect, brightness, speed, leftwards, color, force);
 }

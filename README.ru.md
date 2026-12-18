@@ -130,7 +130,7 @@ N-Helper определяет реальные интерфейсы ноутбу
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Прогон всех юнит-тестов (333 теста)
+# Прогон всех юнит-тестов (471 тест)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Сборка лёгкого single-file exe (~2.2 МБ)

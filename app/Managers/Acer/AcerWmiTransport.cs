@@ -209,7 +209,7 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
 
                 using var inParams = instance.GetMethodParameters(methodName);
                 var parameter = SingleInput(inParams);
-                if (parameter == null || !parameter.IsArray) return false;
+                if (inParams is null || parameter == null || !parameter.IsArray) return false;
 
                 inParams[parameter.Name] = input;
                 using var outParams = instance.InvokeMethod(methodName, inParams, null);
@@ -240,7 +240,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                     SetSingleInput(inParams, 1);
 
                 using var outParams = instance.InvokeMethod(methodName, inParams, null);
-                return ReadOutParamValue(outParams, "gmOutput", "outValue") as byte[];
+                if (outParams is null) return null;
+
+                return SelectByteArrayOutput(
+                    outParams.Properties.Cast<PropertyData>().Select(p => (p.Name, (object?)p.Value)));
             }
             catch (Exception ex)
             {
@@ -635,14 +638,42 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
         return null;
     }
 
+    /// <summary>
+    /// Picks the byte array output from a WMI call, preferring <c>gmOutput</c>, then <c>outValue</c>,
+    /// and finally the first non-<c>ReturnValue</c> <c>byte[]</c> property for OEM variants.
+    /// </summary>
+    internal static byte[]? SelectByteArrayOutput(IEnumerable<(string Name, object? Value)> properties)
+    {
+        ArgumentNullException.ThrowIfNull(properties);
+
+        byte[]? outValue = null;
+        byte[]? fallback = null;
+
+        foreach (var (name, value) in properties)
+        {
+            if (value is not byte[] bytes)
+                continue;
+
+            if (string.Equals(name, "gmOutput", StringComparison.OrdinalIgnoreCase))
+                return bytes;
+
+            if (string.Equals(name, "outValue", StringComparison.OrdinalIgnoreCase))
+                outValue ??= bytes;
+            else if (!string.Equals(name, "ReturnValue", StringComparison.OrdinalIgnoreCase))
+                fallback ??= bytes;
+        }
+
+        return outValue ?? fallback;
+    }
+
     /// <summary>The method's one input parameter, skipping the return value.</summary>
-    private static PropertyData? SingleInput(ManagementBaseObject inParams) =>
-        inParams.Properties.Cast<PropertyData>().FirstOrDefault(p => p.Name != "ReturnValue");
+    private static PropertyData? SingleInput(ManagementBaseObject? inParams) =>
+        inParams?.Properties.Cast<PropertyData>().FirstOrDefault(p => p.Name != "ReturnValue");
 
     /// <summary>Sets that parameter with the width the firmware declared, not as a string.</summary>
-    private static void SetSingleInput(ManagementBaseObject inParams, ulong value)
+    private static void SetSingleInput(ManagementBaseObject? inParams, ulong value)
     {
-        if (SingleInput(inParams) is not { } parameter) return;
+        if (inParams is null || SingleInput(inParams) is not { } parameter) return;
 
         inParams[parameter.Name] = parameter.Type switch
         {

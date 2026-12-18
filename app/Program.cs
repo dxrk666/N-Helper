@@ -55,7 +55,7 @@ internal static class Program
             return;
         }
 
-        // 3. Offscreen visual UI screenshot capture (--capture <target> <output.png> [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu])
+        // 3. Offscreen visual UI screenshot capture (--capture <target> <output.png> [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu] [services])
         int capIdx = Array.FindIndex(args, a => string.Equals(a, "--capture", StringComparison.OrdinalIgnoreCase));
         if (capIdx >= 0 && capIdx + 2 < args.Length)
         {
@@ -63,7 +63,8 @@ internal static class Program
             string? lang = capIdx + 4 < args.Length ? args[capIdx + 4] : null;
             string? accent = capIdx + 5 < args.Length ? args[capIdx + 5] : null;
             string? profile = capIdx + 6 < args.Length ? args[capIdx + 6] : null;
-            Environment.ExitCode = UiCapture.Run(args[capIdx + 1], args[capIdx + 2], theme, lang, accent, profile);
+            string? services = capIdx + 7 < args.Length ? args[capIdx + 7] : null;
+            Environment.ExitCode = UiCapture.Run(args[capIdx + 1], args[capIdx + 2], theme, lang, accent, profile, services);
             return;
         }
 

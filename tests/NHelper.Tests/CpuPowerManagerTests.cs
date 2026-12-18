@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using NHelper.Engine;
 using NHelper.Enums;
+using NHelper.Localization;
 using NHelper.Managers;
 using NHelper.Ui;
 using NHelper.Ui.Controls;
@@ -472,174 +473,198 @@ public class CpuPowerManagerTests
     [Fact]
     public void FansPowerForm_SyncsDropdownsFromRealOsSnapshots_HandlesNonPresetsAndAcDcSwitch()
     {
-        RunOnStaAsync(async () =>
+        Loc.SetCaptureOverride(Loc.English);
+        try
         {
-            var backend = new FakePowerSchemeBackend();
-            backend.SetValue(CpuPowerManager.EppSettingGuid, ac: 0, dc: 60);
-            backend.SetValue(CpuPowerManager.BoostSettingGuid, ac: 2, dc: 3);
+            RunOnStaAsync(async () =>
+            {
+                var backend = new FakePowerSchemeBackend();
+                backend.SetValue(CpuPowerManager.EppSettingGuid, ac: 0, dc: 60);
+                backend.SetValue(CpuPowerManager.BoostSettingGuid, ac: 2, dc: 3);
 
-            using var scope = CpuPowerManager.UseBackendForTests(backend);
-            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
-            var actions = new FansPowerForm.CpuPowerActions(
-                GetEppSnapshot: CpuPowerManager.GetEppSnapshot,
-                GetBoostModeSnapshot: CpuPowerManager.GetBoostModeSnapshot,
-                ApplyEppAsync: CpuPowerManager.ApplyEppAsync,
-                ApplyBoostModeAsync: CpuPowerManager.ApplyBoostModeAsync,
-                ApplyAmdSmuAsync: (_, _, l, _) => Task.FromResult(new AmdSmuApplyResult(true, "SMU OK", l)),
-                ApplyIntelCapAsync: (_, _, _) => Task.FromResult(new CpuPowerCap.Result(true, "PL OK")),
-                SkipPreviewPowerShortCircuit: true);
+                using var scope = CpuPowerManager.UseBackendForTests(backend);
+                using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+                var actions = new FansPowerForm.CpuPowerActions(
+                    GetEppSnapshot: CpuPowerManager.GetEppSnapshot,
+                    GetBoostModeSnapshot: CpuPowerManager.GetBoostModeSnapshot,
+                    ApplyEppAsync: CpuPowerManager.ApplyEppAsync,
+                    ApplyBoostModeAsync: CpuPowerManager.ApplyBoostModeAsync,
+                    ApplyAmdSmuAsync: (_, _, l, _) => Task.FromResult(new AmdSmuApplyResult(true, "SMU OK", l)),
+                    ApplyIntelCapAsync: (_, _, _) => Task.FromResult(new CpuPowerCap.Result(true, "PL OK")),
+                    SkipPreviewPowerShortCircuit: true);
 
-            using var form = new FansPowerForm(engine, actions);
-            await form.RefreshWindowsPowerStateAsync();
+                using var form = new FansPowerForm(engine, actions);
+                await form.RefreshWindowsPowerStateAsync();
 
-            var cmbEpp = GetPrivateField<NComboBox>(form, "_cmbEpp");
-            var cmbBoost = GetPrivateField<NComboBox>(form, "_cmbBoost");
+                var cmbEpp = GetPrivateField<NComboBox>(form, "_cmbEpp");
+                var cmbBoost = GetPrivateField<NComboBox>(form, "_cmbBoost");
 
-            // AC power: EPP=0% preset, Boost=2 (Aggressive) preset — NOT hardcoded 50%/4!
-            Assert.Equal(0, form.GetSelectedEppPercent());
-            Assert.Equal(2, form.GetSelectedBoostMode());
-            Assert.Equal(4, cmbEpp.Items.Count);
-            Assert.Equal(4, cmbBoost.Items.Count);
+                // AC power: EPP=0% preset, Boost=2 (Aggressive) preset — NOT hardcoded 50%/4!
+                Assert.Equal(0, form.GetSelectedEppPercent());
+                Assert.Equal(2, form.GetSelectedBoostMode());
+                Assert.Equal(4, cmbEpp.Items.Count);
+                Assert.Equal(4, cmbBoost.Items.Count);
 
-            // Switch to DC power (non-preset EPP=60% and Boost=3 "Efficient Enabled (3)")
-            SetPrivateProperty(engine, nameof(NHelperEngine.IsAcPower), false);
-            await form.RefreshWindowsPowerStateAsync();
+                // Switch to DC power (non-preset EPP=60% and Boost=3 "Efficient Enabled (3)")
+                SetPrivateProperty(engine, nameof(NHelperEngine.IsAcPower), false);
+                await form.RefreshWindowsPowerStateAsync();
 
-            Assert.Equal(60, form.GetSelectedEppPercent());
-            Assert.Equal(3, form.GetSelectedBoostMode());
-            Assert.Equal(5, cmbEpp.Items.Count);
-            Assert.Equal(5, cmbBoost.Items.Count);
-            Assert.Contains("60%", cmbEpp.SelectedItem?.ToString() ?? string.Empty);
-            Assert.Equal("Efficient Enabled (3)", cmbBoost.SelectedItem?.ToString());
+                Assert.Equal(60, form.GetSelectedEppPercent());
+                Assert.Equal(3, form.GetSelectedBoostMode());
+                Assert.Equal(5, cmbEpp.Items.Count);
+                Assert.Equal(5, cmbBoost.Items.Count);
+                Assert.Contains("60%", cmbEpp.SelectedItem?.ToString() ?? string.Empty);
+                Assert.Equal("Efficient Enabled (3)", cmbBoost.SelectedItem?.ToString());
 
-            // Switching dropdowns alone must NEVER fire-and-forget write to Windows power scheme
-            cmbEpp.SelectedIndex = 0;
-            cmbBoost.SelectedIndex = 0;
-            Assert.Empty(backend.WriteCalls);
+                // Switching dropdowns alone must NEVER fire-and-forget write to Windows power scheme
+                cmbEpp.SelectedIndex = 0;
+                cmbBoost.SelectedIndex = 0;
+                Assert.Empty(backend.WriteCalls);
 
-            // Subsequent reload back to AC presets cleanly removes stale dynamic items
-            SetPrivateProperty(engine, nameof(NHelperEngine.IsAcPower), true);
-            await form.RefreshWindowsPowerStateAsync();
+                // Subsequent reload back to AC presets cleanly removes stale dynamic items
+                SetPrivateProperty(engine, nameof(NHelperEngine.IsAcPower), true);
+                await form.RefreshWindowsPowerStateAsync();
 
-            Assert.Equal(0, form.GetSelectedEppPercent());
-            Assert.Equal(2, form.GetSelectedBoostMode());
-            Assert.Equal(4, cmbEpp.Items.Count);
-            Assert.Equal(4, cmbBoost.Items.Count);
-        });
+                Assert.Equal(0, form.GetSelectedEppPercent());
+                Assert.Equal(2, form.GetSelectedBoostMode());
+                Assert.Equal(4, cmbEpp.Items.Count);
+                Assert.Equal(4, cmbBoost.Items.Count);
+            });
+        }
+        finally
+        {
+            Loc.SetCaptureOverride(null);
+        }
     }
 
     [Fact]
     public void FansPowerForm_ApplyCpu_WritesEppAndBoostAndReReads_EvenWhenIntelMsrLocked()
     {
-        RunOnStaAsync(async () =>
+        Loc.SetCaptureOverride(Loc.English);
+        try
         {
-            var backend = new FakePowerSchemeBackend { WriteSecondaryError = 0 };
-            backend.SetValue(CpuPowerManager.EppSettingGuid, ac: 80, dc: 80);
-            backend.SetValue(CpuPowerManager.Epp1SettingGuid, ac: 80, dc: 80);
-            backend.SetValue(CpuPowerManager.BoostSettingGuid, ac: 0, dc: 0);
-            backend.SetValue(CpuPowerManager.Boost1SettingGuid, ac: 0, dc: 0);
+            RunOnStaAsync(async () =>
+            {
+                var backend = new FakePowerSchemeBackend { WriteSecondaryError = 0 };
+                backend.SetValue(CpuPowerManager.EppSettingGuid, ac: 80, dc: 80);
+                backend.SetValue(CpuPowerManager.Epp1SettingGuid, ac: 80, dc: 80);
+                backend.SetValue(CpuPowerManager.BoostSettingGuid, ac: 0, dc: 0);
+                backend.SetValue(CpuPowerManager.Boost1SettingGuid, ac: 0, dc: 0);
 
-            int intelApplyCalls = 0;
-            using var scope = CpuPowerManager.UseBackendForTests(backend);
-            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.IntelNitroRgbRed);
-            var actions = new FansPowerForm.CpuPowerActions(
-                GetEppSnapshot: CpuPowerManager.GetEppSnapshot,
-                GetBoostModeSnapshot: CpuPowerManager.GetBoostModeSnapshot,
-                ApplyEppAsync: CpuPowerManager.ApplyEppAsync,
-                ApplyBoostModeAsync: CpuPowerManager.ApplyBoostModeAsync,
-                ApplyAmdSmuAsync: (_, _, l, _) => Task.FromResult(new AmdSmuApplyResult(true, "OK", l)),
-                ApplyIntelCapAsync: (_, _, _) =>
-                {
-                    intelApplyCalls++;
-                    return Task.FromResult(new CpuPowerCap.Result(true, "PL OK"));
-                },
-                SkipPreviewPowerShortCircuit: true);
+                int intelApplyCalls = 0;
+                using var scope = CpuPowerManager.UseBackendForTests(backend);
+                using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.IntelNitroRgbRed);
+                var actions = new FansPowerForm.CpuPowerActions(
+                    GetEppSnapshot: CpuPowerManager.GetEppSnapshot,
+                    GetBoostModeSnapshot: CpuPowerManager.GetBoostModeSnapshot,
+                    ApplyEppAsync: CpuPowerManager.ApplyEppAsync,
+                    ApplyBoostModeAsync: CpuPowerManager.ApplyBoostModeAsync,
+                    ApplyAmdSmuAsync: (_, _, l, _) => Task.FromResult(new AmdSmuApplyResult(true, "OK", l)),
+                    ApplyIntelCapAsync: (_, _, _) =>
+                    {
+                        intelApplyCalls++;
+                        return Task.FromResult(new CpuPowerCap.Result(true, "PL OK"));
+                    },
+                    SkipPreviewPowerShortCircuit: true);
 
-            using var form = new FansPowerForm(engine, actions);
-            await form.RefreshWindowsPowerStateAsync();
+                using var form = new FansPowerForm(engine, actions);
+                await form.RefreshWindowsPowerStateAsync();
 
-            // Simulate Intel MSR locked / PawnIO unavailable
-            form.ApplyIntelCapUi(65, 115, 45, 80, writable: false, "MSR 0x610 locked");
+                // Simulate Intel MSR locked / PawnIO unavailable
+                form.ApplyIntelCapUi(65, 115, 45, 80, writable: false, "MSR 0x610 locked");
 
-            var sldPl1 = GetPrivateField<NSlider>(form, "_sldPl1");
-            var sldPl2 = GetPrivateField<NSlider>(form, "_sldPl2");
-            var btnReset = GetPrivateField<NTileButton>(form, "_btnResetCpu");
-            var btnApply = GetPrivateField<NTileButton>(form, "_btnApplyCpu");
-            var cmbEpp = GetPrivateField<NComboBox>(form, "_cmbEpp");
-            var cmbBoost = GetPrivateField<NComboBox>(form, "_cmbBoost");
-            var lblFeedback = GetPrivateField<Label>(form, "_lblCpuFeedback");
+                var sldPl1 = GetPrivateField<NSlider>(form, "_sldPl1");
+                var sldPl2 = GetPrivateField<NSlider>(form, "_sldPl2");
+                var btnReset = GetPrivateField<NTileButton>(form, "_btnResetCpu");
+                var btnApply = GetPrivateField<NTileButton>(form, "_btnApplyCpu");
+                var cmbEpp = GetPrivateField<NComboBox>(form, "_cmbEpp");
+                var cmbBoost = GetPrivateField<NComboBox>(form, "_cmbBoost");
+                var lblFeedback = GetPrivateField<Label>(form, "_lblCpuFeedback");
 
-            Assert.False(sldPl1.Enabled);
-            Assert.False(sldPl2.Enabled);
-            Assert.False(btnReset.Enabled);
-            Assert.True(btnApply.Enabled);
+                Assert.False(sldPl1.Enabled);
+                Assert.False(sldPl2.Enabled);
+                Assert.False(btnReset.Enabled);
+                Assert.True(btnApply.Enabled);
 
-            // User picks EPP=0% and Boost=Aggressive (2) and clicks Apply
-            cmbEpp.SelectedIndex = 0;   // 0%
-            cmbBoost.SelectedIndex = 2; // 2 (Aggressive)
-            int readsBeforeApply = backend.ReadCallCount;
+                // User picks EPP=0% and Boost=Aggressive (2) and clicks Apply
+                cmbEpp.SelectedIndex = 0;   // 0%
+                cmbBoost.SelectedIndex = 2; // 2 (Aggressive)
+                int readsBeforeApply = backend.ReadCallCount;
 
-            await form.ApplyCpuSettingsAsync();
+                await form.ApplyCpuSettingsAsync();
 
-            Assert.Equal(0, intelApplyCalls);
-            Assert.Equal(0u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
-            Assert.Equal(0u, backend.Values[(CpuPowerManager.EppSettingGuid, false)]);
-            Assert.Equal(2u, backend.Values[(CpuPowerManager.BoostSettingGuid, true)]);
-            Assert.Equal(2u, backend.Values[(CpuPowerManager.BoostSettingGuid, false)]);
-            Assert.True(backend.ReadCallCount > readsBeforeApply, "Expected immediate OS read-back after Apply.");
-            Assert.Equal(0, form.GetSelectedEppPercent());
-            Assert.Equal(2, form.GetSelectedBoostMode());
-            Assert.True(btnApply.Enabled);
-            Assert.Equal(NTheme.Current.Success, lblFeedback.ForeColor);
-            Assert.Contains("EPP 0%", lblFeedback.Text);
-            Assert.Contains("Aggressive (2)", lblFeedback.Text);
-        });
+                Assert.Equal(0, intelApplyCalls);
+                Assert.Equal(0u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
+                Assert.Equal(0u, backend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+                Assert.Equal(2u, backend.Values[(CpuPowerManager.BoostSettingGuid, true)]);
+                Assert.Equal(2u, backend.Values[(CpuPowerManager.BoostSettingGuid, false)]);
+                Assert.True(backend.ReadCallCount > readsBeforeApply, "Expected immediate OS read-back after Apply.");
+                Assert.Equal(0, form.GetSelectedEppPercent());
+                Assert.Equal(2, form.GetSelectedBoostMode());
+                Assert.True(btnApply.Enabled);
+                Assert.Equal(NTheme.Current.Success, lblFeedback.ForeColor);
+                Assert.Contains("EPP 0%", lblFeedback.Text);
+                Assert.Contains("Aggressive (2)", lblFeedback.Text);
+            });
+        }
+        finally
+        {
+            Loc.SetCaptureOverride(null);
+        }
     }
 
     [Fact]
     public void FansPowerForm_ApplyCpu_WritesEppAndBoostEvenWhenAmdSmuFails_AndShowsWarning()
     {
-        RunOnStaAsync(async () =>
+        Loc.SetCaptureOverride(Loc.English);
+        try
         {
-            var backend = new FakePowerSchemeBackend { WriteSecondaryError = 2 };
-            backend.SetValue(CpuPowerManager.EppSettingGuid, ac: 50, dc: 50);
-            backend.SetValue(CpuPowerManager.BoostSettingGuid, ac: 4, dc: 4);
+            RunOnStaAsync(async () =>
+            {
+                var backend = new FakePowerSchemeBackend { WriteSecondaryError = 2 };
+                backend.SetValue(CpuPowerManager.EppSettingGuid, ac: 50, dc: 50);
+                backend.SetValue(CpuPowerManager.BoostSettingGuid, ac: 4, dc: 4);
 
-            using var scope = CpuPowerManager.UseBackendForTests(backend);
-            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
-            var actions = new FansPowerForm.CpuPowerActions(
-                GetEppSnapshot: CpuPowerManager.GetEppSnapshot,
-                GetBoostModeSnapshot: CpuPowerManager.GetBoostModeSnapshot,
-                ApplyEppAsync: CpuPowerManager.ApplyEppAsync,
-                ApplyBoostModeAsync: CpuPowerManager.ApplyBoostModeAsync,
-                ApplyAmdSmuAsync: (_, _, l, _) => Task.FromResult(new AmdSmuApplyResult(false, "PawnIO paused", l)),
-                ApplyIntelCapAsync: (_, _, _) => Task.FromResult(new CpuPowerCap.Result(true, "PL OK")),
-                SkipPreviewPowerShortCircuit: true);
+                using var scope = CpuPowerManager.UseBackendForTests(backend);
+                using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+                var actions = new FansPowerForm.CpuPowerActions(
+                    GetEppSnapshot: CpuPowerManager.GetEppSnapshot,
+                    GetBoostModeSnapshot: CpuPowerManager.GetBoostModeSnapshot,
+                    ApplyEppAsync: CpuPowerManager.ApplyEppAsync,
+                    ApplyBoostModeAsync: CpuPowerManager.ApplyBoostModeAsync,
+                    ApplyAmdSmuAsync: (_, _, l, _) => Task.FromResult(new AmdSmuApplyResult(false, "PawnIO paused", l)),
+                    ApplyIntelCapAsync: (_, _, _) => Task.FromResult(new CpuPowerCap.Result(true, "PL OK")),
+                    SkipPreviewPowerShortCircuit: true);
 
-            using var form = new FansPowerForm(engine, actions);
-            await form.RefreshWindowsPowerStateAsync();
+                using var form = new FansPowerForm(engine, actions);
+                await form.RefreshWindowsPowerStateAsync();
 
-            var cmbEpp = GetPrivateField<NComboBox>(form, "_cmbEpp");
-            var cmbBoost = GetPrivateField<NComboBox>(form, "_cmbBoost");
-            var lblFeedback = GetPrivateField<Label>(form, "_lblCpuFeedback");
+                var cmbEpp = GetPrivateField<NComboBox>(form, "_cmbEpp");
+                var cmbBoost = GetPrivateField<NComboBox>(form, "_cmbBoost");
+                var lblFeedback = GetPrivateField<Label>(form, "_lblCpuFeedback");
 
-            cmbEpp.SelectedIndex = 1;   // 33%
-            cmbBoost.SelectedIndex = 0; // 0 (Disabled)
+                cmbEpp.SelectedIndex = 1;   // 33%
+                cmbBoost.SelectedIndex = 0; // 0 (Disabled)
 
-            await form.ApplyCpuSettingsAsync();
+                await form.ApplyCpuSettingsAsync();
 
-            // EPP + Boost were STILL applied despite SMU failure
-            Assert.Equal(33u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
-            Assert.Equal(33u, backend.Values[(CpuPowerManager.EppSettingGuid, false)]);
-            Assert.Equal(0u, backend.Values[(CpuPowerManager.BoostSettingGuid, true)]);
-            Assert.Equal(0u, backend.Values[(CpuPowerManager.BoostSettingGuid, false)]);
-            Assert.Equal(33, form.GetSelectedEppPercent());
-            Assert.Equal(0, form.GetSelectedBoostMode());
-            Assert.Equal(NTheme.Current.Warning, lblFeedback.ForeColor);
-            Assert.Contains("PawnIO paused", lblFeedback.Text);
-            Assert.Contains("EPP 33%", lblFeedback.Text);
-            Assert.Contains("Disabled (0)", lblFeedback.Text);
-        });
+                // EPP + Boost were STILL applied despite SMU failure
+                Assert.Equal(33u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
+                Assert.Equal(33u, backend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+                Assert.Equal(0u, backend.Values[(CpuPowerManager.BoostSettingGuid, true)]);
+                Assert.Equal(0u, backend.Values[(CpuPowerManager.BoostSettingGuid, false)]);
+                Assert.Equal(33, form.GetSelectedEppPercent());
+                Assert.Equal(0, form.GetSelectedBoostMode());
+                Assert.Equal(NTheme.Current.Warning, lblFeedback.ForeColor);
+                Assert.Contains("PawnIO paused", lblFeedback.Text);
+                Assert.Contains("EPP 33%", lblFeedback.Text);
+                Assert.Contains("Disabled (0)", lblFeedback.Text);
+            });
+        }
+        finally
+        {
+            Loc.SetCaptureOverride(null);
+        }
     }
 
     [Fact]

@@ -40,6 +40,7 @@ internal static class PawnIo
     private static bool _pmTableBackoffLogged;
     private static int _pmTableConsecutiveFailures;
     private static bool _pmTableSuccessLogged;
+    private static int? _lastOpenFailureStatus;
     private static Mutex? _pciMutex;
     private static int _pciMutexInitAttempted;
 
@@ -120,6 +121,7 @@ internal static class PawnIo
             _pmTableBackoffLogged = false;
             _pmTableConsecutiveFailures = 0;
             _pmTableSuccessLogged = false;
+            _lastOpenFailureStatus = null;
         }
     }
 
@@ -502,6 +504,38 @@ internal static class PawnIo
         return _cpuVendor;
     }
 
+    internal static (bool ShouldLogFailure, bool ShouldLogRecovery) RecordOpenAttemptOutcomeLocked(int status, bool opened)
+    {
+        if (!opened)
+        {
+            if (_lastOpenFailureStatus != status)
+            {
+                _lastOpenFailureStatus = status;
+                return (true, false);
+            }
+
+            return (false, false);
+        }
+
+        if (_lastOpenFailureStatus.HasValue)
+        {
+            _lastOpenFailureStatus = null;
+            return (false, true);
+        }
+
+        return (false, false);
+    }
+
+    internal static (bool ShouldLogFailure, bool ShouldLogRecovery) RecordOpenOutcomeForTest(int status, bool opened)
+    {
+        lock (Gate) return RecordOpenAttemptOutcomeLocked(status, opened);
+    }
+
+    internal static int? LastOpenFailureStatusForTest
+    {
+        get { lock (Gate) return _lastOpenFailureStatus; }
+    }
+
     private static SafeFileHandle? OpenDevice()
     {
         var name = Native.InitUnicode(DevicePath);
@@ -518,9 +552,15 @@ internal static class PawnIo
             var status = Native.NtOpenFile(out var rawHandle, access, ref attributes, out _, share, 0);
             if (status < 0 || rawHandle == IntPtr.Zero)
             {
-                Logger.Info($"PawnIO: NtOpenFile returned 0x{status:X8}.");
+                var (logFailure, _) = RecordOpenAttemptOutcomeLocked(status, opened: false);
+                if (logFailure)
+                    Logger.Info($"PawnIO: NtOpenFile returned 0x{status:X8}.");
                 return null;
             }
+
+            var (_, logRecovery) = RecordOpenAttemptOutcomeLocked(status, opened: true);
+            if (logRecovery)
+                Logger.Info(@"PawnIO: \Device\PawnIO opened after previous failure.");
 
             return new SafeFileHandle(rawHandle, ownsHandle: true);
         }

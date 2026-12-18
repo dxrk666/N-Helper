@@ -62,13 +62,17 @@ public class AmdRyzenSmuTests
     [Fact]
     public void Presets_AreAllValidAndWithinSafeEnvelope()
     {
-        Assert.Equal(4, AmdRyzenSmuManager.Presets.Count);
+        Assert.Equal(5, AmdRyzenSmuManager.Presets.Count);
         foreach (var preset in AmdRyzenSmuManager.Presets)
         {
             Assert.True(AmdRyzenSmuManager.TryGetPreset(preset.Key, out var resolved));
             var clamped = AmdRyzenSmuManager.NormalizeAndClamp(resolved);
             Assert.Equal(resolved, clamped);
         }
+
+        Assert.True(AmdRyzenSmuManager.TryGetPreset("Performance", out var perf));
+        Assert.Equal(new AmdSmuLimits(45, 50, 60, 90), perf);
+        Assert.Equal(perf, AmdRyzenSmuManager.NormalizeAndClamp(perf));
 
         Assert.False(AmdRyzenSmuManager.TryGetPreset("UnknownPreset", out _));
     }

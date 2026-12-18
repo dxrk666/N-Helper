@@ -41,10 +41,11 @@ public static class AmdRyzenSmuManager
 
     public static readonly IReadOnlyList<AmdSmuPreset> Presets = new AmdSmuPreset[]
     {
-        new("Cool",     new AmdSmuLimits(25, 30, 35, 78)),
-        new("Quiet",    new AmdSmuLimits(35, 42, 48, 85)),
-        new("Balanced", new AmdSmuLimits(45, 50, 58, 90)),
-        new("Max",      new AmdSmuLimits(54, 54, 65, 93))
+        new("Cool",        new AmdSmuLimits(25, 30, 35, 78)),
+        new("Quiet",       new AmdSmuLimits(35, 42, 48, 85)),
+        new("Balanced",    new AmdSmuLimits(45, 50, 58, 90)),
+        new("Performance", new AmdSmuLimits(45, 50, 60, 90)),
+        new("Max",         new AmdSmuLimits(54, 54, 65, 93))
     };
 
     // Mobile APU MP1 mailbox (Renoir / Cezanne / Rembrandt / Phoenix / Hawk Point).

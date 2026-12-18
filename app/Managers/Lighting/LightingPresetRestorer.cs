@@ -7,6 +7,14 @@ using NHelper.Managers;
 
 namespace NHelper.Managers.Lighting;
 
+internal readonly record struct SavedRgbPreset(
+    KeyboardEffect Effect,
+    KeyboardColor Color,
+    int Brightness,
+    int Speed,
+    int LidStep,
+    bool IsLegacyArea);
+
 /// <summary>
 /// Reads the active keyboard lighting preset parameters and restores the saved lighting state
 /// when software lighting sync stops or re-applies the preset.
@@ -16,13 +24,84 @@ internal static class LightingPresetRestorer
     private const int ZoneCount = AcerKeyboard.ZoneCount;
 
     /// <summary>
-    /// The static colours of the preset in use. Area Static gives each zone its own colour; Global,
-    /// an Area animation or anything else gives one colour for all four. Read live so a colour edit
-    /// while sync is on takes effect without stopping it.
+    /// Resolves the saved RGB preset in priority order: primary <c>KeyboardRgb*</c>, legacy Area,
+    /// then legacy Global. Returns <c>null</c> when no RGB preset has ever been persisted so
+    /// unconfigured keyboards remain untouched.
+    /// </summary>
+    internal static SavedRgbPreset? TryResolveSavedPreset(
+        Func<string[]>? getValueNames = null,
+        Func<string, string, string>? getString = null,
+        Func<string, int, int>? getInt = null)
+    {
+        var enumerate = getValueNames ?? SettingsManager.GetValueNames;
+        var readStr = getString ?? SettingsManager.Get;
+        var readInt = getInt ?? SettingsManager.Get;
+        var keys = new HashSet<string>(enumerate(), StringComparer.OrdinalIgnoreCase);
+
+        if (keys.Contains(NHelperEngine.RgbEffectKey) ||
+            keys.Contains(NHelperEngine.RgbColorKey) ||
+            keys.Contains(NHelperEngine.RgbBrightnessKey))
+        {
+            return new SavedRgbPreset(
+                AcerKeyboard.ParseEffect(readStr(NHelperEngine.RgbEffectKey, "Static")),
+                KeyboardColor.FromHex(readStr(NHelperEngine.RgbColorKey, "#FF6B00")),
+                Math.Clamp(readInt(NHelperEngine.RgbBrightnessKey, 100), 0, 100),
+                5,
+                3,
+                IsLegacyArea: false);
+        }
+
+        if (keys.Contains("KbLightingSource") &&
+            string.Equals(readStr("KbLightingSource", "Global"), "Area", StringComparison.OrdinalIgnoreCase) &&
+            (keys.Contains("KbStyle") || keys.Contains("KbBrightness") || keys.Contains("KbEffect") ||
+             keys.Contains("KbSpeed") || keys.Contains("KbZone1") || keys.Contains("KbZone2") ||
+             keys.Contains("KbZone3") || keys.Contains("KbZone4")))
+        {
+            var style = readStr("KbStyle", "Static");
+            var isDynamic = string.Equals(style, "Dynamic", StringComparison.OrdinalIgnoreCase);
+            var effect = isDynamic
+                ? AcerKeyboard.ParseEffect(readStr("KbEffect", "Breathing"))
+                : KeyboardEffect.Static;
+            var color = isDynamic
+                ? KeyboardColor.FromHex(readStr("KbZone1", readStr("KbGlobal_Color", "#B388FF")))
+                : KeyboardColor.FromHex(readStr("KbZone1", "#B388FF"));
+            var brightness = Math.Clamp(readInt("KbBrightness", 100), 0, 100);
+            var speed = Math.Clamp(readInt("KbSpeed", 4), AcerKeyboard.MinSpeed, AcerKeyboard.MaxSpeed);
+            var lidStep = Math.Clamp(readInt("KbLogo_Speed", 3), 1, 5);
+            return new SavedRgbPreset(effect, color, brightness, speed, lidStep, IsLegacyArea: true);
+        }
+
+        if (keys.Contains("KbGlobal_Effect") ||
+            keys.Contains("KbGlobal_Color") ||
+            keys.Contains("KbGlobal_Brightness") ||
+            keys.Contains("KbGlobal_Speed"))
+        {
+            var effect = AcerKeyboard.ParseEffect(readStr("KbGlobal_Effect", "Static"));
+            var color = KeyboardColor.FromHex(readStr("KbGlobal_Color", "#B388FF"));
+            var brightness = Math.Clamp(readInt("KbGlobal_Brightness", 100), 0, 100);
+            var step = Math.Clamp(readInt("KbGlobal_Speed", 3), 1, 5);
+            var speed = AcerKeyboard.MinSpeed + (step - 1) * 2;
+            return new SavedRgbPreset(effect, color, brightness, speed, step, IsLegacyArea: false);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The static colours of the preset in use. Reads primary <c>KeyboardRgbColor</c> first,
+    /// falling back to legacy Area Static zones or <c>KbGlobal_Color</c> when unset.
     /// </summary>
     internal static KeyboardColor[] BaseColors()
     {
         var colors = new KeyboardColor[ZoneCount];
+        var primaryColor = SettingsManager.Get(NHelperEngine.RgbColorKey, string.Empty);
+        if (!string.IsNullOrWhiteSpace(primaryColor))
+        {
+            var parsed = KeyboardColor.FromHex(primaryColor);
+            for (var i = 0; i < ZoneCount; i++) colors[i] = parsed;
+            return colors;
+        }
+
         var area = string.Equals(SettingsManager.Get("KbLightingSource", "Global"), "Area",
                        StringComparison.OrdinalIgnoreCase)
                    && string.Equals(SettingsManager.Get("KbStyle", "Static"), "Static",
@@ -56,9 +135,13 @@ internal static class LightingPresetRestorer
             (byte)(red / colors.Count), (byte)(green / colors.Count), (byte)(blue / colors.Count));
     }
 
-    /// <summary>The brightness cap of the preset in use: Area's slider or Global's.</summary>
+    /// <summary>The brightness cap of the preset in use: primary <c>KeyboardRgbBrightness</c> or legacy slider.</summary>
     internal static int BaseBrightness()
     {
+        var primary = SettingsManager.Get(NHelperEngine.RgbBrightnessKey, -1);
+        if (primary >= 0)
+            return Math.Clamp(primary, 0, 100);
+
         var area = string.Equals(SettingsManager.Get("KbLightingSource", "Global"), "Area",
             StringComparison.OrdinalIgnoreCase);
         return Math.Clamp(
@@ -71,9 +154,13 @@ internal static class LightingPresetRestorer
         string.Equals(SettingsManager.Get("KbStyle", "Static"), "Dynamic",
             StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>The effect sound sync should run: Global's effect, or Area Dynamic's.</summary>
+    /// <summary>The effect sound sync should run: primary <c>KeyboardRgbEffect</c>, or legacy Global / Area Dynamic.</summary>
     internal static KeyboardEffect BaseEffect()
     {
+        var primaryEffect = SettingsManager.Get(NHelperEngine.RgbEffectKey, string.Empty);
+        if (!string.IsNullOrWhiteSpace(primaryEffect))
+            return AcerKeyboard.ParseEffect(primaryEffect);
+
         if (AreaDynamic())
             return AcerKeyboard.ParseEffect(SettingsManager.Get("KbEffect", "Breathing"));
 
@@ -84,9 +171,16 @@ internal static class LightingPresetRestorer
             : AcerKeyboard.ParseEffect(SettingsManager.Get("KbGlobal_Effect", "Static"));
     }
 
-    /// <summary>The effect's speed byte; Global stores five steps, Area stores 1-9.</summary>
+    /// <summary>The effect's speed byte; primary uses 5, legacy Global uses five steps, Area uses 1-9.</summary>
     internal static int BaseSpeed()
     {
+        if (!string.IsNullOrWhiteSpace(SettingsManager.Get(NHelperEngine.RgbEffectKey, string.Empty)) ||
+            !string.IsNullOrWhiteSpace(SettingsManager.Get(NHelperEngine.RgbColorKey, string.Empty)) ||
+            SettingsManager.Get(NHelperEngine.RgbBrightnessKey, -1) >= 0)
+        {
+            return 5;
+        }
+
         if (AreaDynamic())
             return Math.Clamp(SettingsManager.Get("KbSpeed", 4),
                 AcerKeyboard.MinSpeed, AcerKeyboard.MaxSpeed);
@@ -112,11 +206,30 @@ internal static class LightingPresetRestorer
                 return;
             }
 
-            var source = SettingsManager.Get("KbLightingSource", "Global");
-            if (string.Equals(source, "Area", StringComparison.OrdinalIgnoreCase))
-                RestoreArea();
+            var preset = TryResolveSavedPreset();
+            if (preset is null)
+            {
+                Logger.Info("Lighting sync: no saved RGB preset configured; skipping restore.");
+                return;
+            }
+
+            if (preset.Value.IsLegacyArea)
+            {
+                RestoreArea(force: forceNudge);
+                return;
+            }
+
+            var p = preset.Value;
+            if (p.Effect == KeyboardEffect.Static || !KeyboardLighting.EffectsWritable)
+                KeyboardLighting.SetZoneColors(Enumerable.Repeat(p.Color, ZoneCount).ToArray(), p.Brightness, force: forceNudge);
             else
-                RestoreGlobal();
+                KeyboardLighting.SetEffect(p.Effect, p.Brightness, p.Speed, leftwards: false, p.Color, force: forceNudge);
+
+            if (KeyboardLighting.HasLidDevice &&
+                p.Effect is KeyboardEffect.Static or KeyboardEffect.Breathing or KeyboardEffect.Neon)
+            {
+                AcerKeyboard.SetEffect(p.Effect, p.Brightness, p.LidStep, leftwards: false, p.Color, AcerKeyboard.LidDevice);
+            }
         }
         catch (Exception ex)
         {
@@ -135,24 +248,7 @@ internal static class LightingPresetRestorer
             Logger.Warn("Lighting sync: could not restore the backlight level.");
     }
 
-    internal static void RestoreGlobal()
-    {
-        var effect = AcerKeyboard.ParseEffect(SettingsManager.Get("KbGlobal_Effect", "Static"));
-        var brightness = Math.Clamp(SettingsManager.Get("KbGlobal_Brightness", 100), 0, 100);
-        var color = KeyboardColor.FromHex(SettingsManager.Get("KbGlobal_Color", "#B388FF"));
-        var step = Math.Clamp(SettingsManager.Get("KbGlobal_Speed", 3), 1, 5);
-        var speed = AcerKeyboard.MinSpeed + (step - 1) * 2;
-
-        if (effect == KeyboardEffect.Static)
-            KeyboardLighting.SetZoneColors(Enumerable.Repeat(color, ZoneCount).ToArray(), brightness);
-        else
-            KeyboardLighting.SetEffect(effect, brightness, speed, leftwards: false, color);
-
-        if (effect is KeyboardEffect.Static or KeyboardEffect.Breathing or KeyboardEffect.Neon)
-            AcerKeyboard.SetEffect(effect, brightness, step, leftwards: false, color, AcerKeyboard.LidDevice);
-    }
-
-    internal static void RestoreArea()
+    internal static void RestoreArea(bool force = false)
     {
         var style = SettingsManager.Get("KbStyle", "Static");
         var brightness = Math.Clamp(SettingsManager.Get("KbBrightness", 100), 0, 100);
@@ -163,18 +259,19 @@ internal static class LightingPresetRestorer
             var speed = Math.Clamp(SettingsManager.Get("KbSpeed", 4), AcerKeyboard.MinSpeed, AcerKeyboard.MaxSpeed);
             var color = KeyboardColor.FromHex(
                 SettingsManager.Get("KbZone1", SettingsManager.Get("KbGlobal_Color", "#B388FF")));
-            KeyboardLighting.SetEffect(effect, brightness, speed, leftwards: false, color);
+            KeyboardLighting.SetEffect(effect, brightness, speed, leftwards: false, color, force: force);
         }
         else
         {
             var colors = Enumerable.Range(1, ZoneCount)
                 .Select(i => KeyboardColor.FromHex(SettingsManager.Get($"KbZone{i}", "#B388FF")))
                 .ToArray();
-            KeyboardLighting.SetZoneColors(colors, brightness);
+            KeyboardLighting.SetZoneColors(colors, brightness, force: force);
         }
 
         var logoEffect = AcerKeyboard.ParseEffect(SettingsManager.Get("KbLogo_Effect", "Static"));
-        if (logoEffect is KeyboardEffect.Static or KeyboardEffect.Breathing or KeyboardEffect.Neon)
+        if (KeyboardLighting.HasLidDevice &&
+            logoEffect is KeyboardEffect.Static or KeyboardEffect.Breathing or KeyboardEffect.Neon)
         {
             AcerKeyboard.SetEffect(
                 logoEffect,

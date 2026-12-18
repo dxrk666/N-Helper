@@ -132,7 +132,7 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) 
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Run full unit test suite (333 tests)
+# Run full unit test suite (471 tests)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Build lightweight single-file executable (~2.2 MB)

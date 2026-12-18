@@ -17,6 +17,7 @@ public static class AppEvents
     public static event Action? PawnIoStateChanged;
     public static event Action? SettingsImported;
     public static event Action? AutoAntiCheatChanged;
+    public static event Action? AcerServicesChanged;
 
     public static void RaiseHotkeysChanged() => SafeInvoke(HotkeysChanged, nameof(HotkeysChanged));
     public static void RaiseAppProfilesChanged() => SafeInvoke(AppProfilesChanged, nameof(AppProfilesChanged));
@@ -25,6 +26,7 @@ public static class AppEvents
     public static void RaisePawnIoStateChanged() => SafeInvoke(PawnIoStateChanged, nameof(PawnIoStateChanged));
     public static void RaiseSettingsImported() => SafeInvoke(SettingsImported, nameof(SettingsImported));
     public static void RaiseAutoAntiCheatChanged() => SafeInvoke(AutoAntiCheatChanged, nameof(AutoAntiCheatChanged));
+    public static void RaiseAcerServicesChanged() => SafeInvoke(AcerServicesChanged, nameof(AcerServicesChanged));
 
     private static void SafeInvoke(Action? handler, string name)
     {

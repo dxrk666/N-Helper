@@ -26,6 +26,7 @@ public sealed class MainPopupForm : NForm
     private readonly NHelperEngine _engine;
     private readonly Action _openFansPower;
     private readonly Action _openExtra;
+    private readonly Action<int>? _openExtraAtTab;
     private readonly Action _requestQuit;
     private readonly Func<bool> _hasOwnedChildFocused;
     private readonly Action? _onHidden;
@@ -35,6 +36,10 @@ public sealed class MainPopupForm : NForm
     private volatile bool _isVisible;
     private bool? _cachedStartupChecked;
     private bool _startupCheckInFlight;
+    private bool _acerBannerDismissedForSession;
+    private int _acerRunningCount;
+    private string _acerRunningNames = "";
+    private bool _acerCheckInFlight;
     private DateTime _suppressAutoHideUntilUtc = DateTime.MinValue;
     private readonly ToolTip _toolTip = new();
 
@@ -45,6 +50,7 @@ public sealed class MainPopupForm : NForm
     private bool _hasMultiRefresh = true;
 
     private readonly record struct PopupLayoutState(
+        bool ShowAcerBanner,
         bool ShowGpu,
         int GpuLayoutVariant,
         bool ShowScreen,
@@ -68,6 +74,11 @@ public sealed class MainPopupForm : NForm
     // Header
     private Panel _headerPanel = null!;
     private NTileButton _btnPin = null!;
+
+    // Optional session-dismissible Acer services warning banner
+    private Panel _bannerAcerServices = null!;
+    private Label _lblAcerBanner = null!;
+    private Label _btnDismissAcerBanner = null!;
 
     // Section 1: Performance Mode
     private Panel _secPerf = null!;
@@ -147,11 +158,13 @@ public sealed class MainPopupForm : NForm
         Action openExtra,
         Action requestQuit,
         Func<bool> hasOwnedChildFocused,
-        Action? onHidden = null)
+        Action? onHidden = null,
+        Action<int>? openExtraAtTab = null)
     {
         _engine = engine;
         _openFansPower = openFansPower;
         _openExtra = openExtra;
+        _openExtraAtTab = openExtraAtTab;
         _requestQuit = requestQuit;
         _hasOwnedChildFocused = hasOwnedChildFocused;
         _onHidden = onHidden;
@@ -159,6 +172,9 @@ public sealed class MainPopupForm : NForm
         _pinned = SettingsManager.Get(NTheme.PinMainPopupKey, 0) == 1;
         ShowInTaskbar = false;
         Text = AppIdentity.ProductName;
+
+        if (_engine.IsPreviewMode)
+            ApplyAcerServiceList(_engine.PreviewAcerServices);
 
         BuildLayout();
         ApplyLocalization();
@@ -169,7 +185,17 @@ public sealed class MainPopupForm : NForm
         _engine.StateChanged += OnEngineStateChanged;
         AppEvents.AppearanceChanged += OnAppearanceOrLangChanged;
         AppEvents.LanguageChanged += OnAppearanceOrLangChanged;
+        AppEvents.AcerServicesChanged += OnAcerServicesChanged;
     }
+
+    internal static int NextRgbBrightnessStep(int current) => current switch
+    {
+        < 25 => 25,
+        < 50 => 50,
+        < 75 => 75,
+        < 100 => 100,
+        _ => 0
+    };
 
     public bool Pinned
     {
@@ -192,6 +218,13 @@ public sealed class MainPopupForm : NForm
             Math.Max(wa.Top + margin, wa.Bottom - Height - margin));
         if (Location != target)
             Location = target;
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        if (!_engine.IsPreviewMode)
+            RefreshAcerServicesStatusAsync();
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -267,6 +300,53 @@ public sealed class MainPopupForm : NForm
         _headerPanel.Controls.Add(_btnPin);
         Controls.Add(_headerPanel);
 
+        // --- Optional Session-Dismissible Acer Services Warning Banner ---
+        _bannerAcerServices = new NBufferedPanel
+        {
+            Location = new Point(pad, S(46)),
+            Size = new Size(cw, S(30)),
+            BackColor = Color.Transparent,
+            Cursor = Cursors.Hand,
+            Visible = false
+        };
+        _bannerAcerServices.Paint += OnPaintAcerBanner;
+        _bannerAcerServices.Click += (_, _) => OpenAcerServicesTab();
+
+        _lblAcerBanner = new Label
+        {
+            Location = new Point(S(10), S(3)),
+            Size = new Size(cw - S(40), S(24)),
+            Font = Font,
+            BackColor = Color.Transparent,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+            Cursor = Cursors.Hand
+        };
+        _lblAcerBanner.Click += (_, _) => OpenAcerServicesTab();
+
+        _btnDismissAcerBanner = new Label
+        {
+            Location = new Point(cw - S(26), S(4)),
+            Size = new Size(S(22), S(22)),
+            Font = Font,
+            Text = "×",
+            TextAlign = ContentAlignment.MiddleCenter,
+            BackColor = Color.Transparent,
+            Cursor = Cursors.Hand
+        };
+        _btnDismissAcerBanner.Click += (_, _) =>
+        {
+            HoldOpenBriefly(800);
+            _acerBannerDismissedForSession = true;
+            RebuildDynamicSections();
+            if (Visible)
+                PositionNearTray();
+        };
+
+        _bannerAcerServices.Controls.Add(_lblAcerBanner);
+        _bannerAcerServices.Controls.Add(_btnDismissAcerBanner);
+        Controls.Add(_bannerAcerServices);
+
         // --- Section 1: Performance Mode ---
         _secPerf = MakeSectionPanel(pad, cw, S(94));
         _hdrPerf = new NSectionHeader { Location = new Point(0, 0), Size = new Size(cw, S(20)), IconKind = NIconKind.Performance };
@@ -292,6 +372,24 @@ public sealed class MainPopupForm : NForm
         _btnFansPower.Secondary = true;
 
         _secPerf.Controls.Add(_tblModes);
+
+        _btnCoolBoost = new NTileButton
+        {
+            Location = new Point(0, S(92)),
+            Size = new Size(cw, S(28)),
+            IconKind = NIconKind.Fans,
+            TileLayout = NTileLayout.IconLeft,
+            CornerRadius = 6,
+            Secondary = true,
+            ActiveColor = NTheme.InfoBlue,
+            Visible = false
+        };
+        _btnCoolBoost.Click += (_, _) =>
+        {
+            HoldOpenBriefly(1200);
+            _ = _engine.SetCoolBoostAsync(!_engine.CoolBoostEnabled);
+        };
+        _secPerf.Controls.Add(_btnCoolBoost);
         Controls.Add(_secPerf);
 
         // --- Section 2: GPU Mode ---
@@ -417,7 +515,7 @@ public sealed class MainPopupForm : NForm
             _btnRgbLevel.Click += (_, _) =>
             {
                 HoldOpenBriefly(1200);
-                int next = _engine.RgbBrightness switch { <= 0 => 50, <= 60 => 100, _ => 0 };
+                int next = NextRgbBrightnessStep(_engine.RgbBrightness);
                 var effect = _engine.CurrentRgbEffect;
                 var color = _engine.CurrentRgbColor;
                 RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, next));
@@ -478,7 +576,7 @@ public sealed class MainPopupForm : NForm
 
         ky += S(34);
 
-        // Row B: DTS Audio + optional CoolBoost pill
+        // Row B: DTS Audio
         _lblDts = new Label
         {
             Location = new Point(0, ky + S(5)),
@@ -494,7 +592,7 @@ public sealed class MainPopupForm : NForm
             Size = new Size(cw - S(80), S(28))
         };
         foreach (var preset in DtsTrueHarmony.Presets)
-            _cmbDts.Items.Add(preset.Label);
+            _cmbDts.Items.Add(DtsTrueHarmony.LocalizedLabelFor(preset.Key));
         _cmbDts.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressUiEvents || _cmbDts.SelectedIndex < 0 || _cmbDts.SelectedIndex >= DtsTrueHarmony.Presets.Length) return;
@@ -502,24 +600,6 @@ public sealed class MainPopupForm : NForm
             _ = _engine.SetDtsPresetAsync(DtsTrueHarmony.Presets[_cmbDts.SelectedIndex].Key);
         };
         _secKbdAudio.Controls.Add(_cmbDts);
-
-        _btnCoolBoost = new NTileButton
-        {
-            Location = new Point(cw - S(106), ky),
-            Size = new Size(S(106), S(28)),
-            IconKind = NIconKind.Fans,
-            TileLayout = NTileLayout.IconLeft,
-            CornerRadius = 6,
-            Secondary = true,
-            ActiveColor = NTheme.InfoBlue,
-            Visible = false
-        };
-        _btnCoolBoost.Click += (_, _) =>
-        {
-            HoldOpenBriefly(1200);
-            _ = _engine.SetCoolBoostAsync(!_engine.CoolBoostEnabled);
-        };
-        _secKbdAudio.Controls.Add(_btnCoolBoost);
         Controls.Add(_secKbdAudio);
 
         // --- Section 5: Battery Care ---
@@ -810,11 +890,15 @@ public sealed class MainPopupForm : NForm
             screenTiles = tiles.ToArray();
         }
 
+        bool showAcerBanner = !_acerBannerDismissedForSession && _acerRunningCount > 0;
         bool showDts = _engine.DtsAvailable;
         bool showCb = _engine.CoolBoostSupported;
         bool showCal = _engine.CalibrationSupported;
 
+        UpdateAcerBannerText(showAcerBanner);
+
         var next = new PopupLayoutState(
+            ShowAcerBanner: showAcerBanner,
             ShowGpu: showGpu,
             GpuLayoutVariant: gpuVariant,
             ShowScreen: showScreen,
@@ -836,6 +920,29 @@ public sealed class MainPopupForm : NForm
         SuspendLayout();
         try
         {
+            // Performance section CoolBoost row
+            _secPerf.SuspendLayout();
+            try
+            {
+                _btnCoolBoost.Visible = showCb;
+                if (showCb)
+                {
+                    var cbBounds = new Rectangle(0, S(92), cw, S(28));
+                    if (_btnCoolBoost.Bounds != cbBounds) _btnCoolBoost.Bounds = cbBounds;
+                    int perfH = S(124);
+                    if (_secPerf.Height != perfH) _secPerf.Height = perfH;
+                }
+                else
+                {
+                    int perfH = S(94);
+                    if (_secPerf.Height != perfH) _secPerf.Height = perfH;
+                }
+            }
+            finally
+            {
+                _secPerf.ResumeLayout(true);
+            }
+
             // GPU section visibility & tiles
             _secGpu.Visible = showGpu;
             if (showGpu)
@@ -846,36 +953,21 @@ public sealed class MainPopupForm : NForm
             if (showScreen)
                 SetGridRow(_tblScreen, screenTiles);
 
-            // Keyboard & Audio Row B (DTS + CoolBoost)
+            // Keyboard & Audio Row B (DTS Audio)
+            _hdrKbdAudio.Title = showDts
+                ? Loc.Get("NH_KeyboardAudioSection")
+                : Loc.Get("NH_BacklightLabel");
             int rowBY = S(59);
             _secKbdAudio.SuspendLayout();
             try
             {
                 _lblDts.Visible = showDts;
                 _cmbDts.Visible = showDts;
-                _btnCoolBoost.Visible = showCb;
 
-                if (showDts && showCb)
-                {
-                    int cbW = S(104);
-                    var dtsBounds = new Rectangle(S(80), rowBY, cw - S(80) - cbW - S(6), S(28));
-                    var cbBounds = new Rectangle(cw - cbW, rowBY, cbW, S(28));
-                    if (_cmbDts.Bounds != dtsBounds) _cmbDts.Bounds = dtsBounds;
-                    if (_btnCoolBoost.Bounds != cbBounds) _btnCoolBoost.Bounds = cbBounds;
-                    int h = S(94);
-                    if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
-                }
-                else if (showDts)
+                if (showDts)
                 {
                     var dtsBounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
                     if (_cmbDts.Bounds != dtsBounds) _cmbDts.Bounds = dtsBounds;
-                    int h = S(94);
-                    if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
-                }
-                else if (showCb)
-                {
-                    var cbBounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
-                    if (_btnCoolBoost.Bounds != cbBounds) _btnCoolBoost.Bounds = cbBounds;
                     int h = S(94);
                     if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
                 }
@@ -917,6 +1009,18 @@ public sealed class MainPopupForm : NForm
 
             // Stack visible sections cleanly with zero gaps (use explicit booleans because Control.Visible is false before Form.Show())
             int y = S(46);
+            _bannerAcerServices.Visible = showAcerBanner;
+            if (showAcerBanner)
+            {
+                var bannerBounds = new Rectangle(pad, y, cw, S(30));
+                if (_bannerAcerServices.Bounds != bannerBounds) _bannerAcerServices.Bounds = bannerBounds;
+                var dismissBounds = new Rectangle(cw - S(26), S(4), S(22), S(22));
+                if (_btnDismissAcerBanner.Bounds != dismissBounds) _btnDismissAcerBanner.Bounds = dismissBounds;
+                var lblBounds = new Rectangle(S(10), S(3), cw - S(40), S(24));
+                if (_lblAcerBanner.Bounds != lblBounds) _lblAcerBanner.Bounds = lblBounds;
+                y += _bannerAcerServices.Height + S(6);
+            }
+
             (Panel Panel, bool Show)[] sections =
             {
                 (_secPerf, true),
@@ -982,6 +1086,24 @@ public sealed class MainPopupForm : NForm
         g.DrawString($"· {_engine.ModelName}", modelFont, modelBrush, modelRect, sf);
     }
 
+    private void OnPaintAcerBanner(object? sender, PaintEventArgs e)
+    {
+        if (sender is not Panel pnl) return;
+        var p = NTheme.Current;
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var bg = new SolidBrush(p.Surface);
+        g.FillRectangle(bg, pnl.ClientRectangle);
+
+        var bannerFill = NTheme.Blend(p.Card, p.Warning, p.IsDark ? 0.16f : 0.12f);
+        var borderColor = NTheme.WithAlpha(p.Warning, p.IsDark ? 170 : 190);
+        using var path = NTheme.CreateRoundedRect(new RectangleF(0.5f, 0.5f, pnl.Width - 1.5f, pnl.Height - 1.5f), 7f * DpiScale);
+        using var fill = new SolidBrush(bannerFill);
+        using var pen = new Pen(borderColor, 1f);
+        g.FillPath(fill, path);
+        g.DrawPath(pen, path);
+    }
+
     private void OnPaintCardBorder(object? sender, PaintEventArgs e)
     {
         if (sender is not Panel pnl) return;
@@ -1025,7 +1147,58 @@ public sealed class MainPopupForm : NForm
         _lblBacklight.Text = Loc.Get("NH_BacklightLabel");
         if (_btnAutoOff != null) _btnAutoOff.Text = Loc.Get("NH_BacklightAutoOff");
         if (_btnRgbColor != null) _btnRgbColor.Text = Loc.Get("NH_RgbColor");
+        if (_cmbRgbEffect != null)
+        {
+            int prevRgbIdx = _cmbRgbEffect.SelectedIndex;
+            bool prevSuppress = _suppressUiEvents;
+            _suppressUiEvents = true;
+            try
+            {
+                _cmbRgbEffect.Items.Clear();
+                foreach (var eff in RgbEffects)
+                {
+                    string effKey = eff switch
+                    {
+                        KeyboardEffect.Static => "NH_RgbEffectStatic",
+                        KeyboardEffect.Breathing => "NH_RgbEffectBreathing",
+                        KeyboardEffect.Wave => "NH_RgbEffectWave",
+                        KeyboardEffect.Zoom => "NH_RgbEffectZoom",
+                        KeyboardEffect.Neon => "NH_RgbEffectNeon",
+                        KeyboardEffect.Shifting => "NH_RgbEffectRipple",
+                        _ => "NH_RgbEffectStatic"
+                    };
+                    _cmbRgbEffect.Items.Add(Loc.Get(effKey));
+                }
+                int engineIdx = Array.IndexOf(RgbEffects, _engine.CurrentRgbEffect);
+                int targetIdx = prevRgbIdx >= 0 && prevRgbIdx < _cmbRgbEffect.Items.Count
+                    ? prevRgbIdx
+                    : (engineIdx >= 0 ? engineIdx : 0);
+                if (_cmbRgbEffect.Items.Count > 0)
+                    _cmbRgbEffect.SelectedIndex = targetIdx;
+            }
+            finally
+            {
+                _suppressUiEvents = prevSuppress;
+            }
+        }
         _lblDts.Text = Loc.Get("NH_AudioDtsLabel");
+        {
+            int prevDtsIdx = _cmbDts.SelectedIndex;
+            bool prevSuppress = _suppressUiEvents;
+            _suppressUiEvents = true;
+            try
+            {
+                _cmbDts.Items.Clear();
+                foreach (var preset in DtsTrueHarmony.Presets)
+                    _cmbDts.Items.Add(DtsTrueHarmony.LocalizedLabelFor(preset.Key));
+                if (prevDtsIdx >= 0 && prevDtsIdx < _cmbDts.Items.Count)
+                    _cmbDts.SelectedIndex = prevDtsIdx;
+            }
+            finally
+            {
+                _suppressUiEvents = prevSuppress;
+            }
+        }
         _btnCoolBoost.Text = Loc.Get("NH_CoolBoost");
 
         _hdrBattery.Title = Loc.Get("NH_BatterySection");
@@ -1036,8 +1209,37 @@ public sealed class MainPopupForm : NForm
         _chkStartup.Text = Loc.Get("NH_RunOnStartup");
         _btnExtra.Text = Loc.Get("NH_BtnExtra");
         _btnQuit.Text = Loc.Get("NH_BtnQuit");
+
+        if (_btnEco != null) _toolTip.SetToolTip(_btnEco, Loc.Get("NH_TipModeEco"));
+        if (_btnQuiet != null) _toolTip.SetToolTip(_btnQuiet, Loc.Get("NH_TipModeQuiet"));
+        if (_btnBalanced != null) _toolTip.SetToolTip(_btnBalanced, Loc.Get("NH_TipModeBalanced"));
+        if (_btnPerf != null) _toolTip.SetToolTip(_btnPerf, Loc.Get("NH_TipModePerformance"));
+        if (_btnTurbo != null) _toolTip.SetToolTip(_btnTurbo, Loc.Get("NH_TipModeTurbo"));
         _toolTip.SetToolTip(_btnPin, Loc.Get("NH_PinTooltip"));
         _toolTip.SetToolTip(_lblVersion, Loc.Get("NH_VersionCheckTooltip"));
+        _toolTip.SetToolTip(_btnFansPower, Loc.Get("NH_TipFansPower"));
+        _toolTip.SetToolTip(_btnCoolBoost, Loc.Get("Loc_CoolBoostTip"));
+        _toolTip.SetToolTip(_btnGpuHybrid, Loc.Get("NH_TipGpuHybrid"));
+        _toolTip.SetToolTip(_btnGpuDiscrete, Loc.Get("NH_TipGpuDiscrete"));
+        _toolTip.SetToolTip(_btnGpuOptimus, Loc.Get("NH_TipGpuOptimus"));
+        _toolTip.SetToolTip(_btnWhisper, Loc.Get("NH_TipGpuWhisper"));
+        _toolTip.SetToolTip(_btnScreenAuto, Loc.Get("NH_TipScreenAuto"));
+        _toolTip.SetToolTip(_btnOverdrive, Loc.Get("NH_TipScreenOverdrive"));
+        if (_cmbRgbEffect != null) _toolTip.SetToolTip(_cmbRgbEffect, Loc.Get("NH_TipRgbEffect"));
+        if (_btnRgbColor != null) _toolTip.SetToolTip(_btnRgbColor, Loc.Get("NH_TipRgbColor"));
+        if (_btnRgbLevel != null) _toolTip.SetToolTip(_btnRgbLevel, Loc.Get("NH_TipRgbLevel"));
+        if (_btnAutoOff != null) _toolTip.SetToolTip(_btnAutoOff, Loc.Get("NH_TipKbdAutoOff"));
+        _toolTip.SetToolTip(_cmbDts, Loc.Get("NH_TipDts"));
+        _toolTip.SetToolTip(_tglBat80, Loc.Get("NH_TipBatLimit80"));
+        _toolTip.SetToolTip(_btnCalibrate, Loc.Get("NH_TipBatCalibrate"));
+        _toolTip.SetToolTip(_btnOsd, Loc.Get("NH_TipOsd"));
+        _toolTip.SetToolTip(_btnWinLock, Loc.Get("NH_TipWinLock"));
+        _toolTip.SetToolTip(_chkStartup, Loc.Get("NH_TipStartup"));
+        _toolTip.SetToolTip(_btnExtra, Loc.Get("NH_TipExtra"));
+        _toolTip.SetToolTip(_btnQuit, Loc.Get("NH_TipQuit"));
+        _toolTip.SetToolTip(_bannerAcerServices, Loc.Get("NH_AcerBannerTip"));
+        _toolTip.SetToolTip(_lblAcerBanner, Loc.Get("NH_AcerBannerTip"));
+        _toolTip.SetToolTip(_btnDismissAcerBanner, Loc.Get("NH_AcerBannerDismissTip"));
 
         RefreshFromEngine();
     }
@@ -1047,6 +1249,16 @@ public sealed class MainPopupForm : NForm
         base.ApplyTheme();
         var p = NTheme.Current;
         if (_headerPanel != null) _headerPanel.BackColor = p.Surface;
+        if (_bannerAcerServices != null)
+        {
+            _bannerAcerServices.BackColor = p.Surface;
+            var bannerFill = NTheme.Blend(p.Card, p.Warning, p.IsDark ? 0.16f : 0.12f);
+            if (_lblAcerBanner != null)
+                _lblAcerBanner.ForeColor = NTheme.EnsureContrast(p.Warning, bannerFill, 4.5);
+            if (_btnDismissAcerBanner != null)
+                _btnDismissAcerBanner.ForeColor = NTheme.EnsureContrast(p.TextSecondary, bannerFill, 4.5);
+            _bannerAcerServices.Invalidate();
+        }
         if (_secPerf != null) _secPerf.BackColor = p.Surface;
         if (_secGpu != null) _secGpu.BackColor = p.Surface;
         if (_secScreen != null) _secScreen.BackColor = p.Surface;
@@ -1089,6 +1301,11 @@ public sealed class MainPopupForm : NForm
             var allowedNow = _engine.GetAllowedModes(_engine.IsAcPower);
             if (!allowedNow.SequenceEqual(_displayedModes))
                 RebuildModeGrid(_engine.IsAcPower);
+
+            if (_engine.IsPreviewMode)
+                ApplyAcerServiceList(_engine.PreviewAcerServices);
+            else if (refreshStartup)
+                RefreshAcerServicesStatusAsync();
 
             RebuildDynamicSections();
 
@@ -1138,6 +1355,7 @@ public sealed class MainPopupForm : NForm
                 {
                     _btnRgbLevel.Text = $"{_engine.RgbBrightness}%";
                     _btnRgbLevel.Active = _engine.RgbBrightness > 0;
+                    _btnRgbLevel.Enabled = _engine.RgbEffectsWritable;
                 }
             }
             else
@@ -1225,7 +1443,7 @@ public sealed class MainPopupForm : NForm
             _ => Loc.Get("NH_StatusPawnOff")
         };
         string profText = !string.IsNullOrWhiteSpace(t.ActiveAppProfileName)
-            ? $"App: {t.ActiveAppProfileName}"
+            ? string.Format(Loc.Get("NH_StatusProfileApp"), t.ActiveAppProfileName)
             : Loc.Get("NH_StatusProfileDefault");
         _lblStatus.Text = $"● {pawnText}  |  {profText}";
         _lblStatus.ForeColor = t.PawnState == PawnIoDriverState.PausedForAntiCheat
@@ -1414,6 +1632,79 @@ public sealed class MainPopupForm : NForm
         RefreshFromEngine();
     }
 
+    private void OpenAcerServicesTab()
+    {
+        HoldOpenBriefly(1500);
+        if (_openExtraAtTab != null)
+            _openExtraAtTab(3);
+        else
+            _openExtra();
+    }
+
+    private void ApplyAcerServiceList(IReadOnlyList<AcerServiceManager.AcerServiceInfo> services)
+    {
+        var running = services.Where(s => s.NeedsStop).ToList();
+        _acerRunningCount = running.Count;
+        _acerRunningNames = running.Count > 0
+            ? string.Join(", ", running.Select(s => s.Name))
+            : "";
+    }
+
+    private void UpdateAcerBannerText(bool showAcerBanner)
+    {
+        if (!showAcerBanner) return;
+        string arg = string.IsNullOrEmpty(_acerRunningNames) ? _acerRunningCount.ToString() : _acerRunningNames;
+        string text = string.Format(Loc.Get("NH_AcerBannerText"), arg);
+        if (!string.Equals(_lblAcerBanner.Text, text, StringComparison.Ordinal))
+            _lblAcerBanner.Text = text;
+    }
+
+    private async void RefreshAcerServicesStatusAsync()
+    {
+        if (_acerCheckInFlight || IsDisposed || _engine.IsPreviewMode) return;
+        _acerCheckInFlight = true;
+        try
+        {
+            var state = await Task.Run(AcerServiceManager.GetState).ConfigureAwait(false);
+            if (IsDisposed || !IsHandleCreated) return;
+
+            void Apply()
+            {
+                if (IsDisposed) return;
+                ApplyAcerServiceList(state.Services);
+                RebuildDynamicSections();
+                if (Visible)
+                    PositionNearTray();
+            }
+
+            if (InvokeRequired)
+                BeginInvoke(new Action(Apply));
+            else
+                Apply();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: RefreshAcerServicesStatusAsync failed.", ex);
+        }
+        finally
+        {
+            _acerCheckInFlight = false;
+        }
+    }
+
+    private void OnAcerServicesChanged()
+    {
+        if (IsDisposed || _engine.IsPreviewMode || !IsHandleCreated) return;
+        try
+        {
+            if (InvokeRequired)
+                BeginInvoke(new Action(RefreshAcerServicesStatusAsync));
+            else
+                RefreshAcerServicesStatusAsync();
+        }
+        catch { }
+    }
+
     private void OnAppearanceOrLangChanged()
     {
         if (IsDisposed) return;
@@ -1437,6 +1728,7 @@ public sealed class MainPopupForm : NForm
             _engine.StateChanged -= OnEngineStateChanged;
             AppEvents.AppearanceChanged -= OnAppearanceOrLangChanged;
             AppEvents.LanguageChanged -= OnAppearanceOrLangChanged;
+            AppEvents.AcerServicesChanged -= OnAcerServicesChanged;
             _toolTip.Dispose();
 
             NTileButton?[] dynamicTiles =
