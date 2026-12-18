@@ -106,7 +106,7 @@ N-Helper works generically across Acer gaming laptops without per-model hardcodi
 
 ## Installation
 
-1. **Download the latest release:** Grab `NHelper-v1.2.0-win-x64.zip` (~2.2 MB) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`).
+1. **Download the latest release:** Grab `NHelper-v1.2.1-win-x64.zip` (~2.2 MB) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`).
 2. **Install .NET 10 Desktop Runtime (x64):** Required once on Windows — [Download from Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (*".NET Desktop Runtime 10.x — Windows x64"*).
 3. *(Optional)* **Install PawnIO Driver:** Needed only for direct CPU wattage/Vcore telemetry, AMD Ryzen SMU limits, or Intel PL1/PL2 caps — [Download signed driver from pawnio.eu](https://pawnio.eu/). N-Helper runs cleanly without it using Acer EC/WMI alone.
 4. **Run `NHelper.exe`:** Grant UAC administrator elevation (needed for Acer WMI/EC control and scheduled startup), enable **Run on Startup**, and optionally click **Extra → System → Stop & Disable** to stop stock Acer background services from conflicting with N-Helper.

@@ -104,7 +104,7 @@ N-Helper определяет реальные интерфейсы ноутбу
 
 ## Установка
 
-1. **Скачайте последний релиз:** `NHelper-v1.2.0-win-x64.zip` (~2.2 МБ) со страницы [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) и распакуйте `NHelper.exe` в постоянную папку (например, `C:\NHelper\NHelper.exe`).
+1. **Скачайте последний релиз:** `NHelper-v1.2.1-win-x64.zip` (~2.2 МБ) со страницы [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) и распакуйте `NHelper.exe` в постоянную папку (например, `C:\NHelper\NHelper.exe`).
 2. **Установите .NET 10 Desktop Runtime (x64):** нужен один раз — [скачать с официального сайта Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (*«.NET Desktop Runtime 10.x — Windows x64»*).
 3. *(Опционально)* **Установите драйвер PawnIO:** нужен только для телеметрии Ватт/Vcore процессора, лимитов AMD SMU или Intel PL1/PL2 — [скачать с pawnio.eu](https://pawnio.eu/). Без PawnIO утилита всё равно полностью работает через Acer EC/WMI.
 4. **Запустите `NHelper.exe`:** разрешите запуск от администратора (нужно для Acer WMI/EC и задачи автозапуска), включите **Автозапуск** и при желании нажмите **Дополнительно → Система → Остановить и отключить**, чтобы службы Acer не перехватывали управление.
