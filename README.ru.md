@@ -62,8 +62,8 @@ N-Helper определяет реальные интерфейсы ноутбу
 | <img src="docs/screenshots/intel-nitro-red-rgb.png" alt="Intel RGB Nitro Red" width="490" /> | <img src="docs/screenshots/extra-look.png" alt="Настройки вида и обновлений" width="351" /> |
 
 <p align="center">
-  <img src="docs/screenshots/telemetry-osd.png" alt="Полноэкранный оверлей телеметрии N-Helper без DLL-инъекций" width="760" /><br/>
-  <sub>Полноэкранный оверлей телеметрии без внедрения DLL (Win32 <code>UpdateLayeredWindow</code>)</sub>
+  <img src="docs/screenshots/telemetry-osd.png" alt="Полноэкранный оверлей телеметрии N-Helper без DLL-инъекций" width="638" /><br/>
+  <sub>OSD 2.0 — Полноэкранный оверлей телеметрии без внедрения DLL (стили Card и Compact, 10-сегментные полоски, 60-секундные графики мощности · Win32 <code>UpdateLayeredWindow</code>)</sub>
 </p>
 
 ---
@@ -130,7 +130,7 @@ N-Helper определяет реальные интерфейсы ноутбу
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Прогон всех юнит-тестов (471 тест)
+# Прогон всех юнит-тестов (574 теста)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Сборка лёгкого single-file exe (~2.2 МБ)

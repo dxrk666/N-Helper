@@ -62,8 +62,8 @@ N-Helper probes your laptop's real hardware interfaces (Acer WMI, EC HID, CPU ve
 | <img src="docs/screenshots/intel-nitro-red-rgb.png" alt="Intel RGB Nitro Red" width="490" /> | <img src="docs/screenshots/extra-look.png" alt="Extra Look and Backup" width="351" /> |
 
 <p align="center">
-  <img src="docs/screenshots/telemetry-osd.png" alt="N-Helper Non-Injected Fullscreen Telemetry OSD" width="760" /><br/>
-  <sub>Non-injected Fullscreen Telemetry OSD (Win32 <code>UpdateLayeredWindow</code>)</sub>
+  <img src="docs/screenshots/telemetry-osd.png" alt="N-Helper Non-Injected Fullscreen Telemetry OSD" width="638" /><br/>
+  <sub>OSD 2.0 — Non-injected Fullscreen Telemetry Overlay (Card &amp; Compact styles, 10-segment load bars, 60s power sparklines · Win32 <code>UpdateLayeredWindow</code>)</sub>
 </p>
 
 ---
@@ -132,7 +132,7 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) 
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Run full unit test suite (471 tests)
+# Run full unit test suite (574 tests)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Build lightweight single-file executable (~2.2 MB)
