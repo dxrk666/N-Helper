@@ -14,6 +14,7 @@ internal static class AcerWmiProtocol
 
     public const string GetGamingMiscSetting = "GetGamingMiscSetting";
     public const string SetGamingMiscSetting = "SetGamingMiscSetting";
+    public const string GetGamingFanBehavior = "GetGamingFanBehavior";
     public const string SetGamingFanBehavior = "SetGamingFanBehavior";
     public const string SetGamingFanSpeed = "SetGamingFanSpeed";
     public const string GetGamingSysInfo = "GetGamingSysInfo";
@@ -53,6 +54,10 @@ internal static class AcerWmiProtocol
     public const ulong FanBehaviorAuto = 0x41000F;
     public const ulong FanBehaviorMax = 0x82000F;
     public const ulong FanBehaviorCustom = 0xC3000F;
+
+    // GetGamingFanBehavior query bitmasks (never pass 0u).
+    public const uint FanBehaviorQueryAll = 0x0F;
+    public const uint FanBehaviorQueryCpu = 0x01;
 
     // SetGamingFanSpeed device masks.
     public const ulong CpuFanDevice = 1;

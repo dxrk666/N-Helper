@@ -859,6 +859,61 @@ public class EngineCoordinatorsTests
         Assert.False(host.WinKeyLocked);
     }
 
+    [Theory]
+    [InlineData(AppFanMode.Auto, AppFanMode.Max)]
+    [InlineData(AppFanMode.Custom, AppFanMode.Custom)]
+    public async Task AppProfileCoordinator_RestorePreRuleSnapshot_UsesAtomicSetPowerAndFanModeBeforeSmuRestore(
+        AppFanMode snapshotFanMode,
+        AppFanMode activeRuleFanMode)
+    {
+        var host = new FakeAppProfileHost
+        {
+            IsPreviewMode = false,
+            IsAmdCpu = true,
+            CurrentProfile = PowerProfile.Turbo,
+            CurrentFanMode = activeRuleFanMode,
+            WinKeyLocked = false,
+            LcdOverdriveSupported = false,
+            DtsAvailable = false
+        };
+
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new AppProfileCoordinator(
+            host,
+            cts.Token,
+            isEnabled: () => true,
+            loadRules: () => new List<AppProfileRule>(),
+            findScene: _ => null,
+            persistActiveRule: _ => { });
+
+        var snap = new AppPreRuleSnapshot(
+            Profile: PowerProfile.Balanced,
+            FanMode: snapshotFanMode,
+            WinKeyLocked: false,
+            LcdOverdriveEnabled: false,
+            CurrentDtsPreset: "APO4-Automatic",
+            RefreshMode: RefreshMode.Auto,
+            RefreshHz: 165);
+
+        await coordinator.RestorePreRuleSnapshotAsync(snap, restoreRefresh: false, restoreSmu: true);
+
+        Assert.Empty(host.SetPowerModeCalls);
+        Assert.Empty(host.SetFanModeCalls);
+        Assert.Equal(
+            new[] { (PowerProfile.Balanced, snapshotFanMode, true, "app:restore") },
+            host.SetPowerAndFanModeCalls);
+        Assert.Equal(new[] { PowerProfile.Balanced }, host.RestoreDefaultSmuCalls);
+        Assert.Equal(
+            new[]
+            {
+                $"SetPowerAndFanMode:{PowerProfile.Balanced}:{snapshotFanMode}:app:restore",
+                $"RestoreDefaultAmdSmu:{PowerProfile.Balanced}"
+            },
+            host.CallOrder);
+        Assert.Equal(PowerProfile.Balanced, host.CurrentProfile);
+        Assert.Equal(snapshotFanMode, host.CurrentFanMode);
+    }
+
     [Fact]
     public async Task AppProfileCoordinator_DisposeAndCancel_LeavesGateIntactAndCancelsEvaluations()
     {
@@ -1004,6 +1059,7 @@ public class EngineCoordinatorsTests
         public bool SmuPresetShouldSucceed { get; set; } = true;
 
         public List<(PowerProfile Profile, bool ShowOsd, string Trigger)> SetPowerModeCalls { get; } = new();
+        public List<(PowerProfile Profile, AppFanMode FanMode, bool ShowOsd, string Trigger)> SetPowerAndFanModeCalls { get; } = new();
         public List<AppFanMode> SetFanModeCalls { get; } = new();
         public List<Scene> ApplySceneCalls { get; } = new();
         public List<string> SetDtsPresetCalls { get; } = new();
@@ -1014,18 +1070,31 @@ public class EngineCoordinatorsTests
         public List<(RefreshMode Mode, int Hz)> RestoreRefreshCalls { get; } = new();
         public List<(string PresetKey, string Trigger)> TryApplySmuCalls { get; } = new();
         public List<PowerProfile> RestoreDefaultSmuCalls { get; } = new();
+        public List<string> CallOrder { get; } = new();
         public int NotifyStateChangedCalls { get; private set; }
 
         public Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger)
         {
             SetPowerModeCalls.Add((requested, showOsd, trigger));
+            CallOrder.Add($"SetPowerMode:{requested}:{trigger}");
             CurrentProfile = requested;
+            return Task.CompletedTask;
+        }
+
+        public Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger)
+        {
+            SetPowerAndFanModeCalls.Add((requested, fanMode, showOsd, trigger));
+            CallOrder.Add($"SetPowerAndFanMode:{requested}:{fanMode}:{trigger}");
+            CurrentProfile = requested;
+            if (fanMode != AppFanMode.Leave)
+                CurrentFanMode = fanMode;
             return Task.CompletedTask;
         }
 
         public Task SetFanModeAsync(AppFanMode mode)
         {
             SetFanModeCalls.Add(mode);
+            CallOrder.Add($"SetFanMode:{mode}");
             CurrentFanMode = mode;
             return Task.CompletedTask;
         }
@@ -1088,6 +1157,7 @@ public class EngineCoordinatorsTests
         public Task RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile profile)
         {
             RestoreDefaultSmuCalls.Add(profile);
+            CallOrder.Add($"RestoreDefaultAmdSmu:{profile}");
             return Task.CompletedTask;
         }
 

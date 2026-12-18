@@ -10,6 +10,7 @@ using NHelper.Enums;
 using NHelper.Helpers;
 using NHelper.Localization;
 using NHelper.Managers;
+using NHelper.Managers.Acer;
 using NHelper.Ui;
 
 namespace NHelper.Engine;
@@ -39,6 +40,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public const string AntiThrottleTempKey = "AntiThrottleTempC";
     public const string FanRampPresetKey = "FanRampPreset";
     public const string KeepAwakeKey = "KeepAwakeEnabled";
+    internal const int PowerModeFanSettleMs = AcerFanTelemetryService.PowerModeFanSettleMs;
 
     public const int HotkeyIdDashboard = 1;
     public const int HotkeyIdOverlay = 2;
@@ -57,11 +59,14 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private readonly FanRampState _gpuRamp = new();
     private readonly object _curveCacheGate = new();
     private readonly object _lightingReapplyGate = new();
+    private readonly object _fanLogGate = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _cpuCurveCache = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _gpuCurveCache = new();
     private string _fanRampPreset = FanRamp.Balanced;
     private DateTime _lastCurveApplyUtc = DateTime.MinValue;
     private volatile bool _antiThrottleOverridingAuto;
+    private (AppFanMode EffectiveMode, bool AntiThrottleActive, bool FansLocked)? _lastLoggedFanState;
+    private bool _fanWriteFailureLogged;
     private CancellationTokenSource? _lightingReapplyCts;
     private PowerProfile? _lastBlinkedMode;
 
@@ -175,18 +180,22 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     internal bool IsAntiThrottleOverridingAuto => _antiThrottleOverridingAuto;
     internal void SetAntiThrottleOverrideForTest(bool active) => _antiThrottleOverridingAuto = active;
+    internal Func<PowerProfile, Task>? SetPowerModeOverrideForTest { get; set; }
     internal Func<FanProfile, Task<bool>>? SetFansOverrideForTest { get; set; }
+    internal Func<FanProfile, int, CancellationToken, Task<bool>>? SetFansWithSettleOverrideForTest { get; set; }
     internal Func<int, int, Task<bool>>? SetCustomFansOverrideForTest { get; set; }
+    internal Func<int, int, int, CancellationToken, Task<bool>>? SetCustomFansWithSettleOverrideForTest { get; set; }
+    internal bool SkipHostSideEffectsForTest { get; set; }
     internal SemaphoreSlim PowerGateForTest => _powerGate;
     internal Task HandleTelemetrySnapshotForTestAsync(NTelemetrySnapshot snapshot, CancellationToken ct = default) =>
         HandleTelemetrySnapshotAsync(snapshot, ct);
 
-    internal async Task ApplyEffectiveFanModeForTestAsync(PowerProfile profile)
+    internal async Task ApplyEffectiveFanModeForTestAsync(PowerProfile profile, string trigger = "test", int settleDelayMs = 0)
     {
         await _powerGate.WaitAsync(_stopToken).ConfigureAwait(false);
         try
         {
-            await ApplyEffectiveFanModeLockedAsync(profile).ConfigureAwait(false);
+            await ApplyEffectiveFanModeLockedAsync(profile, trigger, settleDelayMs).ConfigureAwait(false);
         }
         finally
         {
@@ -509,7 +518,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             await _powerGate.WaitAsync(_stopToken).ConfigureAwait(false);
             try
             {
-                await AcerWmiManager.SetPowerModeAsync(CurrentProfile).ConfigureAwait(false);
+                await SetPowerModeHardwareAsync(CurrentProfile).ConfigureAwait(false);
                 await CpuPowerManager.ApplyProfileLimitsAsync(CurrentProfile, IsAcPower).ConfigureAwait(false);
 
                 if (IsAmdCpu)
@@ -532,7 +541,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 if (CoolBoostSupported && CoolBoostEnabled)
                     AcerWmiManager.SetCoolBoost(true);
 
-                await ApplyEffectiveFanModeLockedAsync(CurrentProfile).ConfigureAwait(false);
+                await ApplyEffectiveFanModeLockedAsync(CurrentProfile, trigger: "startup", settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
 
                 if (BatteryLimit80Enabled)
                     await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
@@ -552,24 +561,81 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     }
 
     public Task SetPowerModeAsync(PowerProfile requested, bool showOsd = true, string trigger = "user") =>
-        SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true);
+        SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: null);
 
-    private async Task SetPowerModeCoreAsync(PowerProfile requested, bool showOsd, string trigger, bool notifyStateChanged)
+    public Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd = true, string trigger = "user") =>
+        SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: fanMode);
+
+    private void ApplyTargetFanModeState(AppFanMode mode, bool persistToSettings)
     {
-        if (_previewMode)
+        CurrentFanMode = mode;
+        if (persistToSettings)
+            SettingsManager.Save(FanModeKey, (int)mode);
+
+        if (mode != AppFanMode.Custom)
         {
+            _cpuRamp.Reset();
+            _gpuRamp.Reset();
+            _lastCurveApplyUtc = DateTime.MinValue;
+            _antiThrottleOverridingAuto = false;
+            _antiThrottle.Reset();
+        }
+    }
+
+    private async Task ApplyPowerModeAuxiliaryHardwareLockedAsync(PowerProfile clamped, string trigger)
+    {
+        if (HasNvidiaGpu)
+        {
+            WhisperModeEnabled = ShouldEnableWhisperMode(clamped, HasNvidiaGpu);
+            SettingsManager.Save(WhisperModeKey, WhisperModeEnabled ? 1 : 0);
+            try { WhisperMode.Apply(WhisperModeEnabled); }
+            catch (Exception ex) { Logger.Warn("Engine: WhisperMode apply failed.", ex); }
+        }
+        else
+        {
+            WhisperModeEnabled = false;
+        }
+
+        await CpuPowerManager.ApplyProfileLimitsAsync(clamped, IsAcPower).ConfigureAwait(false);
+        if (IsAmdCpu)
+            await AmdRyzenSmuManager.ReapplyIfManagedAsync(clamped, !IsAcPower, trigger).ConfigureAwait(false);
+        else if (IsIntelCpu)
+            CpuPowerCap.Reassert(clamped, CpuPowerCap.TuningProfile(), modeChanged: true);
+
+        if (_gpuManager != null)
+        {
+            await _gpuManager.ApplyPowerProfileOcAsync(clamped).ConfigureAwait(false);
+            GpuThermalTarget.Reassert(clamped);
+            GpuClockLimit.Reassert(clamped);
+        }
+    }
+
+    private async Task SetPowerModeCoreAsync(
+        PowerProfile requested,
+        bool showOsd,
+        string trigger,
+        bool notifyStateChanged,
+        AppFanMode? targetFanMode = null)
+    {
+        if (_previewMode && !SkipHostSideEffectsForTest)
+        {
+            if (IsDisposed || _stopToken.IsCancellationRequested) return;
             var previewAllowed = GetAllowedModes(IsAcPower);
             var previewClamped = previewAllowed.Contains(requested)
                 ? requested
                 : (previewAllowed.Contains(PowerProfile.Balanced) ? PowerProfile.Balanced : PowerProfile.Quiet);
             CurrentProfile = previewClamped;
+            if (targetFanMode is { } previewFan && previewFan != AppFanMode.Leave)
+                ApplyTargetFanModeState(previewFan, persistToSettings: false);
             if (!HasNvidiaGpu) WhisperModeEnabled = false;
             if (notifyStateChanged) StateChanged?.Invoke();
             if (showOsd) ModeOsdRequested?.Invoke(previewClamped, null);
             return;
         }
 
-        var clamped = AcerWmiManager.ClampModeForSource(requested, IsAcPower);
+        var clamped = SkipHostSideEffectsForTest
+            ? requested
+            : AcerWmiManager.ClampModeForSource(requested, IsAcPower);
 
         try
         {
@@ -584,34 +650,18 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         {
             if (IsDisposed || _stopToken.IsCancellationRequested) return;
             CurrentProfile = clamped;
-            SettingsManager.Save("LastPowerProfile", (int)clamped);
+            if (!SkipHostSideEffectsForTest)
+                SettingsManager.Save("LastPowerProfile", (int)clamped);
 
-            await AcerWmiManager.SetPowerModeAsync(clamped).ConfigureAwait(false);
-            if (HasNvidiaGpu)
-            {
-                WhisperModeEnabled = ShouldEnableWhisperMode(clamped, HasNvidiaGpu);
-                SettingsManager.Save(WhisperModeKey, WhisperModeEnabled ? 1 : 0);
-                try { WhisperMode.Apply(WhisperModeEnabled); }
-                catch (Exception ex) { Logger.Warn("Engine: WhisperMode apply failed.", ex); }
-            }
-            else
-            {
-                WhisperModeEnabled = false;
-            }
-            await CpuPowerManager.ApplyProfileLimitsAsync(clamped, IsAcPower).ConfigureAwait(false);
-            if (IsAmdCpu)
-                await AmdRyzenSmuManager.ReapplyIfManagedAsync(clamped, !IsAcPower, trigger).ConfigureAwait(false);
-            else if (IsIntelCpu)
-                CpuPowerCap.Reassert(clamped, CpuPowerCap.TuningProfile(), modeChanged: true);
+            if (targetFanMode is { } resolvedFan && resolvedFan != AppFanMode.Leave)
+                ApplyTargetFanModeState(resolvedFan, persistToSettings: !SkipHostSideEffectsForTest);
 
-            if (_gpuManager != null)
-            {
-                await _gpuManager.ApplyPowerProfileOcAsync(clamped).ConfigureAwait(false);
-                GpuThermalTarget.Reassert(clamped);
-                GpuClockLimit.Reassert(clamped);
-            }
+            await SetPowerModeHardwareAsync(clamped).ConfigureAwait(false);
 
-            await ApplyEffectiveFanModeLockedAsync(clamped).ConfigureAwait(false);
+            if (!SkipHostSideEffectsForTest)
+                await ApplyPowerModeAuxiliaryHardwareLockedAsync(clamped, trigger).ConfigureAwait(false);
+
+            await ApplyEffectiveFanModeLockedAsync(clamped, trigger, settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
 
             Logger.Info($"Engine: mode switched to {clamped} (trigger={trigger}, ac={IsAcPower}).");
         }
@@ -628,7 +678,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             _powerGate.Release();
         }
 
-        SchedulePostModeLighting(clamped);
+        if (!SkipHostSideEffectsForTest)
+            SchedulePostModeLighting(clamped);
         if (notifyStateChanged) StateChanged?.Invoke();
         if (showOsd && OsdToastsEnabled)
             ModeOsdRequested?.Invoke(clamped, null);
@@ -649,22 +700,14 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     }
 
     public Task SetFanModeAsync(AppFanMode mode) =>
-        SetFanModeCoreAsync(mode, notifyStateChanged: true);
+        SetFanModeCoreAsync(mode, notifyStateChanged: true, trigger: "user");
 
-    private async Task SetFanModeCoreAsync(AppFanMode mode, bool notifyStateChanged)
+    private async Task SetFanModeCoreAsync(AppFanMode mode, bool notifyStateChanged, string trigger = "user")
     {
-        CurrentFanMode = mode;
-        SettingsManager.Save(FanModeKey, (int)mode);
-        if (mode != AppFanMode.Custom)
+        if (_previewMode && !SkipHostSideEffectsForTest)
         {
-            _cpuRamp.Reset();
-            _gpuRamp.Reset();
-            _lastCurveApplyUtc = DateTime.MinValue;
-            _antiThrottleOverridingAuto = false;
-            _antiThrottle.Reset();
-        }
-        if (_previewMode)
-        {
+            if (IsDisposed || _stopToken.IsCancellationRequested) return;
+            ApplyTargetFanModeState(mode, persistToSettings: true);
             if (notifyStateChanged) StateChanged?.Invoke();
             return;
         }
@@ -681,7 +724,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         try
         {
             if (IsDisposed || _stopToken.IsCancellationRequested) return;
-            await ApplyEffectiveFanModeLockedAsync(CurrentProfile).ConfigureAwait(false);
+            ApplyTargetFanModeState(mode, persistToSettings: !SkipHostSideEffectsForTest);
+            await ApplyEffectiveFanModeLockedAsync(CurrentProfile, trigger, settleDelayMs: 0).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -761,10 +805,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         if (activateCustom)
         {
-            await SetFanModeCoreAsync(AppFanMode.Custom, notifyStateChanged: true).ConfigureAwait(false);
+            await SetFanModeCoreAsync(AppFanMode.Custom, notifyStateChanged: true, trigger: "curve:apply").ConfigureAwait(false);
             return;
         }
-        else if (CurrentFanMode == AppFanMode.Custom && profile == CurrentProfile && !_previewMode)
+        else if (CurrentFanMode == AppFanMode.Custom && profile == CurrentProfile && (!_previewMode || SkipHostSideEffectsForTest))
         {
             try
             {
@@ -777,7 +821,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             try
             {
                 if (IsDisposed || _stopToken.IsCancellationRequested) return;
-                await ApplyCustomCurveForCurrentTempsAsync().ConfigureAwait(false);
+                await ApplyCustomCurveForCurrentTempsAsync(profile, trigger: "curve:save", settleDelayMs: 0, isTick: false, ct: _stopToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
             finally { _powerGate.Release(); }
@@ -785,13 +829,71 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         StateChanged?.Invoke();
     }
 
-    private Task<bool> SetFansHardwareAsync(FanProfile profile) =>
-        SetFansOverrideForTest != null ? SetFansOverrideForTest(profile) : AcerWmiManager.SetFansAsync(profile);
+    private Task SetPowerModeHardwareAsync(PowerProfile profile) =>
+        SetPowerModeOverrideForTest != null
+            ? SetPowerModeOverrideForTest(profile)
+            : AcerWmiManager.SetPowerModeAsync(profile);
 
-    private Task<bool> SetCustomFansHardwareAsync(int cpuPct, int gpuPct) =>
-        SetCustomFansOverrideForTest != null ? SetCustomFansOverrideForTest(cpuPct, gpuPct) : AcerWmiManager.SetCustomFansAsync(cpuPct, gpuPct);
+    private Task<bool> SetFansHardwareAsync(FanProfile profile, int settleDelayMs = 0, CancellationToken ct = default) =>
+        SetFansWithSettleOverrideForTest != null
+            ? SetFansWithSettleOverrideForTest(profile, settleDelayMs, ct)
+            : SetFansOverrideForTest != null
+                ? SetFansOverrideForTest(profile)
+                : AcerWmiManager.SetFansAsync(profile, settleDelayMs, ct);
 
-    private async Task ApplyEffectiveFanModeLockedAsync(PowerProfile profile)
+    private Task<bool> SetCustomFansHardwareAsync(int cpuPct, int gpuPct, int settleDelayMs = 0, CancellationToken ct = default) =>
+        SetCustomFansWithSettleOverrideForTest != null
+            ? SetCustomFansWithSettleOverrideForTest(cpuPct, gpuPct, settleDelayMs, ct)
+            : SetCustomFansOverrideForTest != null
+                ? SetCustomFansOverrideForTest(cpuPct, gpuPct)
+                : AcerWmiManager.SetCustomFansAsync(cpuPct, gpuPct, settleDelayMs, ct);
+
+    private void LogFanStateTransition(
+        AppFanMode effectiveMode,
+        bool antiThrottleActive,
+        bool fansLocked,
+        PowerProfile profile,
+        string trigger,
+        bool writeSucceeded,
+        bool isTick)
+    {
+        string? warnMsg = null;
+        string? infoMsg = null;
+
+        lock (_fanLogGate)
+        {
+            if (!writeSucceeded)
+            {
+                if (!isTick || !_fanWriteFailureLogged)
+                {
+                    if (isTick)
+                        _fanWriteFailureLogged = true;
+                    warnMsg =
+                        $"Engine: fan write failed (effective={effectiveMode}, profile={profile}, " +
+                        $"locked={fansLocked}, antiThrottle={antiThrottleActive}, trigger={trigger}).";
+                }
+            }
+            else
+            {
+                _fanWriteFailureLogged = false;
+                var nextState = (effectiveMode, antiThrottleActive, fansLocked);
+                if (_lastLoggedFanState != nextState)
+                {
+                    _lastLoggedFanState = nextState;
+                    infoMsg =
+                        $"Engine: fan state -> {effectiveMode} (profile={profile}, " +
+                        $"locked={fansLocked}, antiThrottle={antiThrottleActive}, trigger={trigger}).";
+                }
+            }
+        }
+
+        if (warnMsg != null)
+            Logger.Warn(warnMsg);
+        else if (infoMsg != null)
+            Logger.Info(infoMsg);
+    }
+
+    private async Task ApplyEffectiveFanModeLockedAsync(PowerProfile profile, string trigger = "user", int settleDelayMs = 0)
     {
         if (AcerWmiManager.FansLockedForMode(profile))
         {
@@ -800,31 +902,44 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             _lastCurveApplyUtc = DateTime.MinValue;
             _antiThrottle.Reset();
             _antiThrottleOverridingAuto = false;
-            await SetFansHardwareAsync(FanProfile.Auto).ConfigureAwait(false);
+            bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs, _stopToken).ConfigureAwait(false);
+            LogFanStateTransition(AppFanMode.Auto, antiThrottleActive: false, fansLocked: true, profile, trigger, ok, isTick: false);
             return;
         }
 
         switch (CurrentFanMode)
         {
             case AppFanMode.Auto:
+            {
                 _antiThrottle.Reset();
                 _antiThrottleOverridingAuto = false;
-                await SetFansHardwareAsync(FanProfile.Auto).ConfigureAwait(false);
+                bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs, _stopToken).ConfigureAwait(false);
+                LogFanStateTransition(AppFanMode.Auto, antiThrottleActive: false, fansLocked: false, profile, trigger, ok, isTick: false);
                 break;
+            }
             case AppFanMode.Max:
+            {
                 _antiThrottle.Reset();
                 _antiThrottleOverridingAuto = false;
-                await SetFansHardwareAsync(FanProfile.Max).ConfigureAwait(false);
+                bool ok = await SetFansHardwareAsync(FanProfile.Max, settleDelayMs, _stopToken).ConfigureAwait(false);
+                LogFanStateTransition(AppFanMode.Max, antiThrottleActive: false, fansLocked: false, profile, trigger, ok, isTick: false);
                 break;
+            }
             case AppFanMode.Custom:
-                await ApplyCustomCurveForCurrentTempsAsync(profile).ConfigureAwait(false);
+                await ApplyCustomCurveForCurrentTempsAsync(profile, trigger, settleDelayMs, isTick: false, ct: _stopToken).ConfigureAwait(false);
                 break;
         }
     }
 
-    private async Task ApplyCustomCurveForCurrentTempsAsync(PowerProfile? profileOverride = null)
+    private async Task ApplyCustomCurveForCurrentTempsAsync(
+        PowerProfile? profileOverride = null,
+        string trigger = "tick",
+        int settleDelayMs = 0,
+        bool isTick = true,
+        CancellationToken ct = default)
     {
-        if (IsDisposed || _stopToken.IsCancellationRequested) return;
+        var effectiveCt = ct.CanBeCanceled ? ct : _stopToken;
+        if (IsDisposed || effectiveCt.IsCancellationRequested) return;
         var profile = profileOverride ?? CurrentProfile;
         if (AcerWmiManager.FansLockedForMode(profile)) return;
 
@@ -837,12 +952,14 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         int cpuTarget = FanCurveHelper.InterpolateSpeed(cpuCurve, cpuTemp);
         int gpuTarget = FanCurveHelper.InterpolateSpeed(gpuCurve, gpuTemp);
 
+        bool antiThrottleBoosting = false;
         if (AntiThrottleEnabled)
         {
             double gpuForAt = Telemetry.GpuSleepingD3 ? 0 : gpuTemp;
             var at = _antiThrottle.Evaluate(cpuTemp, gpuForAt, AntiThrottleThresholdC);
             if (at.ShouldOverrideAuto)
             {
+                antiThrottleBoosting = true;
                 cpuTarget = Math.Max(cpuTarget, at.CpuBoostPercent);
                 gpuTarget = Math.Max(gpuTarget, at.GpuBoostPercent);
             }
@@ -855,7 +972,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         cpuTarget = _cpuRamp.Next(cpuTarget, cpuTemp, rate, elapsed, FanRamp.Hold, now);
         gpuTarget = _gpuRamp.Next(gpuTarget, gpuTemp, rate, elapsed, FanRamp.Hold, now);
 
-        await SetCustomFansHardwareAsync(FanSafety.Clamp(cpuTarget), FanSafety.Clamp(gpuTarget)).ConfigureAwait(false);
+        bool ok = await SetCustomFansHardwareAsync(
+            FanSafety.Clamp(cpuTarget),
+            FanSafety.Clamp(gpuTarget),
+            settleDelayMs,
+            effectiveCt).ConfigureAwait(false);
+        LogFanStateTransition(AppFanMode.Custom, antiThrottleActive: antiThrottleBoosting, fansLocked: false, profile, trigger, ok, isTick);
     }
 
     public async Task<GpuMuxResult> SetGpuMuxAsync(GpuMuxMode mode)
@@ -1201,7 +1323,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                             try
                             {
                                 if (!IsDisposed && !token.IsCancellationRequested && CurrentFanMode == AppFanMode.Auto && !_antiThrottleOverridingAuto)
-                                    await SetFansHardwareAsync(FanProfile.Auto).ConfigureAwait(false);
+                                {
+                                    bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, token).ConfigureAwait(false);
+                                    LogFanStateTransition(
+                                        AppFanMode.Auto,
+                                        antiThrottleActive: false,
+                                        fansLocked: AcerWmiManager.FansLockedForMode(CurrentProfile),
+                                        CurrentProfile,
+                                        trigger: "anti-throttle:off",
+                                        writeSucceeded: ok,
+                                        isTick: false);
+                                }
                             }
                             finally
                             {
@@ -1223,46 +1355,61 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public async Task ApplySceneAsync(Scene scene)
     {
-        if (scene == null) return;
+        if (scene == null || IsDisposed || _stopToken.IsCancellationRequested) return;
         ActiveSceneId = scene.Id;
-        SceneStore.SetActive(scene.Id);
+        if (!SkipHostSideEffectsForTest)
+            SceneStore.SetActive(scene.Id);
 
-        if (_previewMode)
+        AppFanMode? sceneFan = scene.SetFan && scene.Fan != AppFanMode.Leave ? scene.Fan : null;
+
+        if (_previewMode && !SkipHostSideEffectsForTest)
         {
             if (scene.SetProfile) CurrentProfile = scene.Profile;
+            if (sceneFan is { } previewFan) ApplyTargetFanModeState(previewFan, persistToSettings: false);
             StateChanged?.Invoke();
             return;
         }
 
         if (scene.SetProfile)
-            await SetPowerModeCoreAsync(scene.Profile, showOsd: false, trigger: $"scene:{scene.Name}", notifyStateChanged: false).ConfigureAwait(false);
-
-        if (scene.SetFan && scene.Fan != AppFanMode.Leave)
-            await SetFanModeCoreAsync(scene.Fan, notifyStateChanged: false).ConfigureAwait(false);
-
-        if (scene.SetCpu && scene.CpuBoost >= 0)
-            await CpuPowerManager.ApplyBoostModeAsync(IsAcPower, scene.CpuBoost).ConfigureAwait(false);
-
-        if (scene.SetGpu && _gpuManager != null)
         {
-            var targetProfile = scene.SetProfile ? scene.Profile : CurrentProfile;
-            SettingsManager.Save($"GpuCore_{targetProfile}", scene.GpuCore);
-            SettingsManager.Save($"GpuMem_{targetProfile}", scene.GpuMemory);
-            _gpuManager.TrySetClocks(scene.GpuCore, scene.GpuMemory, out _, $"scene:{scene.Name}");
-            if (scene.GpuThermal > 0)
-            {
-                GpuThermalTarget.SaveFor(targetProfile, scene.GpuThermal);
-                GpuThermalTarget.Apply(scene.GpuThermal);
-            }
-            if (scene.GpuClock > 0)
-            {
-                GpuClockLimit.SaveFor(targetProfile, scene.GpuClock);
-                GpuClockLimit.Apply(scene.GpuClock, scene.GpuCore);
-            }
+            await SetPowerModeCoreAsync(
+                scene.Profile,
+                showOsd: false,
+                trigger: $"scene:{scene.Name}",
+                notifyStateChanged: false,
+                targetFanMode: sceneFan).ConfigureAwait(false);
+        }
+        else if (sceneFan is { } fanOnly)
+        {
+            await SetFanModeCoreAsync(fanOnly, notifyStateChanged: false, trigger: $"scene:{scene.Name}").ConfigureAwait(false);
         }
 
-        if (scene.SetAudio && !string.IsNullOrWhiteSpace(scene.Audio))
-            await SetDtsPresetCoreAsync(scene.Audio, notifyStateChanged: false).ConfigureAwait(false);
+        if (!SkipHostSideEffectsForTest)
+        {
+            if (scene.SetCpu && scene.CpuBoost >= 0)
+                await CpuPowerManager.ApplyBoostModeAsync(IsAcPower, scene.CpuBoost).ConfigureAwait(false);
+
+            if (scene.SetGpu && _gpuManager != null)
+            {
+                var targetProfile = scene.SetProfile ? scene.Profile : CurrentProfile;
+                SettingsManager.Save($"GpuCore_{targetProfile}", scene.GpuCore);
+                SettingsManager.Save($"GpuMem_{targetProfile}", scene.GpuMemory);
+                _gpuManager.TrySetClocks(scene.GpuCore, scene.GpuMemory, out _, $"scene:{scene.Name}");
+                if (scene.GpuThermal > 0)
+                {
+                    GpuThermalTarget.SaveFor(targetProfile, scene.GpuThermal);
+                    GpuThermalTarget.Apply(scene.GpuThermal);
+                }
+                if (scene.GpuClock > 0)
+                {
+                    GpuClockLimit.SaveFor(targetProfile, scene.GpuClock);
+                    GpuClockLimit.Apply(scene.GpuClock, scene.GpuCore);
+                }
+            }
+
+            if (scene.SetAudio && !string.IsNullOrWhiteSpace(scene.Audio))
+                await SetDtsPresetCoreAsync(scene.Audio, notifyStateChanged: false).ConfigureAwait(false);
+        }
 
         StateChanged?.Invoke();
         if (OsdToastsEnabled)
@@ -1297,7 +1444,15 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     {
                         _antiThrottle.Reset();
                         _antiThrottleOverridingAuto = false;
-                        await SetFansHardwareAsync(FanProfile.Auto).ConfigureAwait(false);
+                        bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, ct).ConfigureAwait(false);
+                        LogFanStateTransition(
+                            AppFanMode.Auto,
+                            antiThrottleActive: false,
+                            fansLocked: true,
+                            CurrentProfile,
+                            trigger: "mode-lock",
+                            writeSucceeded: ok,
+                            isTick: true);
                     }
                 }
                 finally { _powerGate.Release(); }
@@ -1311,7 +1466,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 {
                     if (IsDisposed || ct.IsCancellationRequested) return;
                     if (CurrentFanMode == AppFanMode.Custom && !AcerWmiManager.FansLockedForMode(CurrentProfile))
-                        await ApplyCustomCurveForCurrentTempsAsync().ConfigureAwait(false);
+                        await ApplyCustomCurveForCurrentTempsAsync(CurrentProfile, trigger: "tick", settleDelayMs: 0, isTick: true, ct: ct).ConfigureAwait(false);
                 }
                 finally { _powerGate.Release(); }
             }
@@ -1330,7 +1485,15 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                         if (AntiThrottleEnabled && CurrentFanMode == AppFanMode.Auto && !AcerWmiManager.FansLockedForMode(CurrentProfile))
                         {
                             _antiThrottleOverridingAuto = true;
-                            await SetCustomFansHardwareAsync(at.CpuBoostPercent, at.GpuBoostPercent).ConfigureAwait(false);
+                            bool ok = await SetCustomFansHardwareAsync(at.CpuBoostPercent, at.GpuBoostPercent, settleDelayMs: 0, ct).ConfigureAwait(false);
+                            LogFanStateTransition(
+                                AppFanMode.Auto,
+                                antiThrottleActive: true,
+                                fansLocked: false,
+                                CurrentProfile,
+                                trigger: "anti-throttle:engage",
+                                writeSucceeded: ok,
+                                isTick: true);
                         }
                     }
                     finally { _powerGate.Release(); }
@@ -1346,7 +1509,15 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                         if (!AcerWmiManager.FansLockedForMode(CurrentProfile) && _antiThrottleOverridingAuto)
                         {
                             _antiThrottleOverridingAuto = false;
-                            await SetFansHardwareAsync(FanProfile.Auto).ConfigureAwait(false);
+                            bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, ct).ConfigureAwait(false);
+                            LogFanStateTransition(
+                                AppFanMode.Auto,
+                                antiThrottleActive: false,
+                                fansLocked: false,
+                                CurrentProfile,
+                                trigger: "anti-throttle:release",
+                                writeSucceeded: ok,
+                                isTick: true);
                         }
                     }
                     finally { _powerGate.Release(); }
@@ -1429,6 +1600,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         _antiThrottle.Reset();
         _antiThrottleOverridingAuto = false;
         _lastCurveApplyUtc = DateTime.MinValue;
+        lock (_fanLogGate)
+        {
+            _lastLoggedFanState = null;
+            _fanWriteFailureLogged = false;
+        }
 
         var token = _stopToken;
         _ = Task.Run(() => HandleResumeAsync(token), token);
@@ -1450,12 +1626,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 var clamped = AcerWmiManager.ClampModeForSource(CurrentProfile, online);
                 CurrentProfile = clamped;
 
-                await AcerWmiManager.SetPowerModeAsync(clamped).ConfigureAwait(false);
+                await SetPowerModeHardwareAsync(clamped).ConfigureAwait(false);
 
                 if (BatteryLimit80Enabled)
                     await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
 
-                await ApplyEffectiveFanModeLockedAsync(clamped).ConfigureAwait(false);
+                await ApplyEffectiveFanModeLockedAsync(clamped, trigger: "resume", settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
 
                 await CpuPowerManager.ApplyProfileLimitsAsync(clamped, online).ConfigureAwait(false);
                 if (IsAmdCpu)
@@ -1653,7 +1829,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 bool acquired = _powerGate.Wait(TimeSpan.FromSeconds(2));
                 try
                 {
-                    AcerWmiManager.SetFansAsync(FanProfile.Auto).Wait(TimeSpan.FromSeconds(2));
+                    var restoreTask = SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, CancellationToken.None);
+                    bool completed = restoreTask.Wait(TimeSpan.FromSeconds(2));
+                    bool ok = completed && restoreTask.IsCompletedSuccessfully && restoreTask.Result;
+                    LogFanStateTransition(
+                        AppFanMode.Auto,
+                        antiThrottleActive: false,
+                        fansLocked: AcerWmiManager.FansLockedForMode(CurrentProfile),
+                        CurrentProfile,
+                        trigger: "dispose",
+                        writeSucceeded: ok,
+                        isTick: false);
                 }
                 finally
                 {

@@ -125,6 +125,22 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                 ? output
                 : null);
 
+    public bool TryInvokeGamingRaw(string methodName, ulong input, out ulong? output)
+    {
+        var (ok, raw) = RunLocked(() =>
+        {
+            var invoked = TryInvokeGamingCoreLocked(
+                methodName,
+                input.ToString(),
+                readOutput: true,
+                logFailure: true,
+                out var value);
+            return (invoked, value);
+        });
+        output = raw;
+        return ok;
+    }
+
     public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true) =>
         RunLocked(() =>
             TryInvokeGamingCoreLocked(methodName, input, readOutput: true, logFailure: logFailure, out var output)

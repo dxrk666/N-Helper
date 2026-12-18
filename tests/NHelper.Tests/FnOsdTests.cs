@@ -1057,6 +1057,11 @@ public class FnOsdTests
         public bool IsGamingAvailable() => false;
         public bool InvokeGaming(string methodName, ulong input) => false;
         public ulong? InvokeGamingRaw(string methodName, ulong input) => null;
+        public bool TryInvokeGamingRaw(string methodName, ulong input, out ulong? output)
+        {
+            output = null;
+            return false;
+        }
         public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true) => null;
         public ulong? ReadGamingSensorRaw(uint address) => null;
         public ulong? ReadGamingScalar(string methodName, ulong input) => null;

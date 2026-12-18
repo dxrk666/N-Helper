@@ -22,6 +22,7 @@ internal interface IAcerWmiTransport
     bool IsGamingAvailable();
     bool InvokeGaming(string methodName, ulong input);
     ulong? InvokeGamingRaw(string methodName, ulong input);
+    bool TryInvokeGamingRaw(string methodName, ulong input, out ulong? output);
     ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true);
     ulong? ReadGamingSensorRaw(uint address);
     ulong? ReadGamingScalar(string methodName, ulong input);

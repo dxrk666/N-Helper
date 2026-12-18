@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Enums;
@@ -9,63 +10,217 @@ namespace NHelper.Managers.Acer;
 
 internal sealed class AcerFanTelemetryService
 {
+    internal const int PowerModeFanSettleMs = 28;
+    internal const int AutoReadbackSettleMs = 28;
+    internal const int AutoRetryDelayMs = 30;
+
     private readonly IAcerWmiTransport _transport;
     private readonly Func<bool> _isTurboSupported;
+    private readonly Func<int, CancellationToken, Task> _delayAsync;
+    private readonly object _readbackCacheGate = new();
+    private bool? _hasGetGamingFanBehavior;
+    private bool _unrecognizedAutoReadbackLogged;
     private bool _telemetryFailureLogged;
 
     public AcerFanTelemetryService(
         IAcerWmiTransport transport,
-        Func<bool>? isTurboSupported = null)
+        Func<bool>? isTurboSupported = null,
+        Func<int, CancellationToken, Task>? delayAsync = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _isTurboSupported = isTurboSupported ?? (() => false);
+        _delayAsync = delayAsync ?? (static (ms, ct) => Task.Delay(ms, ct));
     }
 
-    public Task<bool> SetFansAsync(FanProfile profile)
+    public async Task<bool> SetFansAsync(FanProfile profile, int settleDelayMs = 0, CancellationToken ct = default)
     {
-        return Task.Run(() =>
+        if (settleDelayMs > 0)
+            await _delayAsync(settleDelayMs, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        var writeOk = await Task.Run(() =>
         {
             return _transport.ExecuteLocked(() =>
             {
                 switch (profile)
                 {
                     case FanProfile.Auto:
-                        return _transport.InvokeGaming(AcerWmiProtocol.SetGamingFanBehavior, AcerWmiProtocol.FanBehaviorAuto);
+                        return InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorAuto);
 
                     case FanProfile.Max:
-                        return _transport.InvokeGaming(AcerWmiProtocol.SetGamingFanBehavior, AcerWmiProtocol.FanBehaviorMax);
+                        return InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorMax);
 
                     default:
                         // Legacy Quiet/Medium values act as a fixed custom percentage.
                         var speed = FanSafety.Clamp((int)profile);
-                        var behavior = _transport.InvokeGaming(AcerWmiProtocol.SetGamingFanBehavior, AcerWmiProtocol.FanBehaviorCustom);
+                        var behavior = InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorCustom);
                         var cpu = InvokeFanSpeed(AcerWmiProtocol.CpuFanDevice, speed);
                         var gpuA = InvokeFanSpeed(AcerWmiProtocol.GpuFanDeviceA, speed);
                         var gpuB = InvokeFanSpeed(AcerWmiProtocol.GpuFanDeviceB, speed);
                         return behavior && cpu && gpuA && gpuB;
                 }
             });
-        });
+        }).ConfigureAwait(false);
+
+        if (!writeOk || profile != FanProfile.Auto || ct.IsCancellationRequested || !SupportsFanBehaviorReadback())
+            return writeOk;
+
+        try
+        {
+            await _delayAsync(AutoReadbackSettleMs, ct).ConfigureAwait(false);
+            var (queryInput, raw) = await Task.Run(() =>
+                _transport.ExecuteLocked(ReadAutoFanBehaviorLocked)).ConfigureAwait(false);
+            var interpreted = TryInterpretAutoReadback(raw);
+            if (interpreted == true)
+                return true;
+
+            if (interpreted == null)
+            {
+                bool shouldLog;
+                lock (_readbackCacheGate)
+                {
+                    shouldLog = !_unrecognizedAutoReadbackLogged;
+                    _unrecognizedAutoReadbackLogged = true;
+                }
+
+                if (shouldLog)
+                {
+                    Logger.Info(
+                        $"WMI: GetGamingFanBehavior(0x{queryInput:X}) returned {(raw is { } r ? $"0x{r:X}" : "null")} " +
+                        "after Auto write; readback format unrecognized/unsupported, skipping retry.");
+                }
+
+                return true;
+            }
+
+            Logger.Warn(
+                $"WMI: SetGamingFanBehavior(Auto) readback mismatch (gmInput=0x{queryInput:X}, gmOutput=0x{raw!.Value:X}); retrying Auto once.");
+
+            await _delayAsync(AutoRetryDelayMs, ct).ConfigureAwait(false);
+            var retryWriteOk = await Task.Run(() =>
+                _transport.ExecuteLocked(() => InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorAuto))).ConfigureAwait(false);
+            if (!retryWriteOk)
+                return false;
+
+            await _delayAsync(AutoReadbackSettleMs, ct).ConfigureAwait(false);
+            var (retryQueryInput, retryRaw) = await Task.Run(() =>
+                _transport.ExecuteLocked(ReadAutoFanBehaviorLocked)).ConfigureAwait(false);
+            if (TryInterpretAutoReadback(retryRaw) == false)
+            {
+                Logger.Warn(
+                    $"WMI: SetGamingFanBehavior(Auto) still mismatched after retry (gmInput=0x{retryQueryInput:X}, gmOutput=0x{retryRaw!.Value:X}).");
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return true;
+        }
     }
 
-    public Task<bool> SetCustomFansAsync(int cpuSpeed, int gpuSpeed)
+    public async Task<bool> SetCustomFansAsync(int cpuSpeed, int gpuSpeed, int settleDelayMs = 0, CancellationToken ct = default)
     {
         // Clamp at the hardware boundary as well as in the UI so a stale registry value
         // or curve cannot request 0% or an out-of-range speed.
         cpuSpeed = FanSafety.Clamp(cpuSpeed);
         gpuSpeed = FanSafety.Clamp(gpuSpeed);
 
-        return Task.Run(() =>
+        if (settleDelayMs > 0)
+            await _delayAsync(settleDelayMs, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        return await Task.Run(() =>
         {
             return _transport.ExecuteLocked(() =>
             {
-                var behavior = _transport.InvokeGaming(AcerWmiProtocol.SetGamingFanBehavior, AcerWmiProtocol.FanBehaviorCustom);
+                var behavior = InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorCustom);
                 var cpu = InvokeFanSpeed(AcerWmiProtocol.CpuFanDevice, cpuSpeed);
                 var gpuA = InvokeFanSpeed(AcerWmiProtocol.GpuFanDeviceA, gpuSpeed);
                 var gpuB = InvokeFanSpeed(AcerWmiProtocol.GpuFanDeviceB, gpuSpeed);
                 return behavior && cpu && gpuA && gpuB;
             });
-        });
+        }).ConfigureAwait(false);
+    }
+
+    internal static bool? TryInterpretAutoReadback(ulong? raw)
+    {
+        if (raw is not { } value)
+            return null;
+        if ((value & AcerWmiProtocol.ByteMask) != 0)
+            return null;
+        if ((value >> 16) != 0)
+            return null;
+
+        var modeByte = (byte)((value >> 8) & 0xFF);
+        if (modeByte == 0x00 || (modeByte & 0x3C) != 0)
+            return null;
+
+        var cpuMode = modeByte & 0x03;
+        var gpuMode = (modeByte >> 6) & 0x03;
+
+        if (cpuMode is 2 or 3 || gpuMode is 2 or 3)
+            return false;
+        if (cpuMode == 1 || gpuMode == 1)
+            return true;
+
+        return null;
+    }
+
+    private bool InvokeFanBehaviorLocked(ulong payload)
+    {
+        if (!_transport.TryInvokeGamingRaw(AcerWmiProtocol.SetGamingFanBehavior, payload, out var raw))
+            return false;
+
+        if (raw is { } value && (value & AcerWmiProtocol.ByteMask) != 0)
+        {
+            Logger.Warn($"WMI: SetGamingFanBehavior(0x{payload:X}) rejected by firmware (gmOutput=0x{value:X}).");
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool SupportsFanBehaviorReadback()
+    {
+        lock (_readbackCacheGate)
+        {
+            if (_hasGetGamingFanBehavior is { } cached)
+                return cached;
+        }
+
+        if (!_transport.TryGetClassMethods(AcerWmiProtocol.GamingClass, out var methods))
+            return false;
+
+        var present = false;
+        foreach (var method in methods)
+        {
+            if (string.Equals(method, AcerWmiProtocol.GetGamingFanBehavior, StringComparison.OrdinalIgnoreCase))
+            {
+                present = true;
+                break;
+            }
+        }
+
+        lock (_readbackCacheGate)
+        {
+            _hasGetGamingFanBehavior = present;
+        }
+
+        return present;
+    }
+
+    private (uint QueryInput, ulong? Raw) ReadAutoFanBehaviorLocked()
+    {
+        var query = AcerWmiProtocol.FanBehaviorQueryAll;
+        var raw = _transport.ReadGamingMethod(AcerWmiProtocol.GetGamingFanBehavior, query, logFailure: false);
+        if (raw is { } value && (value & AcerWmiProtocol.ByteMask) != 0)
+        {
+            query = AcerWmiProtocol.FanBehaviorQueryCpu;
+            raw = _transport.ReadGamingMethod(AcerWmiProtocol.GetGamingFanBehavior, query, logFailure: false);
+        }
+
+        return (query, raw);
     }
 
     public (int CpuTemp, int CpuRpm, int GpuTemp, int GpuRpm) GetSystemTelemetry()

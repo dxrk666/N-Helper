@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Enums;
 using NHelper.Managers.Acer;
@@ -94,8 +95,14 @@ public static class AcerWmiManager
     public static Task<bool> SetFansAsync(FanProfile profile) =>
         FanTelemetry.SetFansAsync(profile);
 
+    internal static Task<bool> SetFansAsync(FanProfile profile, int settleDelayMs, CancellationToken ct = default) =>
+        FanTelemetry.SetFansAsync(profile, settleDelayMs, ct);
+
     public static Task<bool> SetCustomFansAsync(int cpuSpeed, int gpuSpeed) =>
         FanTelemetry.SetCustomFansAsync(cpuSpeed, gpuSpeed);
+
+    internal static Task<bool> SetCustomFansAsync(int cpuSpeed, int gpuSpeed, int settleDelayMs, CancellationToken ct = default) =>
+        FanTelemetry.SetCustomFansAsync(cpuSpeed, gpuSpeed, settleDelayMs, ct);
 
     public static (int CpuTemp, int CpuRpm, int GpuTemp, int GpuRpm) GetSystemTelemetry() =>
         FanTelemetry.GetSystemTelemetry();

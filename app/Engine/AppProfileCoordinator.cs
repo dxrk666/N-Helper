@@ -35,6 +35,7 @@ internal interface IAppProfileHost
     int CurrentRefreshHz { get; }
 
     Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger);
+    Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger);
     Task SetFanModeAsync(AppFanMode mode);
     Task ApplySceneAsync(Scene scene);
     Task SetDtsPresetAsync(string presetKey);
@@ -220,13 +221,10 @@ internal sealed class AppProfileCoordinator : IDisposable
 
     public async Task RestorePreRuleSnapshotAsync(AppPreRuleSnapshot snap, bool restoreRefresh, bool restoreSmu)
     {
-        await _host.SetPowerModeAsync(snap.Profile, showOsd: true, trigger: "app:restore").ConfigureAwait(false);
+        await _host.SetPowerAndFanModeAsync(snap.Profile, snap.FanMode, showOsd: true, trigger: "app:restore").ConfigureAwait(false);
 
         if (restoreSmu && !_host.IsPreviewMode && _host.IsAmdCpu)
             await _host.RestoreDefaultAmdSmuIfUnmanagedAsync(snap.Profile).ConfigureAwait(false);
-
-        if (_host.CurrentFanMode != snap.FanMode)
-            await _host.SetFanModeAsync(snap.FanMode).ConfigureAwait(false);
 
         if (restoreRefresh)
         {

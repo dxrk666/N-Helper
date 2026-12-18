@@ -16,6 +16,17 @@ public class AcerWmiServicesTests
     private const uint TestKeyboardReadInput = (TestHotkey << 8) | 0x80001u;
 
     [Fact]
+    public void Protocol_FanBehaviorConstants_MatchHardwareContract()
+    {
+        Assert.Equal(0x41000FUL, AcerWmiProtocol.FanBehaviorAuto);
+        Assert.Equal(0x82000FUL, AcerWmiProtocol.FanBehaviorMax);
+        Assert.Equal(0xC3000FUL, AcerWmiProtocol.FanBehaviorCustom);
+        Assert.Equal(0x0Fu, AcerWmiProtocol.FanBehaviorQueryAll);
+        Assert.Equal(0x01u, AcerWmiProtocol.FanBehaviorQueryCpu);
+        Assert.Equal("GetGamingFanBehavior", AcerWmiProtocol.GetGamingFanBehavior);
+    }
+
+    [Fact]
     public void FanTelemetry_GetSystemTelemetry_ExtractsMaskedValuesAndSkipsFallbacks()
     {
         var transport = new FakeAcerWmiTransport();
@@ -135,6 +146,310 @@ public class AcerWmiServicesTests
 
         Assert.Equal(1, transport.InvalidateGamingCalls);
         Assert.Equal((60, 2400, 58, 2200), telemetry);
+    }
+
+    [Theory]
+    [InlineData(false, null, false)]
+    [InlineData(true, null, true)]
+    [InlineData(true, 0x0000UL, true)]
+    [InlineData(true, 0x4100UL, true)]
+    [InlineData(true, 0x00E1UL, false)]
+    [InlineData(true, 0x4101UL, false)]
+    public async Task FanTelemetry_SetFansAsync_TryInvokeGamingRawMatrix_HonorsInvocationAndStatusByte(
+        bool invoked,
+        ulong? rawOutput,
+        bool expectedResult)
+    {
+        var transport = new FakeAcerWmiTransport
+        {
+            RawGamingTryInvoker = (_, _) => (invoked, rawOutput)
+        };
+        var service = new AcerFanTelemetryService(transport, delayAsync: (_, _) => Task.CompletedTask);
+
+        var autoOk = await service.SetFansAsync(FanProfile.Auto);
+        var maxOk = await service.SetFansAsync(FanProfile.Max);
+        var customOk = await service.SetCustomFansAsync(65, 70);
+
+        Assert.Equal(expectedResult, autoOk);
+        Assert.Equal(expectedResult, maxOk);
+        Assert.Equal(expectedResult, customOk);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAndCustomFans_SettleDelayExecutesOutsideExecuteLockedBeforeWrites()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var events = new List<string>();
+        transport.RawGamingTryInvoker = (method, input) =>
+        {
+            Assert.True(transport.IsInsideExecuteLocked);
+            events.Add($"write:{method}:0x{input:X}");
+            return (true, 0x0000UL);
+        };
+
+        var service = new AcerFanTelemetryService(
+            transport,
+            delayAsync: (ms, _) =>
+            {
+                Assert.False(transport.IsInsideExecuteLocked);
+                events.Add($"delay:{ms}");
+                return Task.CompletedTask;
+            });
+
+        Assert.True(await service.SetFansAsync(FanProfile.Auto, settleDelayMs: AcerFanTelemetryService.PowerModeFanSettleMs));
+        Assert.Equal(
+            new[]
+            {
+                $"delay:{AcerFanTelemetryService.PowerModeFanSettleMs}",
+                $"write:{AcerWmiProtocol.SetGamingFanBehavior}:0x{AcerWmiProtocol.FanBehaviorAuto:X}"
+            },
+            events);
+
+        events.Clear();
+        Assert.True(await service.SetCustomFansAsync(60, 65, settleDelayMs: AcerFanTelemetryService.PowerModeFanSettleMs));
+        Assert.Equal(
+            new[]
+            {
+                $"delay:{AcerFanTelemetryService.PowerModeFanSettleMs}",
+                $"write:{AcerWmiProtocol.SetGamingFanBehavior}:0x{AcerWmiProtocol.FanBehaviorCustom:X}"
+            },
+            events);
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(0x0000UL, null)]
+    [InlineData(0x4101UL, null)]
+    [InlineData(0x00E1UL, null)]
+    [InlineData(0x01_4100UL, null)]
+    [InlineData(0x0400UL, null)]
+    [InlineData(0x1000UL, null)]
+    [InlineData(0x3C00UL, null)]
+    [InlineData(0x4100UL, true)]
+    [InlineData(0x0100UL, true)]
+    [InlineData(0x4000UL, true)]
+    [InlineData(0x8200UL, false)]
+    [InlineData(0xC300UL, false)]
+    [InlineData(0x8100UL, false)]
+    [InlineData(0x4300UL, false)]
+    [InlineData(0x0200UL, false)]
+    [InlineData(0x0300UL, false)]
+    [InlineData(0x8000UL, false)]
+    [InlineData(0xC000UL, false)]
+    public void FanTelemetry_TryInterpretAutoReadback_ClassifiesKnownAndUnknownPayloads(ulong? raw, bool? expected)
+    {
+        Assert.Equal(expected, AcerFanTelemetryService.TryInterpretAutoReadback(raw));
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Auto_WhenGetGamingFanBehaviorAbsent_SkipsReadbackCompletely()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] =
+        [
+            AcerWmiProtocol.SetGamingFanBehavior,
+            AcerWmiProtocol.SetGamingFanSpeed
+        ];
+
+        var delays = new List<int>();
+        var service = new AcerFanTelemetryService(
+            transport,
+            delayAsync: (ms, _) => { delays.Add(ms); return Task.CompletedTask; });
+
+        Assert.True(await service.SetFansAsync(FanProfile.Auto));
+        Assert.Empty(transport.GamingMethodReadCalls);
+        Assert.Empty(delays);
+        Assert.Single(transport.GamingInvocations);
+
+        // Also when TryGetClassMethods fails (class missing from ClassMethods), never calls ReadGamingMethod.
+        var missingClassTransport = new FakeAcerWmiTransport();
+        var missingClassService = new AcerFanTelemetryService(
+            missingClassTransport,
+            delayAsync: (ms, _) => { delays.Add(ms); return Task.CompletedTask; });
+
+        Assert.True(await missingClassService.SetFansAsync(FanProfile.Auto));
+        Assert.Empty(missingClassTransport.GamingMethodReadCalls);
+        Assert.Empty(delays);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Auto_ConfirmedReadback_WritesOnceAndDelaysOutsideGate()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] =
+        [
+            AcerWmiProtocol.SetGamingFanBehavior,
+            AcerWmiProtocol.GetGamingFanBehavior
+        ];
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll)] = 0x4100UL;
+
+        var delays = new List<int>();
+        var service = new AcerFanTelemetryService(
+            transport,
+            delayAsync: (ms, _) =>
+            {
+                Assert.False(transport.IsInsideExecuteLocked);
+                delays.Add(ms);
+                return Task.CompletedTask;
+            });
+
+        var ok = await service.SetFansAsync(FanProfile.Auto);
+
+        Assert.True(ok);
+        Assert.Equal(
+            new[] { (AcerWmiProtocol.SetGamingFanBehavior, AcerWmiProtocol.FanBehaviorAuto) },
+            transport.GamingInvocations);
+        Assert.Equal(
+            new[] { (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll, false) },
+            transport.GamingMethodReadCalls);
+        Assert.Equal(new[] { AcerFanTelemetryService.AutoReadbackSettleMs }, delays);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Auto_QueryAllNonZeroStatus_FallsBackToQueryCpuNeverZero()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll)] = 0x0001UL;
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryCpu)] = 0x0100UL;
+
+        var service = new AcerFanTelemetryService(transport, delayAsync: (_, _) => Task.CompletedTask);
+
+        var ok = await service.SetFansAsync(FanProfile.Auto);
+
+        Assert.True(ok);
+        Assert.Single(transport.GamingInvocations);
+        Assert.Equal(
+            new[]
+            {
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll, false),
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryCpu, false)
+            },
+            transport.GamingMethodReadCalls);
+        Assert.DoesNotContain(transport.GamingMethodReadCalls, call => call.Input == 0u);
+    }
+
+    [Theory]
+    [InlineData(0x0000UL)]
+    [InlineData(null)]
+    public async Task FanTelemetry_SetFansAsync_Auto_UnrecognizedReadback_SkipsRetryAndReturnsTrue(ulong? readbackRaw)
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
+        transport.GamingMethodReader = (_, _, _) => readbackRaw;
+
+        var delays = new List<int>();
+        var service = new AcerFanTelemetryService(
+            transport,
+            delayAsync: (ms, _) => { delays.Add(ms); return Task.CompletedTask; });
+
+        var ok = await service.SetFansAsync(FanProfile.Auto);
+
+        Assert.True(ok);
+        Assert.Single(transport.GamingInvocations);
+        Assert.Single(transport.GamingMethodReadCalls);
+        Assert.Equal(new[] { AcerFanTelemetryService.AutoReadbackSettleMs }, delays);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Auto_MismatchRetriesOnceAndRecoversToAuto()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
+        int readCount = 0;
+        transport.GamingMethodReader = (method, input, _) =>
+        {
+            Assert.Equal(AcerWmiProtocol.GetGamingFanBehavior, method);
+            Assert.Equal(AcerWmiProtocol.FanBehaviorQueryAll, input);
+            readCount++;
+            return readCount == 1 ? 0x8200UL : 0x4100UL;
+        };
+
+        var delays = new List<int>();
+        var service = new AcerFanTelemetryService(
+            transport,
+            delayAsync: (ms, _) =>
+            {
+                Assert.False(transport.IsInsideExecuteLocked);
+                delays.Add(ms);
+                return Task.CompletedTask;
+            });
+
+        var ok = await service.SetFansAsync(FanProfile.Auto);
+
+        Assert.True(ok);
+        Assert.Equal(2, transport.GamingInvocations.Count);
+        Assert.All(transport.GamingInvocations, call =>
+            Assert.Equal((AcerWmiProtocol.SetGamingFanBehavior, AcerWmiProtocol.FanBehaviorAuto), call));
+        Assert.Equal(2, transport.GamingMethodReadCalls.Count);
+        Assert.Equal(
+            new[]
+            {
+                AcerFanTelemetryService.AutoReadbackSettleMs,
+                AcerFanTelemetryService.AutoRetryDelayMs,
+                AcerFanTelemetryService.AutoReadbackSettleMs
+            },
+            delays);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Auto_PersistentMismatchCapsAtTwoWritesAndReturnsTrue()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll)] = 0xC300UL;
+
+        var service = new AcerFanTelemetryService(transport, delayAsync: (_, _) => Task.CompletedTask);
+
+        var ok = await service.SetFansAsync(FanProfile.Auto);
+
+        Assert.True(ok);
+        Assert.Equal(2, transport.GamingInvocations.Count);
+        Assert.Equal(2, transport.GamingMethodReadCalls.Count);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Auto_RetryWriteRejectedByFirmware_ReturnsFalseWithoutSecondReadback()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll)] = 0x8200UL;
+
+        int writeAttempt = 0;
+        transport.RawGamingTryInvoker = (_, _) =>
+        {
+            writeAttempt++;
+            return writeAttempt == 1 ? (true, 0x0000UL) : (true, 0x00E1UL);
+        };
+
+        var service = new AcerFanTelemetryService(transport, delayAsync: (_, _) => Task.CompletedTask);
+
+        var ok = await service.SetFansAsync(FanProfile.Auto);
+
+        Assert.False(ok);
+        Assert.Equal(2, transport.GamingInvocations.Count);
+        Assert.Single(transport.GamingMethodReadCalls);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Max_SkipsReadbackEvenWhenMethodPresent()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
+
+        var delays = new List<int>();
+        var service = new AcerFanTelemetryService(
+            transport,
+            delayAsync: (ms, _) => { delays.Add(ms); return Task.CompletedTask; });
+
+        var ok = await service.SetFansAsync(FanProfile.Max);
+
+        Assert.True(ok);
+        Assert.Equal(
+            new[] { (AcerWmiProtocol.SetGamingFanBehavior, AcerWmiProtocol.FanBehaviorMax) },
+            transport.GamingInvocations);
+        Assert.Empty(transport.GamingMethodReadCalls);
+        Assert.Empty(delays);
     }
 
     [Theory]
@@ -733,6 +1048,9 @@ public class AcerWmiServicesTests
 
     private sealed class FakeAcerWmiTransport : IAcerWmiTransport
     {
+        private int _executeLockedDepth;
+        public bool IsInsideExecuteLocked => Volatile.Read(ref _executeLockedDepth) > 0;
+
         public bool HardwareSupported { get; set; } = true;
         public bool GamingAvailable { get; set; } = true;
         public bool ActionClassPresent { get; set; } = true;
@@ -741,7 +1059,10 @@ public class AcerWmiServicesTests
         public Func<uint, ulong?>? SensorReader { get; set; }
 
         public Dictionary<(string Method, uint Input), ulong> GamingMethodReads { get; } = new();
+        public List<(string Method, uint Input, bool LogFailure)> GamingMethodReadCalls { get; } = new();
+        public Func<string, uint, bool, ulong?>? GamingMethodReader { get; set; }
         public Dictionary<(string Method, ulong Input), ulong?> RawGamingInvocations { get; } = new();
+        public Func<string, ulong, (bool Invoked, ulong? Output)>? RawGamingTryInvoker { get; set; }
         public Func<string, ulong, bool>? GamingInvoker { get; set; }
 
         public Dictionary<uint, ulong> ActionReadValues { get; } = new();
@@ -761,7 +1082,20 @@ public class AcerWmiServicesTests
         public void InvalidateConnections() { }
         public void InvalidateGaming() => InvalidateGamingCalls++;
         public void InvalidateBattery() => InvalidateBatteryCalls++;
-        public T ExecuteLocked<T>(Func<T> action) => action();
+
+        public T ExecuteLocked<T>(Func<T> action)
+        {
+            Interlocked.Increment(ref _executeLockedDepth);
+            try
+            {
+                return action();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _executeLockedDepth);
+            }
+        }
+
         public bool IsGamingAvailable() => GamingAvailable;
 
         public bool InvokeGaming(string methodName, ulong input)
@@ -776,8 +1110,36 @@ public class AcerWmiServicesTests
             return RawGamingInvocations.TryGetValue((methodName, input), out var result) ? result : null;
         }
 
-        public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true) =>
-            GamingMethodReads.TryGetValue((methodName, input), out var value) ? value : null;
+        public bool TryInvokeGamingRaw(string methodName, ulong input, out ulong? output)
+        {
+            GamingInvocations.Add((methodName, input));
+            if (RawGamingTryInvoker != null)
+            {
+                var (invoked, result) = RawGamingTryInvoker(methodName, input);
+                output = result;
+                return invoked;
+            }
+            if (RawGamingInvocations.TryGetValue((methodName, input), out var raw))
+            {
+                output = raw;
+                return true;
+            }
+            if (GamingInvoker != null)
+            {
+                output = null;
+                return GamingInvoker(methodName, input);
+            }
+            output = null;
+            return true;
+        }
+
+        public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true)
+        {
+            GamingMethodReadCalls.Add((methodName, input, logFailure));
+            if (GamingMethodReader != null)
+                return GamingMethodReader(methodName, input, logFailure);
+            return GamingMethodReads.TryGetValue((methodName, input), out var value) ? value : null;
+        }
 
         public ulong? ReadGamingSensorRaw(uint address)
         {
