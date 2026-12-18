@@ -12,6 +12,8 @@ namespace NHelper.Ui;
 /// <summary>
 /// Offscreen visual screenshot capture:
 /// --capture &lt;target&gt; &lt;output.png&gt; [dark|light] [ru|en] [orange|red|blue|emerald] [amd|intel-rgb|predator|igpu] [services|services-disabled]
+/// Targets: main, side-by-side, fans-cpu, fans-gpu, fans-pawn, extra, extra-profiles, extra-keys,
+/// extra-overlay, extra-system, extra-look, osd, logo, overlay-compact, overlay-card, overlay-card-d3, overlay-frameless.
 /// Uses in-memory theme/accent/language overrides so live HKCU\Software\NHelper settings are never modified.
 /// </summary>
 public static class UiCapture
@@ -30,10 +32,11 @@ public static class UiCapture
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            bool isLight = string.Equals(themeArg, "light", StringComparison.OrdinalIgnoreCase);
             if (!string.IsNullOrWhiteSpace(themeArg))
             {
                 NTheme.SetCaptureOverride(
-                    string.Equals(themeArg, "light", StringComparison.OrdinalIgnoreCase)
+                    isLight
                         ? ThemePreference.Light
                         : ThemePreference.Dark);
             }
@@ -55,6 +58,10 @@ public static class UiCapture
             var dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
 
+            string key = target.Trim().ToLowerInvariant();
+            if (TryRenderOverlayTarget(key, outputPath, isLight, accentArg))
+                return 0;
+
             var servicesMode = (servicesArg ?? string.Empty).Trim().ToLowerInvariant() switch
             {
                 "services" or "acer-services" or "banner" or "services-running" => PreviewAcerServicesMode.Running,
@@ -63,7 +70,6 @@ public static class UiCapture
             };
 
             using var engine = new NHelperEngine(previewMode: true, previewProfile: hwProfile, previewAcerServicesMode: servicesMode);
-            string key = target.Trim().ToLowerInvariant();
 
             if (key == "osd")
             {
@@ -179,5 +185,190 @@ public static class UiCapture
 
         form.Hide();
         return bmp;
+    }
+
+    private static bool TryRenderOverlayTarget(string key, string outputPath, bool isLight, string? accentArg)
+    {
+        if (key is not ("overlay-compact" or "overlay-card" or "overlay-card-d3" or "overlay-frameless"))
+            return false;
+
+        // Ensure theme and accent overrides are always populated in memory so NTheme.BrandAccent never reads HKCU.
+        NTheme.SetCaptureOverride(isLight ? ThemePreference.Light : ThemePreference.Dark);
+        if (string.IsNullOrWhiteSpace(accentArg))
+            NTheme.SetAccentCaptureOverride(AccentPreset.NitroOrange);
+
+        const int overlayDpi = 144;
+        const int margin = 16;
+
+        TelemetryOverlayForm.OverlaySettings settings;
+        TelemetryOverlayForm.OverlayTelemetryInput telemetry;
+        float[] cpuHistory;
+        float[] gpuHistory;
+
+        switch (key)
+        {
+            case "overlay-compact":
+                settings = TelemetryOverlayForm.OverlaySettings.Create(
+                    opacityPercent: 85,
+                    scalePercent: 100,
+                    showCpu: true,
+                    showGpu: true,
+                    showIgpu: true,
+                    showFans: true,
+                    showPowerClock: true,
+                    style: OverlayStyle.Compact,
+                    colorMode: OverlayColorMode.Thermal,
+                    showGraph: false,
+                    showLoadBars: false);
+                telemetry = new TelemetryOverlayForm.OverlayTelemetryInput(
+                    CpuTempC: 82,
+                    CpuWatts: 62.0,
+                    CpuClockMhz: 4850,
+                    HasDgpu: true,
+                    DgpuSleepingD3: false,
+                    DgpuTempC: 74,
+                    DgpuWatts: 118.0,
+                    DgpuLoadPct: 86,
+                    IgpuName: null,
+                    IgpuLoadPct: null,
+                    CpuFanRpm: 3400,
+                    GpuFanRpm: 3800,
+                    CpuLoadPct: 68);
+                cpuHistory = Array.Empty<float>();
+                gpuHistory = Array.Empty<float>();
+                break;
+
+            case "overlay-card":
+                settings = TelemetryOverlayForm.OverlaySettings.Create(
+                    opacityPercent: 85,
+                    scalePercent: 100,
+                    showCpu: true,
+                    showGpu: true,
+                    showIgpu: true,
+                    showFans: true,
+                    showPowerClock: true,
+                    style: OverlayStyle.Card,
+                    colorMode: OverlayColorMode.Thermal,
+                    showGraph: true,
+                    showLoadBars: true);
+                telemetry = CreateActiveGamingCardTelemetry();
+                gpuHistory = BuildSparklineSeries(40, minWatts: 72f, maxWatts: 126f, phaseOffset: 0.35);
+                cpuHistory = BuildSparklineSeries(40, minWatts: 38f, maxWatts: 68f, phaseOffset: 1.45);
+                break;
+
+            case "overlay-card-d3":
+                settings = TelemetryOverlayForm.OverlaySettings.Create(
+                    opacityPercent: 85,
+                    scalePercent: 100,
+                    showCpu: true,
+                    showGpu: true,
+                    showIgpu: true,
+                    showFans: true,
+                    showPowerClock: true,
+                    style: OverlayStyle.Card,
+                    colorMode: OverlayColorMode.Thermal,
+                    showGraph: true,
+                    showLoadBars: true);
+                telemetry = new TelemetryOverlayForm.OverlayTelemetryInput(
+                    CpuTempC: 54,
+                    CpuWatts: 19.4,
+                    CpuClockMhz: 3850,
+                    HasDgpu: true,
+                    DgpuSleepingD3: true,
+                    DgpuTempC: 0,
+                    DgpuWatts: null,
+                    DgpuLoadPct: null,
+                    IgpuName: "AMD Radeon(TM) 780M Graphics",
+                    IgpuLoadPct: 18,
+                    CpuFanRpm: 2100,
+                    GpuFanRpm: 0,
+                    CpuLoadPct: 24);
+                gpuHistory = BuildNanSeries(40);
+                cpuHistory = BuildSparklineSeries(40, minWatts: 14f, maxWatts: 24f, phaseOffset: 0.90);
+                break;
+
+            default: // "overlay-frameless"
+                settings = TelemetryOverlayForm.OverlaySettings.Create(
+                    opacityPercent: 0,
+                    scalePercent: 100,
+                    showCpu: true,
+                    showGpu: true,
+                    showIgpu: true,
+                    showFans: true,
+                    showPowerClock: true,
+                    style: OverlayStyle.Card,
+                    colorMode: OverlayColorMode.Thermal,
+                    showGraph: true,
+                    showLoadBars: true);
+                telemetry = CreateActiveGamingCardTelemetry();
+                gpuHistory = BuildSparklineSeries(40, minWatts: 72f, maxWatts: 126f, phaseOffset: 0.35);
+                cpuHistory = BuildSparklineSeries(40, minWatts: 38f, maxWatts: 68f, phaseOffset: 1.45);
+                break;
+        }
+
+        using var overlayBmp = TelemetryOverlayForm.RenderPreviewBitmap(
+            settings,
+            telemetry,
+            cpuHistory,
+            gpuHistory,
+            isAntiCheatPaused: false,
+            dpi: overlayDpi);
+
+        Color matColor = isLight
+            ? Color.FromArgb(0xD8, 0xDD, 0xE6)
+            : Color.FromArgb(0x1C, 0x1F, 0x26);
+
+        using var canvas = new Bitmap(
+            overlayBmp.Width + margin * 2,
+            overlayBmp.Height + margin * 2,
+            PixelFormat.Format32bppArgb);
+
+        using (var g = Graphics.FromImage(canvas))
+        {
+            g.Clear(matColor);
+            g.DrawImage(overlayBmp, margin, margin, overlayBmp.Width, overlayBmp.Height);
+        }
+
+        canvas.Save(outputPath, ImageFormat.Png);
+        return true;
+    }
+
+    private static TelemetryOverlayForm.OverlayTelemetryInput CreateActiveGamingCardTelemetry() =>
+        new(
+            CpuTempC: 84,
+            CpuWatts: 64.0,
+            CpuClockMhz: 4900,
+            HasDgpu: true,
+            DgpuSleepingD3: false,
+            DgpuTempC: 74,
+            DgpuWatts: 118.0,
+            DgpuLoadPct: 88,
+            IgpuName: null,
+            IgpuLoadPct: null,
+            CpuFanRpm: 3400,
+            GpuFanRpm: 3800,
+            CpuLoadPct: 72);
+
+    private static float[] BuildSparklineSeries(int count, float minWatts, float maxWatts, double phaseOffset)
+    {
+        var values = new float[count];
+        float mid = (minWatts + maxWatts) * 0.5f;
+        float span = (maxWatts - minWatts) * 0.5f;
+        for (int i = 0; i < count; i++)
+        {
+            double t = count > 1 ? (double)i / (count - 1) : 0.0;
+            double wave = 0.58 * Math.Sin(t * Math.PI * 2.4 + phaseOffset)
+                        + 0.27 * Math.Sin(t * Math.PI * 5.7 + phaseOffset * 1.7)
+                        + 0.15 * (t * 2.0 - 1.0);
+            values[i] = Math.Clamp(mid + span * (float)wave, minWatts, maxWatts);
+        }
+        return values;
+    }
+
+    private static float[] BuildNanSeries(int count)
+    {
+        var values = new float[count];
+        Array.Fill(values, float.NaN);
+        return values;
     }
 }

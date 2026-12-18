@@ -403,7 +403,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void OnToggleOverlayRequested(bool enabled) => RunOnUi(() => SetOverlayVisible(enabled));
     private void OnRefreshOverlayRequested() => RunOnUi(() => _overlay?.RefreshFromSettings());
     private void OnKeepAwakeRequested(bool disp, bool sys) => RunOnUi(() => KeepAwake.Apply(disp, sys));
-    private void OnAppearanceChanged() => RunOnUi(() => { RefreshTrayIcon(force: true); RebuildTrayMenu(force: false); });
+    private void OnAppearanceChanged() => RunOnUi(() => { RefreshTrayIcon(force: true); RebuildTrayMenu(force: false); _overlay?.RefreshFromSettings(); });
     private void OnLanguageChanged() => RunOnUi(() => { RebuildTrayMenu(force: true); RefreshTrayIcon(force: false); });
 
     private void RunOnUi(Action action)

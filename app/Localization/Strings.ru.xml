@@ -632,6 +632,15 @@
     <sys:String x:Key="NH_OverlayMetricIgpu">Встроенная графика (iGPU)</sys:String>
     <sys:String x:Key="NH_OverlayMetricFans">Обороты вентиляторов (RPM)</sys:String>
     <sys:String x:Key="NH_OverlayMetricPowerClock">Мощность и частота (Вт / ГГц)</sys:String>
+    <sys:String x:Key="NH_OverlayStyle">Стиль оверлея</sys:String>
+    <sys:String x:Key="NH_OverlayStyleCompact">Компактный (1 строка)</sys:String>
+    <sys:String x:Key="NH_OverlayStyleCard">Карточка (2 строки)</sys:String>
+    <sys:String x:Key="NH_OverlayColorMode">Цветовая схема</sys:String>
+    <sys:String x:Key="NH_OverlayColorTheme">Акцент темы</sys:String>
+    <sys:String x:Key="NH_OverlayColorThermal">Термальная</sys:String>
+    <sys:String x:Key="NH_OverlayColorMono">Монохромная</sys:String>
+    <sys:String x:Key="NH_OverlayShowGraph">График мощности (60 с)</sys:String>
+    <sys:String x:Key="NH_OverlayShowLoadBars">Полоски загрузки</sys:String>
     <sys:String x:Key="NH_OsdToasts">Всплывающие уведомления OSD</sys:String>
     <sys:String x:Key="NH_AcerServicesHeader">Фоновые службы Acer</sys:String>
     <sys:String x:Key="NH_AcerStopServices">Остановить и отключить</sys:String>

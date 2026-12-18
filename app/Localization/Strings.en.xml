@@ -632,6 +632,15 @@
     <sys:String x:Key="NH_OverlayMetricIgpu">Integrated GPU (iGPU)</sys:String>
     <sys:String x:Key="NH_OverlayMetricFans">Fan speeds (RPM)</sys:String>
     <sys:String x:Key="NH_OverlayMetricPowerClock">Power &amp; clock (W / GHz)</sys:String>
+    <sys:String x:Key="NH_OverlayStyle">Overlay Style</sys:String>
+    <sys:String x:Key="NH_OverlayStyleCompact">Compact (1 row)</sys:String>
+    <sys:String x:Key="NH_OverlayStyleCard">Card (2 rows)</sys:String>
+    <sys:String x:Key="NH_OverlayColorMode">Color Mode</sys:String>
+    <sys:String x:Key="NH_OverlayColorTheme">Theme Accent</sys:String>
+    <sys:String x:Key="NH_OverlayColorThermal">Thermal</sys:String>
+    <sys:String x:Key="NH_OverlayColorMono">Monochrome</sys:String>
+    <sys:String x:Key="NH_OverlayShowGraph">60s power graph</sys:String>
+    <sys:String x:Key="NH_OverlayShowLoadBars">Load bars</sys:String>
     <sys:String x:Key="NH_OsdToasts">Popup OSD Toasts</sys:String>
     <sys:String x:Key="NH_AcerServicesHeader">Acer Background Services</sys:String>
     <sys:String x:Key="NH_AcerStopServices">Stop &amp; Disable</sys:String>
