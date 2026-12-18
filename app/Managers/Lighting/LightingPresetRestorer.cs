@@ -13,7 +13,9 @@ internal readonly record struct SavedRgbPreset(
     int Brightness,
     int Speed,
     int LidStep,
-    bool IsLegacyArea);
+    bool IsLegacyArea,
+    bool IsPerZone = false,
+    KeyboardColor[]? ZoneColors = null);
 
 /// <summary>
 /// Reads the active keyboard lighting preset parameters and restores the saved lighting state
@@ -38,17 +40,49 @@ internal static class LightingPresetRestorer
         var readInt = getInt ?? SettingsManager.Get;
         var keys = new HashSet<string>(enumerate(), StringComparer.OrdinalIgnoreCase);
 
+        var hasPrimaryZoneKey = false;
+        for (var z = 1; z <= ZoneCount; z++)
+        {
+            if (keys.Contains(NHelperEngine.RgbZoneKey(z)))
+            {
+                hasPrimaryZoneKey = true;
+                break;
+            }
+        }
+
         if (keys.Contains(NHelperEngine.RgbEffectKey) ||
             keys.Contains(NHelperEngine.RgbColorKey) ||
-            keys.Contains(NHelperEngine.RgbBrightnessKey))
+            keys.Contains(NHelperEngine.RgbBrightnessKey) ||
+            keys.Contains(NHelperEngine.RgbPerZoneKey) ||
+            hasPrimaryZoneKey)
         {
+            var effect = AcerKeyboard.ParseEffect(readStr(NHelperEngine.RgbEffectKey, "Static"));
+            var baseColor = KeyboardColor.FromHex(readStr(NHelperEngine.RgbColorKey, "#FF6B00"));
+            var brightness = Math.Clamp(readInt(NHelperEngine.RgbBrightnessKey, 100), 0, 100);
+            var perZone = readInt(NHelperEngine.RgbPerZoneKey, 0) == 1;
+            KeyboardColor[]? zoneColors = null;
+            if (perZone)
+            {
+                var fallbackHex = baseColor.ToHex();
+                zoneColors = new KeyboardColor[ZoneCount];
+                for (var i = 0; i < ZoneCount; i++)
+                {
+                    var raw = readStr(NHelperEngine.RgbZoneKey(i + 1), fallbackHex);
+                    zoneColors[i] = string.IsNullOrWhiteSpace(raw)
+                        ? baseColor
+                        : KeyboardColor.FromHex(raw);
+                }
+            }
+
             return new SavedRgbPreset(
-                AcerKeyboard.ParseEffect(readStr(NHelperEngine.RgbEffectKey, "Static")),
-                KeyboardColor.FromHex(readStr(NHelperEngine.RgbColorKey, "#FF6B00")),
-                Math.Clamp(readInt(NHelperEngine.RgbBrightnessKey, 100), 0, 100),
+                effect,
+                baseColor,
+                brightness,
                 5,
                 3,
-                IsLegacyArea: false);
+                IsLegacyArea: false,
+                IsPerZone: perZone,
+                ZoneColors: zoneColors);
         }
 
         if (keys.Contains("KbLightingSource") &&
@@ -88,13 +122,34 @@ internal static class LightingPresetRestorer
     }
 
     /// <summary>
-    /// The static colours of the preset in use. Reads primary <c>KeyboardRgbColor</c> first,
-    /// falling back to legacy Area Static zones or <c>KbGlobal_Color</c> when unset.
+    /// The static colours of the preset in use. Reads primary 4-zone keys when
+    /// <c>KeyboardRgbPerZone</c> is enabled, then primary <c>KeyboardRgbColor</c>, falling back to
+    /// legacy Area Static zones or <c>KbGlobal_Color</c> when unset.
     /// </summary>
-    internal static KeyboardColor[] BaseColors()
+    internal static KeyboardColor[] BaseColors() =>
+        ResolveBaseColors(SettingsManager.Get, SettingsManager.Get);
+
+    internal static KeyboardColor[] ResolveBaseColors(
+        Func<string, string, string> getString,
+        Func<string, int, int> getInt)
     {
         var colors = new KeyboardColor[ZoneCount];
-        var primaryColor = SettingsManager.Get(NHelperEngine.RgbColorKey, string.Empty);
+        if (getInt(NHelperEngine.RgbPerZoneKey, 0) == 1)
+        {
+            var fallbackRaw = getString(NHelperEngine.RgbColorKey, string.Empty);
+            var fallback = string.IsNullOrWhiteSpace(fallbackRaw)
+                ? KeyboardColor.FromHex("#FF6B00")
+                : KeyboardColor.FromHex(fallbackRaw);
+            var fallbackHex = fallback.ToHex();
+            for (var i = 0; i < ZoneCount; i++)
+            {
+                var raw = getString(NHelperEngine.RgbZoneKey(i + 1), fallbackHex);
+                colors[i] = string.IsNullOrWhiteSpace(raw) ? fallback : KeyboardColor.FromHex(raw);
+            }
+            return colors;
+        }
+
+        var primaryColor = getString(NHelperEngine.RgbColorKey, string.Empty);
         if (!string.IsNullOrWhiteSpace(primaryColor))
         {
             var parsed = KeyboardColor.FromHex(primaryColor);
@@ -102,19 +157,19 @@ internal static class LightingPresetRestorer
             return colors;
         }
 
-        var area = string.Equals(SettingsManager.Get("KbLightingSource", "Global"), "Area",
+        var area = string.Equals(getString("KbLightingSource", "Global"), "Area",
                        StringComparison.OrdinalIgnoreCase)
-                   && string.Equals(SettingsManager.Get("KbStyle", "Static"), "Static",
+                   && string.Equals(getString("KbStyle", "Static"), "Static",
                        StringComparison.OrdinalIgnoreCase);
 
         if (area)
         {
             for (var i = 0; i < ZoneCount; i++)
-                colors[i] = KeyboardColor.FromHex(SettingsManager.Get($"KbZone{i + 1}", "#B388FF"));
+                colors[i] = KeyboardColor.FromHex(getString($"KbZone{i + 1}", "#B388FF"));
             return colors;
         }
 
-        var color = KeyboardColor.FromHex(SettingsManager.Get("KbGlobal_Color", "#B388FF"));
+        var color = KeyboardColor.FromHex(getString("KbGlobal_Color", "#B388FF"));
         for (var i = 0; i < ZoneCount; i++) colors[i] = color;
         return colors;
     }
@@ -176,7 +231,8 @@ internal static class LightingPresetRestorer
     {
         if (!string.IsNullOrWhiteSpace(SettingsManager.Get(NHelperEngine.RgbEffectKey, string.Empty)) ||
             !string.IsNullOrWhiteSpace(SettingsManager.Get(NHelperEngine.RgbColorKey, string.Empty)) ||
-            SettingsManager.Get(NHelperEngine.RgbBrightnessKey, -1) >= 0)
+            SettingsManager.Get(NHelperEngine.RgbBrightnessKey, -1) >= 0 ||
+            SettingsManager.Get(NHelperEngine.RgbPerZoneKey, 0) == 1)
         {
             return 5;
         }
@@ -191,6 +247,31 @@ internal static class LightingPresetRestorer
 
     internal static int ResolveSavedBrightnessLevel(int primaryPct, int legacyLevel) =>
         primaryPct >= 0 ? Math.Clamp(primaryPct, 0, 100) : Math.Clamp(legacyLevel, 0, 100);
+
+    internal static (bool UsedPerZone, KeyboardColor[]? ZoneColors, KeyboardEffect Effect, int Brightness) ResolveRestorePayload(
+        SavedRgbPreset preset,
+        bool effectsWritable)
+    {
+        var brightness = Math.Clamp(preset.Brightness, 0, 100);
+        if (preset.Effect == KeyboardEffect.Static || !effectsWritable)
+        {
+            if (preset.IsPerZone && preset.ZoneColors is { Length: > 0 })
+            {
+                var zones = new KeyboardColor[ZoneCount];
+                for (var i = 0; i < ZoneCount; i++)
+                    zones[i] = i < preset.ZoneColors.Length ? preset.ZoneColors[i] : preset.Color;
+                return (UsedPerZone: true, ZoneColors: zones, Effect: KeyboardEffect.Static, Brightness: brightness);
+            }
+
+            return (
+                UsedPerZone: false,
+                ZoneColors: Enumerable.Repeat(preset.Color, ZoneCount).ToArray(),
+                Effect: KeyboardEffect.Static,
+                Brightness: brightness);
+        }
+
+        return (UsedPerZone: false, ZoneColors: null, Effect: preset.Effect, Brightness: brightness);
+    }
 
     /// <summary>Puts the keyboard back on the preset that was in use before sync started.</summary>
     internal static void RestoreSavedPreset(bool forceNudge = false)
@@ -220,15 +301,19 @@ internal static class LightingPresetRestorer
             }
 
             var p = preset.Value;
-            if (p.Effect == KeyboardEffect.Static || !KeyboardLighting.EffectsWritable)
-                KeyboardLighting.SetZoneColors(Enumerable.Repeat(p.Color, ZoneCount).ToArray(), p.Brightness, force: forceNudge);
+            var payload = ResolveRestorePayload(p, KeyboardLighting.EffectsWritable);
+            if (payload.ZoneColors is { Length: > 0 })
+                KeyboardLighting.SetZoneColors(payload.ZoneColors, payload.Brightness, force: forceNudge);
             else
-                KeyboardLighting.SetEffect(p.Effect, p.Brightness, p.Speed, leftwards: false, p.Color, force: forceNudge);
+                KeyboardLighting.SetEffect(payload.Effect, payload.Brightness, p.Speed, leftwards: false, p.Color, force: forceNudge);
 
             if (KeyboardLighting.HasLidDevice &&
                 p.Effect is KeyboardEffect.Static or KeyboardEffect.Breathing or KeyboardEffect.Neon)
             {
-                AcerKeyboard.SetEffect(p.Effect, p.Brightness, p.LidStep, leftwards: false, p.Color, AcerKeyboard.LidDevice);
+                var lidColor = payload.UsedPerZone && payload.ZoneColors is { Length: > 0 }
+                    ? AverageColor(payload.ZoneColors)
+                    : p.Color;
+                AcerKeyboard.SetEffect(p.Effect, payload.Brightness, p.LidStep, leftwards: false, lidColor, AcerKeyboard.LidDevice);
             }
         }
         catch (Exception ex)

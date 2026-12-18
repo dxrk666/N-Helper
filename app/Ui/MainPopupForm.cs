@@ -59,6 +59,10 @@ public sealed class MainPopupForm : NForm
         bool ShowDts,
         bool ShowCoolBoost,
         bool ShowCalibrate,
+        bool ShowRgbPerZoneToggle,
+        bool ShowRgbZonesRow,
+        int RgbZoneCount,
+        bool ShowAutoOff,
         int LogicalWidth,
         int Pad);
 
@@ -118,7 +122,11 @@ public sealed class MainPopupForm : NForm
     private NTileButton _btnAutoOff = null!;
     private NComboBox? _cmbRgbEffect;
     private NTileButton? _btnRgbColor;
+    private NTileButton? _btnRgbPerZone;
     private NTileButton? _btnRgbLevel;
+    private Label? _lblRgbZones;
+    private NTileButton[] _btnRgbZones = Array.Empty<NTileButton>();
+    private Label? _lblRgbAutoOff;
     private Label _lblDts = null!;
     private NComboBox _cmbDts = null!;
     private NTileButton _btnCoolBoost = null!;
@@ -472,10 +480,11 @@ public sealed class MainPopupForm : NForm
         int availW = cw - bx;
         if (_engine.IsRgbKeyboard)
         {
-            int effectW = S(162);
-            int colorW = S(86);
-            int gap = S(6);
-            int lvlW = Math.Max(S(64), availW - effectW - colorW - gap * 2);
+            int gap = S(5);
+            int effectW = S(128);
+            int colorW = S(66);
+            int perZoneW = S(74);
+            int lvlW = Math.Max(S(50), availW - effectW - colorW - perZoneW - gap * 3);
 
             _cmbRgbEffect = new NComboBox { Location = new Point(bx, ky), Size = new Size(effectW, S(28)) };
             foreach (var eff in RgbEffects)
@@ -487,7 +496,7 @@ public sealed class MainPopupForm : NForm
                 var effect = RgbEffects[_cmbRgbEffect.SelectedIndex];
                 var color = _engine.CurrentRgbColor;
                 int brightness = _engine.RgbBrightness;
-                RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, brightness));
+                RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, brightness, preservePerZone: true));
             };
             _secKbdAudio.Controls.Add(_cmbRgbEffect);
 
@@ -503,9 +512,28 @@ public sealed class MainPopupForm : NForm
             _btnRgbColor.Click += OnPickRgbColorClick;
             _secKbdAudio.Controls.Add(_btnRgbColor);
 
-            _btnRgbLevel = new NTileButton
+            _btnRgbPerZone = new NTileButton
             {
                 Location = new Point(bx + effectW + gap + colorW + gap, ky),
+                Size = new Size(perZoneW, S(28)),
+                TileLayout = NTileLayout.TextOnly,
+                CornerRadius = 6,
+                Secondary = true,
+                ActiveColor = Color.Empty
+            };
+            _btnRgbPerZone.Click += (_, _) =>
+            {
+                HoldOpenBriefly(1200);
+                bool isPerZoneActive = _engine.RgbPerZoneMode &&
+                    (_engine.CurrentRgbEffect == KeyboardEffect.Static || !_engine.RgbEffectsWritable);
+                bool target = !isPerZoneActive;
+                RunEngineAction(() => _engine.SetRgbPerZoneMode(target));
+            };
+            _secKbdAudio.Controls.Add(_btnRgbPerZone);
+
+            _btnRgbLevel = new NTileButton
+            {
+                Location = new Point(bx + effectW + gap + colorW + gap + perZoneW + gap, ky),
                 Size = new Size(lvlW, S(28)),
                 TileLayout = NTileLayout.TextOnly,
                 CornerRadius = 6,
@@ -518,9 +546,73 @@ public sealed class MainPopupForm : NForm
                 int next = NextRgbBrightnessStep(_engine.RgbBrightness);
                 var effect = _engine.CurrentRgbEffect;
                 var color = _engine.CurrentRgbColor;
-                RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, next));
+                RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, next, preservePerZone: true));
             };
             _secKbdAudio.Controls.Add(_btnRgbLevel);
+
+            // Row A2: 4-Zone RGB color swatches (visible & enabled only in Static + 4-Zone mode)
+            _lblRgbZones = new Label
+            {
+                Location = new Point(0, ky + S(34) + S(5)),
+                Size = new Size(S(78), S(20)),
+                Font = _lblBacklight.Font,
+                BackColor = Color.Transparent,
+                Visible = false
+            };
+            _secKbdAudio.Controls.Add(_lblRgbZones);
+
+            _btnRgbZones = new NTileButton[AcerKeyboard.ZoneCount];
+            for (int i = 0; i < _btnRgbZones.Length; i++)
+            {
+                int zoneIndex = i;
+                var zoneColor = i < _engine.CurrentRgbZoneColors.Length
+                    ? _engine.CurrentRgbZoneColors[i]
+                    : _engine.CurrentRgbColor;
+                var btnZone = new NTileButton
+                {
+                    Location = new Point(bx, ky + S(34)),
+                    Size = new Size(S(78), S(28)),
+                    TileLayout = NTileLayout.TextOnly,
+                    CornerRadius = 6,
+                    Active = true,
+                    ActiveColor = zoneColor,
+                    Visible = false,
+                    Enabled = false
+                };
+                btnZone.Click += (_, _) => OnPickRgbZoneColorClick(zoneIndex);
+                _btnRgbZones[i] = btnZone;
+                _secKbdAudio.Controls.Add(btnZone);
+            }
+
+            // Row A3: Unified 30s backlight auto-off toggle for supported RGB models
+            _lblRgbAutoOff = new Label
+            {
+                Location = new Point(0, ky + S(34) + S(5)),
+                Size = new Size(S(78), S(20)),
+                Font = _lblBacklight.Font,
+                BackColor = Color.Transparent,
+                Visible = false
+            };
+            _secKbdAudio.Controls.Add(_lblRgbAutoOff);
+
+            _btnAutoOff = new NTileButton
+            {
+                Location = new Point(bx, ky + S(34)),
+                Size = new Size(availW, S(28)),
+                TileLayout = NTileLayout.TextOnly,
+                CornerRadius = 6,
+                Secondary = true,
+                ActiveColor = Color.Empty,
+                Visible = false,
+                Enabled = false
+            };
+            _btnAutoOff.Click += (_, _) =>
+            {
+                HoldOpenBriefly(1200);
+                bool target = !_engine.KeyboardAutoOff;
+                RunEngineAction(() => _engine.SetKeyboardAutoOff(target));
+            };
+            _secKbdAudio.Controls.Add(_btnAutoOff);
         }
         else
         {
@@ -894,6 +986,12 @@ public sealed class MainPopupForm : NForm
         bool showDts = _engine.DtsAvailable;
         bool showCb = _engine.CoolBoostSupported;
         bool showCal = _engine.CalibrationSupported;
+        bool showRgbPerZoneToggle = _engine.IsRgbKeyboard && _engine.RgbZoneCount >= 2;
+        bool showRgbZonesRow = showRgbPerZoneToggle &&
+            _engine.RgbPerZoneMode &&
+            (_engine.CurrentRgbEffect == KeyboardEffect.Static || !_engine.RgbEffectsWritable);
+        int rgbZoneCount = _engine.IsRgbKeyboard ? Math.Clamp(_engine.RgbZoneCount, 1, AcerKeyboard.ZoneCount) : 0;
+        bool showAutoOff = _engine.IsKeyboardAutoOffAvailable;
 
         UpdateAcerBannerText(showAcerBanner);
 
@@ -907,6 +1005,10 @@ public sealed class MainPopupForm : NForm
             ShowDts: showDts,
             ShowCoolBoost: showCb,
             ShowCalibrate: showCal,
+            ShowRgbPerZoneToggle: showRgbPerZoneToggle,
+            ShowRgbZonesRow: showRgbZonesRow,
+            RgbZoneCount: rgbZoneCount,
+            ShowAutoOff: showAutoOff,
             LogicalWidth: w,
             Pad: pad);
 
@@ -953,29 +1055,195 @@ public sealed class MainPopupForm : NForm
             if (showScreen)
                 SetGridRow(_tblScreen, screenTiles);
 
-            // Keyboard & Audio Row B (DTS Audio)
+            // Keyboard & Audio dynamic rows (RGB / 4-Zone / Auto-Off / DTS Audio)
             _hdrKbdAudio.Title = showDts
                 ? Loc.Get("NH_KeyboardAudioSection")
                 : Loc.Get("NH_BacklightLabel");
-            int rowBY = S(59);
+            int ky = S(25);
+            int bx = S(80);
+            int availW = cw - bx;
+            int rowY = ky + S(34);
+
             _secKbdAudio.SuspendLayout();
             try
             {
+                if (_engine.IsRgbKeyboard)
+                {
+                    if (showRgbPerZoneToggle)
+                    {
+                        int gap = S(5);
+                        int effectW = S(128);
+                        int colorW = S(66);
+                        int perZoneW = S(74);
+                        int lvlW = Math.Max(S(50), availW - effectW - colorW - perZoneW - gap * 3);
+
+                        var effBounds = new Rectangle(bx, ky, effectW, S(28));
+                        if (_cmbRgbEffect != null && _cmbRgbEffect.Bounds != effBounds) _cmbRgbEffect.Bounds = effBounds;
+
+                        var colBounds = new Rectangle(bx + effectW + gap, ky, colorW, S(28));
+                        if (_btnRgbColor != null && _btnRgbColor.Bounds != colBounds) _btnRgbColor.Bounds = colBounds;
+
+                        if (_btnRgbPerZone != null)
+                        {
+                            var pzBounds = new Rectangle(bx + effectW + gap + colorW + gap, ky, perZoneW, S(28));
+                            if (_btnRgbPerZone.Bounds != pzBounds) _btnRgbPerZone.Bounds = pzBounds;
+                            _btnRgbPerZone.Visible = true;
+                            _btnRgbPerZone.Enabled = true;
+                        }
+
+                        var lvlBounds = new Rectangle(bx + effectW + gap + colorW + gap + perZoneW + gap, ky, lvlW, S(28));
+                        if (_btnRgbLevel != null && _btnRgbLevel.Bounds != lvlBounds) _btnRgbLevel.Bounds = lvlBounds;
+                    }
+                    else
+                    {
+                        int gap = S(6);
+                        int effectW = S(162);
+                        int colorW = S(86);
+                        int lvlW = Math.Max(S(64), availW - effectW - colorW - gap * 2);
+
+                        var effBounds = new Rectangle(bx, ky, effectW, S(28));
+                        if (_cmbRgbEffect != null && _cmbRgbEffect.Bounds != effBounds) _cmbRgbEffect.Bounds = effBounds;
+
+                        var colBounds = new Rectangle(bx + effectW + gap, ky, colorW, S(28));
+                        if (_btnRgbColor != null && _btnRgbColor.Bounds != colBounds) _btnRgbColor.Bounds = colBounds;
+
+                        if (_btnRgbPerZone != null)
+                        {
+                            _btnRgbPerZone.Visible = false;
+                            _btnRgbPerZone.Enabled = false;
+                        }
+
+                        var lvlBounds = new Rectangle(bx + effectW + gap + colorW + gap, ky, lvlW, S(28));
+                        if (_btnRgbLevel != null && _btnRgbLevel.Bounds != lvlBounds) _btnRgbLevel.Bounds = lvlBounds;
+                    }
+
+                    // Row A2: 4-zone swatches (ONLY when per-zone mode is ON and effect is Static / !RgbEffectsWritable)
+                    if (showRgbZonesRow && _lblRgbZones != null && _btnRgbZones.Length > 0)
+                    {
+                        var lblZoneBounds = new Rectangle(0, rowY + S(5), S(78), S(20));
+                        if (_lblRgbZones.Bounds != lblZoneBounds) _lblRgbZones.Bounds = lblZoneBounds;
+                        _lblRgbZones.Visible = true;
+
+                        int activeZones = Math.Clamp(rgbZoneCount, 1, _btnRgbZones.Length);
+                        int zGap = S(6);
+                        int zW = Math.Max(S(40), (availW - zGap * (activeZones - 1)) / activeZones);
+                        for (int i = 0; i < _btnRgbZones.Length; i++)
+                        {
+                            var btn = _btnRgbZones[i];
+                            if (i < activeZones)
+                            {
+                                int x = bx + i * (zW + zGap);
+                                int bw = i == activeZones - 1 ? Math.Max(zW, cw - x) : zW;
+                                var zb = new Rectangle(x, rowY, bw, S(28));
+                                if (btn.Bounds != zb) btn.Bounds = zb;
+                                btn.Visible = true;
+                                btn.Enabled = true;
+                            }
+                            else
+                            {
+                                btn.Visible = false;
+                                btn.Enabled = false;
+                            }
+                        }
+                        rowY += S(34);
+                    }
+                    else
+                    {
+                        if (_lblRgbZones != null) _lblRgbZones.Visible = false;
+                        for (int i = 0; i < _btnRgbZones.Length; i++)
+                        {
+                            _btnRgbZones[i].Visible = false;
+                            _btnRgbZones[i].Enabled = false;
+                        }
+                    }
+
+                    // Row A3: Unified 30s backlight auto-off toggle on supported RGB models
+                    if (showAutoOff && _lblRgbAutoOff != null && _btnAutoOff != null)
+                    {
+                        var lblAoBounds = new Rectangle(0, rowY + S(5), S(78), S(20));
+                        if (_lblRgbAutoOff.Bounds != lblAoBounds) _lblRgbAutoOff.Bounds = lblAoBounds;
+                        _lblRgbAutoOff.Visible = true;
+
+                        var aoBounds = new Rectangle(bx, rowY, availW, S(28));
+                        if (_btnAutoOff.Bounds != aoBounds) _btnAutoOff.Bounds = aoBounds;
+                        _btnAutoOff.Visible = true;
+                        _btnAutoOff.Enabled = true;
+                        rowY += S(34);
+                    }
+                    else
+                    {
+                        if (_lblRgbAutoOff != null) _lblRgbAutoOff.Visible = false;
+                        if (_btnAutoOff != null)
+                        {
+                            _btnAutoOff.Visible = false;
+                            _btnAutoOff.Enabled = false;
+                        }
+                    }
+                }
+                else
+                {
+                    // Single-color branch: keep exact original layout when Auto-Off is available;
+                    // hide Auto-Off and expand brightness steps cleanly when unsupported or refused.
+                    if (showAutoOff)
+                    {
+                        int autoW = S(86);
+                        int gap = S(4);
+                        int stepsTotalW = availW - autoW - S(6);
+                        int stepW = Math.Max(S(34), (stepsTotalW - gap * (_kbdSteps.Length - 1)) / Math.Max(1, _kbdSteps.Length));
+
+                        for (int i = 0; i < _kbdSteps.Length; i++)
+                        {
+                            var b = new Rectangle(bx + i * (stepW + gap), ky, stepW, S(28));
+                            if (_kbdSteps[i].Bounds != b) _kbdSteps[i].Bounds = b;
+                        }
+
+                        int autoX = bx + _kbdSteps.Length * (stepW + gap) + S(2);
+                        if (_btnAutoOff != null)
+                        {
+                            var autoBounds = new Rectangle(autoX, ky, cw - autoX, S(28));
+                            if (_btnAutoOff.Bounds != autoBounds) _btnAutoOff.Bounds = autoBounds;
+                            _btnAutoOff.Visible = true;
+                            _btnAutoOff.Enabled = true;
+                        }
+                    }
+                    else
+                    {
+                        if (_btnAutoOff != null)
+                        {
+                            _btnAutoOff.Visible = false;
+                            _btnAutoOff.Enabled = false;
+                        }
+
+                        if (_kbdSteps.Length > 0)
+                        {
+                            int gap = S(4);
+                            int totalGap = gap * (_kbdSteps.Length - 1);
+                            int stepW = Math.Max(S(34), (availW - totalGap) / _kbdSteps.Length);
+                            for (int i = 0; i < _kbdSteps.Length; i++)
+                            {
+                                int x = bx + i * (stepW + gap);
+                                int bw = i == _kbdSteps.Length - 1 ? Math.Max(stepW, cw - x) : stepW;
+                                var b = new Rectangle(x, ky, bw, S(28));
+                                if (_kbdSteps[i].Bounds != b) _kbdSteps[i].Bounds = b;
+                            }
+                        }
+                    }
+                }
+
                 _lblDts.Visible = showDts;
                 _cmbDts.Visible = showDts;
 
                 if (showDts)
                 {
-                    var dtsBounds = new Rectangle(S(80), rowBY, cw - S(80), S(28));
+                    var lblDtsBounds = new Rectangle(0, rowY + S(5), S(78), S(20));
+                    if (_lblDts.Bounds != lblDtsBounds) _lblDts.Bounds = lblDtsBounds;
+                    var dtsBounds = new Rectangle(S(80), rowY, cw - S(80), S(28));
                     if (_cmbDts.Bounds != dtsBounds) _cmbDts.Bounds = dtsBounds;
-                    int h = S(94);
-                    if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
+                    rowY += S(34);
                 }
-                else
-                {
-                    int h = S(58);
-                    if (_secKbdAudio.Height != h) _secKbdAudio.Height = h;
-                }
+
+                int kbdH = showDts ? rowY + S(1) : rowY - S(1);
+                if (_secKbdAudio.Height != kbdH) _secKbdAudio.Height = kbdH;
             }
             finally
             {
@@ -1145,8 +1413,22 @@ public sealed class MainPopupForm : NForm
             ? Loc.Get("NH_KeyboardAudioSection")
             : Loc.Get("NH_BacklightLabel");
         _lblBacklight.Text = Loc.Get("NH_BacklightLabel");
-        if (_btnAutoOff != null) _btnAutoOff.Text = Loc.Get("NH_BacklightAutoOff");
+        if (_lblRgbAutoOff != null) _lblRgbAutoOff.Text = Loc.Get("NH_BacklightAutoOffLabel");
+        if (_btnAutoOff != null)
+        {
+            _btnAutoOff.Text = _engine.IsRgbKeyboard
+                ? Loc.Get("NH_BacklightAutoOffLong")
+                : Loc.Get("NH_BacklightAutoOff");
+        }
         if (_btnRgbColor != null) _btnRgbColor.Text = Loc.Get("NH_RgbColor");
+        if (_btnRgbPerZone != null) _btnRgbPerZone.Text = Loc.Get("NH_RgbPerZone");
+        if (_lblRgbZones != null) _lblRgbZones.Text = Loc.Get("NH_RgbZonesLabel");
+        if (_btnRgbZones.Length > 0)
+        {
+            string[] zoneKeys = { "NH_RgbZone1", "NH_RgbZone2", "NH_RgbZone3", "NH_RgbZone4" };
+            for (int i = 0; i < _btnRgbZones.Length && i < zoneKeys.Length; i++)
+                _btnRgbZones[i].Text = Loc.Get(zoneKeys[i]);
+        }
         if (_cmbRgbEffect != null)
         {
             int prevRgbIdx = _cmbRgbEffect.SelectedIndex;
@@ -1227,7 +1509,10 @@ public sealed class MainPopupForm : NForm
         _toolTip.SetToolTip(_btnOverdrive, Loc.Get("NH_TipScreenOverdrive"));
         if (_cmbRgbEffect != null) _toolTip.SetToolTip(_cmbRgbEffect, Loc.Get("NH_TipRgbEffect"));
         if (_btnRgbColor != null) _toolTip.SetToolTip(_btnRgbColor, Loc.Get("NH_TipRgbColor"));
+        if (_btnRgbPerZone != null) _toolTip.SetToolTip(_btnRgbPerZone, Loc.Get("NH_TipRgbPerZone"));
         if (_btnRgbLevel != null) _toolTip.SetToolTip(_btnRgbLevel, Loc.Get("NH_TipRgbLevel"));
+        for (int i = 0; i < _btnRgbZones.Length; i++)
+            _toolTip.SetToolTip(_btnRgbZones[i], string.Format(Loc.Get("NH_TipRgbZone"), i + 1));
         if (_btnAutoOff != null) _toolTip.SetToolTip(_btnAutoOff, Loc.Get("NH_TipKbdAutoOff"));
         _toolTip.SetToolTip(_cmbDts, Loc.Get("NH_TipDts"));
         _toolTip.SetToolTip(_tglBat80, Loc.Get("NH_TipBatLimit80"));
@@ -1267,6 +1552,8 @@ public sealed class MainPopupForm : NForm
         if (_secFooter != null) _secFooter.BackColor = p.Surface;
         if (_divider != null) _divider.BackColor = p.Divider;
         if (_lblBacklight != null) _lblBacklight.ForeColor = p.TextSecondary;
+        if (_lblRgbZones != null) _lblRgbZones.ForeColor = p.TextSecondary;
+        if (_lblRgbAutoOff != null) _lblRgbAutoOff.ForeColor = p.TextSecondary;
         if (_lblDts != null) _lblDts.ForeColor = p.TextSecondary;
         if (_lblBatLimit != null) _lblBatLimit.ForeColor = p.TextPrimary;
         if (_lblVersion != null) _lblVersion.ForeColor = p.TextMuted;
@@ -1346,10 +1633,19 @@ public sealed class MainPopupForm : NForm
                     _cmbRgbEffect.SelectedIndex = idx >= 0 ? idx : 0;
                     _cmbRgbEffect.Enabled = _engine.RgbEffectsWritable;
                 }
+                bool isPerZoneActive = _engine.RgbZoneCount >= 2 &&
+                    _engine.RgbPerZoneMode &&
+                    (_engine.CurrentRgbEffect == KeyboardEffect.Static || !_engine.RgbEffectsWritable);
+
                 if (_btnRgbColor != null)
                 {
                     _btnRgbColor.ActiveColor = _engine.CurrentRgbColor;
-                    _btnRgbColor.Active = true;
+                    _btnRgbColor.Active = !isPerZoneActive;
+                }
+
+                if (_btnRgbPerZone != null)
+                {
+                    _btnRgbPerZone.Active = isPerZoneActive;
                 }
                 if (_btnRgbLevel != null)
                 {
@@ -1357,12 +1653,45 @@ public sealed class MainPopupForm : NForm
                     _btnRgbLevel.Active = _engine.RgbBrightness > 0;
                     _btnRgbLevel.Enabled = _engine.RgbEffectsWritable;
                 }
+
+                for (int i = 0; i < _btnRgbZones.Length; i++)
+                {
+                    var btnZone = _btnRgbZones[i];
+                    bool showZone = isPerZoneActive && i < _engine.RgbZoneCount;
+                    btnZone.Visible = showZone;
+                    btnZone.Enabled = showZone;
+                    if (showZone)
+                    {
+                        btnZone.Active = true;
+                        btnZone.ActiveColor = i < _engine.CurrentRgbZoneColors.Length
+                            ? _engine.CurrentRgbZoneColors[i]
+                            : _engine.CurrentRgbColor;
+                    }
+                }
+                if (_lblRgbZones != null)
+                    _lblRgbZones.Visible = isPerZoneActive;
+
+                bool showRgbAutoOff = _engine.IsKeyboardAutoOffAvailable;
+                if (_lblRgbAutoOff != null)
+                    _lblRgbAutoOff.Visible = showRgbAutoOff;
+                if (_btnAutoOff != null)
+                {
+                    _btnAutoOff.Visible = showRgbAutoOff;
+                    _btnAutoOff.Enabled = showRgbAutoOff;
+                    _btnAutoOff.Active = showRgbAutoOff && _engine.KeyboardAutoOff;
+                }
             }
             else
             {
                 for (int i = 0; i < _kbdLevels.Length && i < _kbdSteps.Length; i++)
                     _kbdSteps[i].Active = _engine.KeyboardBrightness == _kbdLevels[i];
-                if (_btnAutoOff != null) _btnAutoOff.Active = _engine.KeyboardAutoOff;
+                bool showSingleAutoOff = _engine.IsKeyboardAutoOffAvailable;
+                if (_btnAutoOff != null)
+                {
+                    _btnAutoOff.Visible = showSingleAutoOff;
+                    _btnAutoOff.Enabled = showSingleAutoOff;
+                    _btnAutoOff.Active = showSingleAutoOff && _engine.KeyboardAutoOff;
+                }
             }
 
             // CoolBoost + DTS
@@ -1464,7 +1793,24 @@ public sealed class MainPopupForm : NForm
             var effect = _engine.CurrentRgbEffect;
             var color = dlg.Color;
             int brightness = Math.Max(_engine.RgbBrightness, 50);
-            RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, brightness));
+            RunEngineAction(() => _engine.SetRgbKeyboard(effect, color, brightness, preservePerZone: false));
+        }
+    }
+
+    private void OnPickRgbZoneColorClick(int zoneIndex)
+    {
+        if (zoneIndex < 0 || zoneIndex >= _engine.CurrentRgbZoneColors.Length) return;
+        HoldOpenBriefly(30000);
+        using var dlg = new ColorDialog
+        {
+            Color = _engine.CurrentRgbZoneColors[zoneIndex],
+            FullOpen = true
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+        {
+            var color = dlg.Color;
+            int brightness = Math.Max(_engine.RgbBrightness, 50);
+            RunEngineAction(() => _engine.SetRgbZoneColor(zoneIndex, color, brightness));
         }
     }
 

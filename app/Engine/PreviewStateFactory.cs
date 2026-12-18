@@ -31,8 +31,11 @@ internal sealed record PreviewHardwareState
     public required IReadOnlyList<int> KeyboardBrightnessSteps { get; init; }
     public required bool IsRgbKeyboard { get; init; }
     public bool RgbEffectsWritable { get; init; }
+    public int RgbZoneCount { get; init; } = AcerKeyboard.ZoneCount;
+    public bool RgbPerZoneMode { get; init; }
     public KeyboardEffect CurrentRgbEffect { get; init; } = KeyboardEffect.Static;
     public Color CurrentRgbColor { get; init; } = NTheme.NitroOrangeAccent;
+    public Color[]? CurrentRgbZoneColors { get; init; }
     public int RgbBrightness { get; init; } = 100;
     public required bool CoolBoostSupported { get; init; }
     public bool CoolBoostEnabled { get; init; }
@@ -49,6 +52,8 @@ internal sealed record PreviewHardwareState
     public required bool LcdOverdriveEnabled { get; init; }
     public int KeyboardBrightness { get; init; } = 75;
     public bool KeyboardAutoOff { get; init; } = true;
+    public bool KeyboardAutoOffSupported { get; init; } = true;
+    public bool KeyboardAutoOffRefused { get; init; }
     public string CurrentDtsPreset { get; init; } = "APO4-Automatic";
     public required bool DtsAvailable { get; init; }
     public bool BatteryLimit80Enabled { get; init; } = true;
@@ -85,9 +90,18 @@ internal static class PreviewStateFactory
                 KeyboardBrightnessSteps = new[] { 0, 25, 50, 75, 100 },
                 IsRgbKeyboard = true,
                 RgbEffectsWritable = true,
+                RgbZoneCount = 4,
                 CurrentRgbEffect = KeyboardEffect.Breathing,
                 CurrentRgbColor = NTheme.NitroRedAccent,
+                CurrentRgbZoneColors = new[]
+                {
+                    NTheme.NitroRedAccent,
+                    NTheme.NitroOrangeAccent,
+                    Color.FromArgb(255, 196, 0),
+                    Color.FromArgb(214, 43, 255)
+                },
                 RgbBrightness = 100,
+                KeyboardAutoOffSupported = true,
                 CoolBoostSupported = true,
                 CoolBoostEnabled = true,
                 CalibrationSupported = true,
@@ -123,9 +137,18 @@ internal static class PreviewStateFactory
                 KeyboardBrightnessSteps = new[] { 0, 25, 50, 75, 100 },
                 IsRgbKeyboard = true,
                 RgbEffectsWritable = true,
+                RgbZoneCount = 4,
                 CurrentRgbEffect = KeyboardEffect.Wave,
                 CurrentRgbColor = NTheme.PredatorBlueAccent,
+                CurrentRgbZoneColors = new[]
+                {
+                    NTheme.PredatorBlueAccent,
+                    Color.FromArgb(0, 212, 255),
+                    Color.FromArgb(108, 92, 231),
+                    Color.FromArgb(6, 180, 138)
+                },
                 RgbBrightness = 100,
+                KeyboardAutoOffSupported = true,
                 CoolBoostSupported = false,
                 CalibrationSupported = true,
                 CurrentProfile = PowerProfile.Turbo,

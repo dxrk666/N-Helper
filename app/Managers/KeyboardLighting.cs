@@ -16,6 +16,9 @@ internal static class KeyboardLighting
     /// <summary>Whether a lighting controller N-Helper can drive is present at all.</summary>
     public static bool IsAvailable() => AcerKeyboard.IsAvailable() || WmiKeyboard.IsAvailable();
 
+    /// <summary>The number of RGB lighting zones exposed by the active controller.</summary>
+    public static int ZoneCount => AcerKeyboard.IsAvailable() ? AcerKeyboard.ZoneCount : WmiKeyboard.ZoneCount;
+
     /// <summary>Whether the lid logo and the mode-key blink can be driven, which is ENEK only.</summary>
     public static bool HasLidDevice => AcerKeyboard.IsAvailable();
 

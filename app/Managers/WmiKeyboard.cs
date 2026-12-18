@@ -62,6 +62,7 @@ internal static class WmiKeyboard
     private static byte[]? _writtenRecord;
 
     internal static Func<string, byte[], bool>? WriteGamingArrayOverride { get; set; }
+    internal static Func<string, ulong, bool>? WriteGamingScalarOverride { get; set; }
     internal static Action<int>? SleepOverride { get; set; }
 
     internal static void ResetRecordCacheForTest()
@@ -75,6 +76,12 @@ internal static class WmiKeyboard
     internal static bool WriteRecordForTest(
         KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color, bool force = false) =>
         WriteRecord(effect, brightness, speed, leftwards, color, force);
+
+    internal static bool WriteZonesForTest(IReadOnlyList<KeyboardColor> colors, int? zoneCountOverride = null) =>
+        WriteZones(colors, zoneCountOverride ?? _zones);
+
+    /// <summary>The number of RGB zones this WMI controller exposes (typically 4).</summary>
+    public static int ZoneCount => IsAvailable() ? _zones : AcerWmiProtocol.KeyboardZones;
 
     /// <summary>
     /// Whether this machine is a WMI four-zone keyboard: SMBIOS says RGB, the keyboard type is one
@@ -146,7 +153,7 @@ internal static class WmiKeyboard
         if (_switchesWritable && !_switchesAttempted)
         {
             _switchesAttempted = true;
-            ok &= AcerWmiManager.WriteGamingScalar(
+            ok &= (WriteGamingScalarOverride ?? AcerWmiManager.WriteGamingScalar)(
                 AcerWmiProtocol.SetGamingLED, AcerWmiProtocol.KeyboardAllZonesOn);
         }
 
@@ -211,13 +218,17 @@ internal static class WmiKeyboard
     /// <summary>The current effect, speed and brightness, and the effect's colour, when the firmware answers.</summary>
     public static byte[]? ReadRecord() => AcerWmiManager.ReadGamingArray(AcerWmiProtocol.GetGamingKBBacklight);
 
-    private static bool WriteZones(IReadOnlyList<KeyboardColor> colors)
+    private static bool WriteZones(IReadOnlyList<KeyboardColor> colors) =>
+        WriteZones(colors, _zones);
+
+    private static bool WriteZones(IReadOnlyList<KeyboardColor> colors, int zoneCount)
     {
+        var count = Math.Clamp(zoneCount, 1, AcerWmiProtocol.KeyboardZones);
         var ok = true;
-        for (var zone = 1; zone <= _zones; zone++)
+        for (var zone = 1; zone <= count; zone++)
         {
             var color = zone <= colors.Count ? colors[zone - 1] : KeyboardColor.White;
-            ok &= AcerWmiManager.WriteGamingScalar(
+            ok &= (WriteGamingScalarOverride ?? AcerWmiManager.WriteGamingScalar)(
                 AcerWmiProtocol.SetGamingRgbKb,
                 AcerWmiProtocol.KeyboardZoneColor(zone, color.R, color.G, color.B));
         }

@@ -7,6 +7,13 @@ using NHelper.Enums;
 
 namespace NHelper.Managers.Acer;
 
+internal enum KeyboardAutoOffWriteStatus
+{
+    Applied,
+    FirmwareRefused,
+    TransportUnavailable
+}
+
 internal sealed class AcerKeyboardBacklightService
 {
     /// <summary>What the five-step backlight offers on a machine that has every step.</summary>
@@ -17,6 +24,9 @@ internal sealed class AcerKeyboardBacklightService
     private readonly IAcerWmiTransport _transport;
     private readonly Action<int> _sleep;
     private readonly Func<int>? _hotkeyProvider;
+    private readonly Func<(int Brightness, int TimeoutSeconds)?>? _ecHidReadTimeout;
+    private readonly Func<int, int, bool>? _ecHidWriteTimeout;
+    private readonly Func<int?>? _smbiosHotkeyProvider;
     private readonly object _flashGate = new();
 
     private IReadOnlyList<int> _keyboardBrightnessLevels = DefaultKeyboardBrightnessLevels;
@@ -38,11 +48,17 @@ internal sealed class AcerKeyboardBacklightService
     public AcerKeyboardBacklightService(
         IAcerWmiTransport transport,
         Action<int>? sleep = null,
-        Func<int>? hotkeyProvider = null)
+        Func<int>? hotkeyProvider = null,
+        Func<(int Brightness, int TimeoutSeconds)?>? ecHidReadTimeout = null,
+        Func<int, int, bool>? ecHidWriteTimeout = null,
+        Func<int?>? smbiosHotkeyProvider = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _sleep = sleep ?? Thread.Sleep;
         _hotkeyProvider = hotkeyProvider;
+        _ecHidReadTimeout = ecHidReadTimeout;
+        _ecHidWriteTimeout = ecHidWriteTimeout;
+        _smbiosHotkeyProvider = smbiosHotkeyProvider;
     }
 
     /// <summary>
@@ -305,37 +321,83 @@ internal sealed class AcerKeyboardBacklightService
 
     /// <summary>
     /// The keyboard backlight auto-off as the firmware holds it: true when it turns the backlight off
-    /// after 30 seconds, false when it never does, null when this model does not answer.
+    /// after inactivity (30 seconds), false when it never does, null when this model does not answer.
     ///
-    /// Acer's agent reads it with <c>GetFunction((hotkey &lt;&lt; 8) | 0x80001)</c> and treats byte 5 as
-    /// the timeout in seconds. Verified against an ANV15-41: 0x1E with the switch on, 0 with it off.
+    /// Prefers EC HID (2024+ models), then falls back to <c>APGeAction.GetFunction((hotkey &lt;&lt; 8) | 0x80001)</c>
+    /// where byte 5 is the timeout in seconds (0x1E = 30 s, 0 = off).
     /// </summary>
     public bool? GetKeyboardAutoOff()
     {
+        if (ReadEcHidTimeout() is { } hidReport)
+            return hidReport.TimeoutSeconds > 0;
+
         var hotkey = KeyboardAutoOffHotkey();
         if (!_transport.TryReadActionFunction((uint)((hotkey << 8) | 0x80001), out var raw))
             return null;
 
-        return ((raw >> 40) & 0xFF) == 0x1E;
+        return ((raw >> 40) & 0xFF) > 0;
+    }
+
+    /// <summary>
+    /// Enables or disables the 30-second keyboard backlight auto-off over EC HID or <c>APGeAction</c>,
+    /// distinguishing explicit firmware refusal from an absent or unreadable transport so callers only
+    /// latch <c>KbTimeoutRefused</c> on real firmware refusal.
+    /// </summary>
+    public KeyboardAutoOffWriteStatus SetKeyboardAutoOffDetailed(bool enabled, int? brightness = null)
+    {
+        // Path 1: EC HID (2024+ models)
+        if (ReadEcHidTimeout() is { } before)
+        {
+            var level = NearestKeyboardBrightness(brightness ?? before.Brightness);
+            var seconds = enabled ? 30 : 0;
+
+            if (!WriteEcHidTimeout(level, seconds))
+                return KeyboardAutoOffWriteStatus.FirmwareRefused;
+
+            var after = ReadEcHidTimeout();
+            if (after is { } report)
+                return (report.TimeoutSeconds > 0) == enabled
+                    ? KeyboardAutoOffWriteStatus.Applied
+                    : KeyboardAutoOffWriteStatus.FirmwareRefused;
+
+            return KeyboardAutoOffWriteStatus.TransportUnavailable;
+        }
+
+        // Path 2: APGeAction WMI
+        var wmiBefore = GetWmiKeyboardBacklight();
+        if (wmiBefore is null && !_transport.IsActionClassPresent())
+            return KeyboardAutoOffWriteStatus.TransportUnavailable;
+
+        var hotkey = KeyboardAutoOffHotkey();
+        var wmiLevel = NearestKeyboardBrightness(brightness ?? wmiBefore?.Brightness ?? 100);
+        var wmiSeconds = enabled ? 30 : 0;
+        var value = BuildKeyboardBacklightCommand(wmiLevel, hotkey, wmiSeconds);
+
+        _backlightTimeoutCache = null;
+
+        if (!_transport.TryWriteActionFunction(value))
+        {
+            return wmiBefore.HasValue
+                ? KeyboardAutoOffWriteStatus.FirmwareRefused
+                : KeyboardAutoOffWriteStatus.TransportUnavailable;
+        }
+
+        var wmiAfter = GetWmiKeyboardBacklight();
+        if (wmiAfter is null)
+            return KeyboardAutoOffWriteStatus.TransportUnavailable;
+
+        _backlightTimeoutCache = (wmiAfter.Value.TimeoutSeconds, DateTime.UtcNow);
+        return (wmiAfter.Value.TimeoutSeconds > 0) == enabled
+            ? KeyboardAutoOffWriteStatus.Applied
+            : KeyboardAutoOffWriteStatus.FirmwareRefused;
     }
 
     /// <summary>
     /// Enables or disables the 30-second keyboard backlight auto-off. The write carries the brightness
     /// as well, so the level in use is preserved instead of resetting the keyboard to full.
     /// </summary>
-    public bool SetKeyboardAutoOff(bool enabled, int? brightness = null)
-    {
-        var hotkey = KeyboardAutoOffHotkey();
-        var level = NearestKeyboardBrightness(brightness ?? GetWmiKeyboardBacklight()?.Brightness ?? 100);
-        var seconds = enabled ? 30 : 0;
-
-        var value = ((ulong)level << 32) | ((ulong)hotkey << 8) | ((ulong)seconds << 40)
-                    | KeyboardAutoOffFlags;
-
-        if (!_transport.TryWriteActionFunction(value)) return false;
-
-        return GetKeyboardAutoOff() == enabled;
-    }
+    public bool SetKeyboardAutoOff(bool enabled, int? brightness = null) =>
+        SetKeyboardAutoOffDetailed(enabled, brightness) == KeyboardAutoOffWriteStatus.Applied;
 
     /// <summary>
     /// The brightness and timeout <c>APGeAction</c> keeps (byte 4 and byte 5 of the answer), or null
@@ -463,6 +525,14 @@ internal sealed class AcerKeyboardBacklightService
         }
     }
 
+    private (int Brightness, int TimeoutSeconds)? ReadEcHidTimeout() =>
+        _ecHidReadTimeout != null ? _ecHidReadTimeout() : GetKeyboardBacklightTimeout();
+
+    private bool WriteEcHidTimeout(int brightness, int timeoutSeconds) =>
+        _ecHidWriteTimeout != null
+            ? _ecHidWriteTimeout(brightness, timeoutSeconds)
+            : SetKeyboardBacklightTimeout(timeoutSeconds, brightness);
+
     private static ulong BuildKeyboardBacklightCommand(int level, int hotkey, int timeoutSeconds) =>
         ((ulong)level << 32) | ((ulong)hotkey << 8) | ((ulong)timeoutSeconds << 40) | KeyboardAutoOffFlags;
 
@@ -477,6 +547,22 @@ internal sealed class AcerKeyboardBacklightService
             var provided = _hotkeyProvider();
             _autoOffHotkeyCache = provided;
             return provided;
+        }
+
+        try
+        {
+            var smbiosHotkey = _smbiosHotkeyProvider != null
+                ? _smbiosHotkeyProvider()
+                : AcerCapabilitiesProvider.Current.Smbios.BacklightHotkey;
+            if (smbiosHotkey is > 0 and <= 0xFF)
+            {
+                _autoOffHotkeyCache = smbiosHotkey.Value;
+                return smbiosHotkey.Value;
+            }
+        }
+        catch
+        {
+            // Fall through to registry or default 132.
         }
 
         var hotkey = 132;

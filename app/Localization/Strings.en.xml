@@ -806,4 +806,16 @@
     <sys:String x:Key="NH_TipBios">Inspect and edit Acer WMI BIOS settings (opt-in safety guards)</sys:String>
     <sys:String x:Key="NH_TipBootLogo">Customize or restore the Acer EFI boot logo</sys:String>
     <sys:String x:Key="NH_TipDiag">Export redacted diagnostics archive (.zip) for troubleshooting</sys:String>
+
+    <!-- 4-Zone RGB & Unified Backlight Auto-Off -->
+    <sys:String x:Key="NH_RgbPerZone">4 Zones</sys:String>
+    <sys:String x:Key="NH_RgbZonesLabel">Zones</sys:String>
+    <sys:String x:Key="NH_RgbZone1">Z1</sys:String>
+    <sys:String x:Key="NH_RgbZone2">Z2</sys:String>
+    <sys:String x:Key="NH_RgbZone3">Z3</sys:String>
+    <sys:String x:Key="NH_RgbZone4">Z4</sys:String>
+    <sys:String x:Key="NH_TipRgbPerZone">Set a separate color for each of the 4 RGB zones (Static effect only)</sys:String>
+    <sys:String x:Key="NH_TipRgbZone">Pick color for RGB zone {0}</sys:String>
+    <sys:String x:Key="NH_BacklightAutoOffLabel">Auto-off</sys:String>
+    <sys:String x:Key="NH_BacklightAutoOffLong">Auto-off backlight (30s)</sys:String>
 </ResourceDictionary>

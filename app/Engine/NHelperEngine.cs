@@ -32,9 +32,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public const string BatteryLimit80Key = "BatteryLimit80";
     public const string KeyboardBrightnessKey = "KeyboardBrightnessPct";
     public const string KeyboardAutoOffKey = "KeyboardAutoOff";
+    public const string KeyboardTimeoutRefusedKey = "KbTimeoutRefused";
     public const string RgbEffectKey = "KeyboardRgbEffect";
     public const string RgbColorKey = "KeyboardRgbColor";
     public const string RgbBrightnessKey = "KeyboardRgbBrightness";
+    public const string RgbPerZoneKey = "KeyboardRgbPerZone";
+    public static string RgbZoneKey(int zone) => $"KeyboardRgbZone{Math.Clamp(zone, 1, AcerKeyboard.ZoneCount)}";
     public const string CoolBoostKey = "CoolBoostEnabled";
     public const string AntiThrottleEnabledKey = "AntiThrottleEnabled";
     public const string AntiThrottleTempKey = "AntiThrottleTempC";
@@ -112,6 +115,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             KeyboardBrightnessSteps = AcerWmiManager.LoadKeyboardBrightnessLevels();
             IsRgbKeyboard = KeyboardLighting.IsAvailable();
             RgbEffectsWritable = KeyboardLighting.EffectsWritable;
+            RgbZoneCount = IsRgbKeyboard ? Math.Max(1, KeyboardLighting.ZoneCount) : 1;
             CoolBoostSupported = AcerWmiManager.CoolBoostSupported;
         }
     }
@@ -131,8 +135,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public IReadOnlyList<int> KeyboardBrightnessSteps { get; private set; } = new[] { 0, 25, 50, 75, 100 };
     public bool IsRgbKeyboard { get; private set; }
     public bool RgbEffectsWritable { get; private set; }
+    public int RgbZoneCount { get; private set; } = AcerKeyboard.ZoneCount;
+    public bool RgbPerZoneMode { get; private set; }
     public KeyboardEffect CurrentRgbEffect { get; private set; } = KeyboardEffect.Static;
     public Color CurrentRgbColor { get; private set; } = NTheme.NitroOrangeAccent;
+    public Color[] CurrentRgbZoneColors { get; private set; } = CreateUniformZoneColors(NTheme.NitroOrangeAccent);
     public int RgbBrightness { get; private set; } = 100;
     public bool CoolBoostSupported { get; private set; }
     public bool CoolBoostEnabled { get; private set; }
@@ -157,6 +164,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public bool LcdOverdriveEnabled { get; private set; } = true;
     public int KeyboardBrightness { get; private set; } = 50;
     public bool KeyboardAutoOff { get; private set; } = true;
+    public bool KeyboardAutoOffSupported { get; private set; } = true;
+    public bool KeyboardAutoOffRefused { get; private set; }
+    public bool IsKeyboardAutoOffAvailable => KeyboardAutoOffSupported && !KeyboardAutoOffRefused;
     public string CurrentDtsPreset { get; private set; } = "APO4-Automatic";
     public bool DtsAvailable { get; private set; } = true;
     public bool BatteryLimit80Enabled { get; private set; } = true;
@@ -185,8 +195,20 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<FanProfile, int, CancellationToken, Task<bool>>? SetFansWithSettleOverrideForTest { get; set; }
     internal Func<int, int, Task<bool>>? SetCustomFansOverrideForTest { get; set; }
     internal Func<int, int, int, CancellationToken, Task<bool>>? SetCustomFansWithSettleOverrideForTest { get; set; }
+    internal Func<IReadOnlyList<KeyboardColor>, int, bool>? SetRgbZoneColorsOverrideForTest { get; set; }
+    internal Func<KeyboardEffect, int, int, bool, KeyboardColor, bool>? SetRgbEffectOverrideForTest { get; set; }
+    internal Func<bool, int?, KeyboardAutoOffWriteStatus>? SetKeyboardAutoOffOverrideForTest { get; set; }
+    internal Action<string, object>? SaveSettingOverrideForTest { get; set; }
     internal bool SkipHostSideEffectsForTest { get; set; }
     internal SemaphoreSlim PowerGateForTest => _powerGate;
+
+    internal void SetKeyboardAutoOffStateForTest(bool supported, bool refused, bool enabled)
+    {
+        KeyboardAutoOffSupported = supported;
+        KeyboardAutoOffRefused = refused;
+        KeyboardAutoOff = enabled;
+        StateChanged?.Invoke();
+    }
     internal Task HandleTelemetrySnapshotForTestAsync(NTelemetrySnapshot snapshot, CancellationToken ct = default) =>
         HandleTelemetrySnapshotAsync(snapshot, ct);
 
@@ -321,8 +343,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         KeyboardBrightnessSteps = state.KeyboardBrightnessSteps;
         IsRgbKeyboard = state.IsRgbKeyboard;
         RgbEffectsWritable = state.RgbEffectsWritable;
+        RgbZoneCount = state.IsRgbKeyboard ? Math.Clamp(state.RgbZoneCount, 1, AcerKeyboard.ZoneCount) : 1;
+        RgbPerZoneMode = state.RgbPerZoneMode;
         CurrentRgbEffect = state.CurrentRgbEffect;
         CurrentRgbColor = state.CurrentRgbColor;
+        CurrentRgbZoneColors = NormalizeZoneColors(state.CurrentRgbZoneColors, state.CurrentRgbColor);
         RgbBrightness = state.RgbBrightness;
         CoolBoostSupported = state.CoolBoostSupported;
         CoolBoostEnabled = state.CoolBoostEnabled;
@@ -339,6 +364,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         LcdOverdriveEnabled = state.LcdOverdriveEnabled;
         KeyboardBrightness = state.KeyboardBrightness;
         KeyboardAutoOff = state.KeyboardAutoOff;
+        KeyboardAutoOffSupported = state.KeyboardAutoOffSupported;
+        KeyboardAutoOffRefused = state.KeyboardAutoOffRefused;
         CurrentDtsPreset = state.CurrentDtsPreset;
         DtsAvailable = state.DtsAvailable;
         BatteryLimit80Enabled = state.BatteryLimit80Enabled;
@@ -368,9 +395,20 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         KeepAwakeEnabled = SettingsManager.Get(KeepAwakeKey, 0) == 1;
         KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(SettingsManager.Get(KeyboardBrightnessKey, 50));
         KeyboardAutoOff = SettingsManager.Get(KeyboardAutoOffKey, 1) == 1;
+        KeyboardAutoOffRefused = SettingsManager.Get(KeyboardTimeoutRefusedKey, 0) == 1;
         CurrentRgbEffect = AcerKeyboard.ParseEffect(SettingsManager.Get(RgbEffectKey, "Static"));
         var rgbHex = KeyboardColor.FromHex(SettingsManager.Get(RgbColorKey, "#FF6B00"));
         CurrentRgbColor = Color.FromArgb(rgbHex.R, rgbHex.G, rgbHex.B);
+        RgbPerZoneMode = SettingsManager.Get(RgbPerZoneKey, 0) == 1;
+        var defaultZoneHex = rgbHex.ToHex();
+        var loadedZones = new Color[AcerKeyboard.ZoneCount];
+        for (int i = 0; i < loadedZones.Length; i++)
+        {
+            var raw = SettingsManager.Get(RgbZoneKey(i + 1), defaultZoneHex);
+            var kc = string.IsNullOrWhiteSpace(raw) ? rgbHex : KeyboardColor.FromHex(raw);
+            loadedZones[i] = Color.FromArgb(kc.R, kc.G, kc.B);
+        }
+        CurrentRgbZoneColors = loadedZones;
         RgbBrightness = Math.Clamp(SettingsManager.Get(RgbBrightnessKey, 100), 0, 100);
         CoolBoostEnabled = SettingsManager.Get(CoolBoostKey, 0) == 1;
         OverlayEnabled = SettingsManager.Get(TelemetryOverlayForm.VisibleSettingKey, 0) == 1;
@@ -420,14 +458,28 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
             try
             {
-                var kbd = AcerWmiManager.GetWmiKeyboardBacklight();
+                var kbd = AcerWmiManager.GetKeyboardBacklightState();
                 if (kbd.HasValue)
                 {
                     KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(kbd.Value.Brightness);
                     KeyboardAutoOff = kbd.Value.TimeoutSeconds > 0;
+                    KeyboardAutoOffSupported = true;
+                }
+                else
+                {
+                    var autoOff = AcerWmiManager.GetKeyboardAutoOff();
+                    if (autoOff.HasValue)
+                    {
+                        KeyboardAutoOff = autoOff.Value;
+                        KeyboardAutoOffSupported = true;
+                    }
+                    else
+                    {
+                        KeyboardAutoOffSupported = false;
+                    }
                 }
             }
-            catch { }
+            catch { KeyboardAutoOffSupported = false; }
 
             try
             {
@@ -1064,16 +1116,49 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         StateChanged?.Invoke();
     }
 
-    public void SetKeyboardAutoOff(bool enable)
+    public bool SetKeyboardAutoOff(bool enable)
     {
-        KeyboardAutoOff = enable;
-        SettingsManager.Save(KeyboardAutoOffKey, enable ? 1 : 0);
-        if (!_previewMode)
-            AcerWmiManager.SetKeyboardAutoOff(enable, KeyboardBrightness);
+        if (!IsKeyboardAutoOffAvailable)
+            return false;
+
+        bool previous = KeyboardAutoOff;
+        if (_previewMode && SetKeyboardAutoOffOverrideForTest == null)
+        {
+            KeyboardAutoOff = enable;
+            SaveSetting(KeyboardAutoOffKey, enable ? 1 : 0);
+            StateChanged?.Invoke();
+            return true;
+        }
+
+        var status = SetKeyboardAutoOffOverrideForTest != null
+            ? SetKeyboardAutoOffOverrideForTest(enable, KeyboardBrightness)
+            : AcerWmiManager.SetKeyboardAutoOffDetailed(enable, KeyboardBrightness);
+
+        if (status == KeyboardAutoOffWriteStatus.Applied)
+        {
+            KeyboardAutoOff = enable;
+            SaveSetting(KeyboardAutoOffKey, enable ? 1 : 0);
+            StateChanged?.Invoke();
+            return true;
+        }
+
+        if (status == KeyboardAutoOffWriteStatus.FirmwareRefused)
+        {
+            KeyboardAutoOff = previous;
+            KeyboardAutoOffRefused = true;
+            SaveSetting(KeyboardTimeoutRefusedKey, 1);
+            Logger.Warn($"Keyboard: 30s backlight auto-off refused by firmware (requested={enable}); latching KbTimeoutRefused=1.");
+            StateChanged?.Invoke();
+            return false;
+        }
+
+        KeyboardAutoOff = previous;
+        Logger.Warn($"Keyboard: 30s backlight auto-off transport unavailable (requested={enable}).");
         StateChanged?.Invoke();
+        return false;
     }
 
-    public bool SetRgbKeyboard(KeyboardEffect effect, Color color, int brightness)
+    public bool SetRgbKeyboard(KeyboardEffect effect, Color color, int brightness, bool preservePerZone = false)
     {
         int clamped = Math.Clamp(brightness, 0, 100);
         CurrentRgbEffect = effect;
@@ -1081,21 +1166,146 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         RgbBrightness = clamped;
 
         var kc = new KeyboardColor(color.R, color.G, color.B);
-        SettingsManager.Save(RgbEffectKey, effect.ToString());
-        SettingsManager.Save(RgbColorKey, kc.ToHex());
-        SettingsManager.Save(RgbBrightnessKey, clamped);
-
-        bool ok = true;
-        if (!_previewMode && IsRgbKeyboard)
+        if (!preservePerZone && (effect == KeyboardEffect.Static || !RgbEffectsWritable) && RgbPerZoneMode)
         {
-            if (effect == KeyboardEffect.Static || !RgbEffectsWritable)
-                ok = KeyboardLighting.SetZoneColors(new[] { kc, kc, kc, kc }, clamped);
-            else
-                ok = KeyboardLighting.SetEffect(effect, clamped, speed: 5, leftwards: false, kc);
+            RgbPerZoneMode = false;
+            SaveSetting(RgbPerZoneKey, 0);
+        }
+
+        SaveSetting(RgbEffectKey, effect.ToString());
+        SaveSetting(RgbColorKey, kc.ToHex());
+        SaveSetting(RgbBrightnessKey, clamped);
+
+        bool ok;
+        if (effect == KeyboardEffect.Static || !RgbEffectsWritable)
+        {
+            var zoneColors = preservePerZone && RgbPerZoneMode
+                ? ToKeyboardColors(CurrentRgbZoneColors)
+                : new[] { kc, kc, kc, kc };
+            ok = ApplyRgbZoneColorsHardware(zoneColors, clamped);
+        }
+        else
+        {
+            ok = ApplyRgbEffectHardware(effect, clamped, speed: 5, leftwards: false, kc);
         }
 
         StateChanged?.Invoke();
         return ok;
+    }
+
+    public bool SetRgbPerZoneMode(bool perZone)
+    {
+        RgbPerZoneMode = perZone;
+        SaveSetting(RgbPerZoneKey, perZone ? 1 : 0);
+
+        if (perZone && CurrentRgbEffect != KeyboardEffect.Static)
+        {
+            CurrentRgbEffect = KeyboardEffect.Static;
+            SaveSetting(RgbEffectKey, KeyboardEffect.Static.ToString());
+        }
+
+        bool ok;
+        if (perZone)
+        {
+            ok = ApplyRgbZoneColorsHardware(ToKeyboardColors(CurrentRgbZoneColors), RgbBrightness);
+        }
+        else if (CurrentRgbEffect == KeyboardEffect.Static || !RgbEffectsWritable)
+        {
+            var kc = new KeyboardColor(CurrentRgbColor.R, CurrentRgbColor.G, CurrentRgbColor.B);
+            ok = ApplyRgbZoneColorsHardware(new[] { kc, kc, kc, kc }, RgbBrightness);
+        }
+        else
+        {
+            var kc = new KeyboardColor(CurrentRgbColor.R, CurrentRgbColor.G, CurrentRgbColor.B);
+            ok = ApplyRgbEffectHardware(CurrentRgbEffect, RgbBrightness, speed: 5, leftwards: false, kc);
+        }
+
+        StateChanged?.Invoke();
+        return ok;
+    }
+
+    public bool SetRgbZoneColor(int zoneIndex, Color color, int? brightness = null)
+    {
+        if (zoneIndex < 0 || zoneIndex >= AcerKeyboard.ZoneCount)
+            return false;
+
+        if (CurrentRgbZoneColors.Length != AcerKeyboard.ZoneCount)
+            CurrentRgbZoneColors = NormalizeZoneColors(CurrentRgbZoneColors, CurrentRgbColor);
+
+        CurrentRgbZoneColors[zoneIndex] = color;
+        RgbPerZoneMode = true;
+        CurrentRgbEffect = KeyboardEffect.Static;
+        RgbBrightness = Math.Clamp(brightness ?? RgbBrightness, 0, 100);
+
+        var kc = new KeyboardColor(color.R, color.G, color.B);
+        SaveSetting(RgbZoneKey(zoneIndex + 1), kc.ToHex());
+        SaveSetting(RgbPerZoneKey, 1);
+        SaveSetting(RgbEffectKey, KeyboardEffect.Static.ToString());
+        SaveSetting(RgbBrightnessKey, RgbBrightness);
+
+        bool ok = ApplyRgbZoneColorsHardware(ToKeyboardColors(CurrentRgbZoneColors), RgbBrightness);
+        StateChanged?.Invoke();
+        return ok;
+    }
+
+    private void SaveSetting(string key, object value)
+    {
+        if (SaveSettingOverrideForTest != null)
+        {
+            SaveSettingOverrideForTest(key, value);
+            return;
+        }
+
+        if (!SkipHostSideEffectsForTest)
+            SettingsManager.TrySave(key, value);
+    }
+
+    private bool ApplyRgbZoneColorsHardware(IReadOnlyList<KeyboardColor> colors, int brightness)
+    {
+        if (SetRgbZoneColorsOverrideForTest != null)
+            return SetRgbZoneColorsOverrideForTest(colors, brightness);
+
+        if (_previewMode || !IsRgbKeyboard)
+            return true;
+
+        return KeyboardLighting.SetZoneColors(colors, brightness);
+    }
+
+    private bool ApplyRgbEffectHardware(KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color)
+    {
+        if (SetRgbEffectOverrideForTest != null)
+            return SetRgbEffectOverrideForTest(effect, brightness, speed, leftwards, color);
+
+        if (_previewMode || !IsRgbKeyboard)
+            return true;
+
+        return KeyboardLighting.SetEffect(effect, brightness, speed, leftwards, color);
+    }
+
+    private static Color[] CreateUniformZoneColors(Color color)
+    {
+        var zones = new Color[AcerKeyboard.ZoneCount];
+        Array.Fill(zones, color);
+        return zones;
+    }
+
+    private static Color[] NormalizeZoneColors(Color[]? source, Color fallback)
+    {
+        var zones = new Color[AcerKeyboard.ZoneCount];
+        for (int i = 0; i < zones.Length; i++)
+            zones[i] = source is not null && i < source.Length ? source[i] : fallback;
+        return zones;
+    }
+
+    private static KeyboardColor[] ToKeyboardColors(IReadOnlyList<Color> colors)
+    {
+        var result = new KeyboardColor[AcerKeyboard.ZoneCount];
+        for (int i = 0; i < result.Length; i++)
+        {
+            var c = i < colors.Count ? colors[i] : (colors.Count > 0 ? colors[^1] : NTheme.NitroOrangeAccent);
+            result[i] = new KeyboardColor(c.R, c.G, c.B);
+        }
+        return result;
     }
 
     public async Task<bool> SetCoolBoostAsync(bool enable)

@@ -806,4 +806,16 @@
     <sys:String x:Key="NH_TipBios">Просмотр и изменение параметров Acer WMI BIOS (с защитными подтверждениями)</sys:String>
     <sys:String x:Key="NH_TipBootLogo">Заменить или восстановить стандартный логотип загрузки Acer (EFI)</sys:String>
     <sys:String x:Key="NH_TipDiag">Сохранить архив диагностики (.zip) с логами и ответами прошивки</sys:String>
+
+    <!-- 4-зонная RGB-подсветка и единый таймаут 30с -->
+    <sys:String x:Key="NH_RgbPerZone">4 зоны</sys:String>
+    <sys:String x:Key="NH_RgbZonesLabel">Зоны</sys:String>
+    <sys:String x:Key="NH_RgbZone1">З1</sys:String>
+    <sys:String x:Key="NH_RgbZone2">З2</sys:String>
+    <sys:String x:Key="NH_RgbZone3">З3</sys:String>
+    <sys:String x:Key="NH_RgbZone4">З4</sys:String>
+    <sys:String x:Key="NH_TipRgbPerZone">Задать отдельный цвет для каждой из 4 зон RGB (только в режиме Статика)</sys:String>
+    <sys:String x:Key="NH_TipRgbZone">Выбрать цвет для зоны RGB {0}</sys:String>
+    <sys:String x:Key="NH_BacklightAutoOffLabel">Таймаут</sys:String>
+    <sys:String x:Key="NH_BacklightAutoOffLong">Автоотключение подсветки (30 сек)</sys:String>
 </ResourceDictionary>
