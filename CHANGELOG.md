@@ -2,6 +2,19 @@
 
 All notable changes to **N-Helper** are documented in this file.
 
+## [1.3.0] - 2026-12-18
+
+- **OSD 2.0 (Telemetry Overlay):**
+  - 2 customizable layouts: **Compact** (single-row bar with crisp 1px vertical dividers) and **Card** (two-row layout with 10-segment load bars and 60s rolling power sparklines).
+  - 3 color modes (**Theme Accent**, **Thermal**, **Monochrome**), background opacity `0–100%` (including frameless `0%` mode with 1px text drop shadow at `<= 25%`), `80–150%` scale, and per-metric visibility toggles (`CPU`, `dGPU`, `iGPU`, `Fans`, `Power & Clock`).
+  - Smart `dGPU D3 + iGPU` sleep handling and flicker-free live updates via `UpdateLayeredWindow` with anti-cheat invariants preserved (`PawnIo.IsAntiCheatPaused` hides CPU watts and CPU graph cleanly).
+- **Fans & Power:**
+  - Atomic `PowerProfile` + `FanMode` transitions, `gmOutput` validation and `GetGamingFanBehavior` readback verification, compact non-spammy transition logging, and `Anti-Throttle` defaulted to `false` on fresh installs (Issue #1 feedback).
+- **Keyboard:**
+  - 4-Zone RGB Static lighting controls (preserving simple single-color mode and keeping single-color laptop models isolated) plus unified 30-second backlight auto-off timeout (`EC HID` / `APGeAction`) with `KbTimeoutRefused` safety guard.
+- **UI & Stability:**
+  - Coalesced Acer background service checks with cancellation on `Dispose`, WCAG `>= 4.5` contrast for warning text across Dark/Light themes, state-aware accent inversion on Acer service Stop/Restore buttons (Issue #1 feedback), and migration to `NativeMemory` in `CpuPowerManager`.
+
 ## [1.0.0] — 2026-12-12
 
 ### First Universal Public Release
