@@ -624,6 +624,14 @@
     <sys:String x:Key="NH_HotkeyClear">Clear</sys:String>
     <sys:String x:Key="NH_OverlayEnable">Fullscreen Telemetry Overlay</sys:String>
     <sys:String x:Key="NH_OverlayCorner">Screen Corner</sys:String>
+    <sys:String x:Key="NH_OverlayOpacity">Background Opacity</sys:String>
+    <sys:String x:Key="NH_OverlayScale">Overlay Scale</sys:String>
+    <sys:String x:Key="NH_OverlayMetrics">Displayed Metrics</sys:String>
+    <sys:String x:Key="NH_OverlayMetricCpu">CPU temperature</sys:String>
+    <sys:String x:Key="NH_OverlayMetricGpu">Discrete GPU (dGPU)</sys:String>
+    <sys:String x:Key="NH_OverlayMetricIgpu">Integrated GPU (iGPU)</sys:String>
+    <sys:String x:Key="NH_OverlayMetricFans">Fan speeds (RPM)</sys:String>
+    <sys:String x:Key="NH_OverlayMetricPowerClock">Power &amp; clock (W / GHz)</sys:String>
     <sys:String x:Key="NH_OsdToasts">Popup OSD Toasts</sys:String>
     <sys:String x:Key="NH_AcerServicesHeader">Acer Background Services</sys:String>
     <sys:String x:Key="NH_AcerStopServices">Stop &amp; Disable</sys:String>

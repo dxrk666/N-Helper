@@ -563,8 +563,10 @@ public class UiHardeningTests
 
         int stateChanged = 0;
         var overlayEvents = new List<bool>();
+        int refreshEvents = 0;
         engine.StateChanged += () => stateChanged++;
         engine.ToggleOverlayRequested += v => overlayEvents.Add(v);
+        engine.RefreshOverlayRequested += () => refreshEvents++;
 
         // No-op when USB charging state does not change
         Assert.True(engine.SetUsbCharging(engine.UsbChargingEnabled, engine.UsbChargingFloor));
@@ -578,16 +580,20 @@ public class UiHardeningTests
         // RefreshOverlay does nothing while OverlayEnabled is false
         stateChanged = 0;
         overlayEvents.Clear();
+        refreshEvents = 0;
         engine.RefreshOverlay();
         Assert.Empty(overlayEvents);
+        Assert.Equal(0, refreshEvents);
         Assert.Equal(0, stateChanged);
 
-        // RefreshOverlay re-toggles overlay without raising StateChanged
+        // RefreshOverlay requests live in-place refresh without toggling or raising StateChanged
         engine.SetOverlayEnabled(true);
         stateChanged = 0;
         overlayEvents.Clear();
+        refreshEvents = 0;
         engine.RefreshOverlay();
-        Assert.Equal(new[] { false, true }, overlayEvents);
+        Assert.Empty(overlayEvents);
+        Assert.Equal(1, refreshEvents);
         Assert.Equal(0, stateChanged);
     }
 

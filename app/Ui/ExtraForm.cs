@@ -87,6 +87,18 @@ public sealed class ExtraForm : NForm
     private NToggle _tglOverlay = null!;
     private Label _lblOverlayCorner = null!;
     private NComboBox _cmbCorner = null!;
+    private Label _lblOverlayOpacity = null!;
+    private NSlider _sldOverlayOpacity = null!;
+    private Label _lblOverlayOpacityVal = null!;
+    private Label _lblOverlayScale = null!;
+    private NSlider _sldOverlayScale = null!;
+    private Label _lblOverlayScaleVal = null!;
+    private Label _lblOverlayMetrics = null!;
+    private CheckBox _chkOverlayCpu = null!;
+    private CheckBox _chkOverlayGpu = null!;
+    private CheckBox _chkOverlayIgpu = null!;
+    private CheckBox _chkOverlayFans = null!;
+    private CheckBox _chkOverlayPowerClock = null!;
     private Label _lblOsdToasts = null!;
     private NToggle _tglOsdToasts = null!;
     private Label _lblFnOsd = null!;
@@ -532,9 +544,9 @@ public sealed class ExtraForm : NForm
     private void BuildTabOverlay(int w)
     {
         var p = _pages[2];
-        int y = S(6);
+        int y = S(4);
 
-        _lblOverlayEnable = MakeLabel(0, y + S(3), w - S(56), S(22), bold: true);
+        _lblOverlayEnable = MakeLabel(0, y + S(2), w - S(56), S(22), bold: true);
         _tglOverlay = new NToggle { Location = new Point(w - S(44), y), Size = new Size(S(40), S(22)) };
         _tglOverlay.CheckedChanged += (_, _) =>
         {
@@ -542,7 +554,7 @@ public sealed class ExtraForm : NForm
         };
         p.Controls.Add(_lblOverlayEnable);
         p.Controls.Add(_tglOverlay);
-        y += S(42);
+        y += S(34);
 
         _lblOverlayCorner = MakeLabel(0, y + S(5), S(210), S(20));
         _cmbCorner = new NComboBox { Location = new Point(S(220), y), Size = new Size(w - S(220), S(28)) };
@@ -556,9 +568,116 @@ public sealed class ExtraForm : NForm
         };
         p.Controls.Add(_lblOverlayCorner);
         p.Controls.Add(_cmbCorner);
-        y += S(48);
+        y += S(36);
 
-        _lblOsdToasts = MakeLabel(0, y + S(3), w - S(56), S(22), bold: true);
+        int sliderX = S(220);
+        int valW = S(52);
+        int sliderW = w - sliderX - valW - S(6);
+
+        _lblOverlayOpacity = MakeLabel(0, y + S(3), S(210), S(20));
+        _sldOverlayOpacity = new NSlider
+        {
+            Location = new Point(sliderX, y),
+            Size = new Size(sliderW, S(24)),
+            Minimum = TelemetryOverlayForm.MinOpacityPercent,
+            Maximum = TelemetryOverlayForm.MaxOpacityPercent,
+            Step = 5,
+            Value = TelemetryOverlayForm.DefaultOpacityPercent
+        };
+        _lblOverlayOpacityVal = new Label
+        {
+            Location = new Point(w - valW, y + S(2)),
+            Size = new Size(valW, S(20)),
+            Font = GetLabelFont(bold: true),
+            TextAlign = ContentAlignment.MiddleRight,
+            BackColor = Color.Transparent,
+            Text = $"{TelemetryOverlayForm.DefaultOpacityPercent}%"
+        };
+        _sldOverlayOpacity.ValueChanged += (_, _) => _lblOverlayOpacityVal.Text = $"{_sldOverlayOpacity.Value}%";
+        _sldOverlayOpacity.ValueCommitted += (_, _) =>
+        {
+            if (_suppressUi) return;
+            SettingsManager.Save(TelemetryOverlayForm.OpacitySettingKey, _sldOverlayOpacity.Value);
+            _engine.RefreshOverlay();
+        };
+        p.Controls.Add(_lblOverlayOpacity);
+        p.Controls.Add(_sldOverlayOpacity);
+        p.Controls.Add(_lblOverlayOpacityVal);
+        y += S(32);
+
+        _lblOverlayScale = MakeLabel(0, y + S(3), S(210), S(20));
+        _sldOverlayScale = new NSlider
+        {
+            Location = new Point(sliderX, y),
+            Size = new Size(sliderW, S(24)),
+            Minimum = TelemetryOverlayForm.MinScalePercent,
+            Maximum = TelemetryOverlayForm.MaxScalePercent,
+            Step = 5,
+            Value = TelemetryOverlayForm.DefaultScalePercent
+        };
+        _lblOverlayScaleVal = new Label
+        {
+            Location = new Point(w - valW, y + S(2)),
+            Size = new Size(valW, S(20)),
+            Font = GetLabelFont(bold: true),
+            TextAlign = ContentAlignment.MiddleRight,
+            BackColor = Color.Transparent,
+            Text = $"{TelemetryOverlayForm.DefaultScalePercent}%"
+        };
+        _sldOverlayScale.ValueChanged += (_, _) => _lblOverlayScaleVal.Text = $"{_sldOverlayScale.Value}%";
+        _sldOverlayScale.ValueCommitted += (_, _) =>
+        {
+            if (_suppressUi) return;
+            SettingsManager.Save(TelemetryOverlayForm.ScaleSettingKey, _sldOverlayScale.Value);
+            _engine.RefreshOverlay();
+        };
+        p.Controls.Add(_lblOverlayScale);
+        p.Controls.Add(_sldOverlayScale);
+        p.Controls.Add(_lblOverlayScaleVal);
+        y += S(36);
+
+        _lblOverlayMetrics = MakeLabel(0, y, w, S(20), bold: true);
+        p.Controls.Add(_lblOverlayMetrics);
+        y += S(24);
+
+        int colGap = S(16);
+        int colW = (w - colGap) / 2;
+        int col2X = colW + colGap;
+        int col2W = w - col2X;
+        var cbFont = GetLabelFont(bold: false);
+
+        CheckBox MakeOverlayMetricCheckBox(int x, int cy, int cw, string settingKey)
+        {
+            var cb = new CheckBox
+            {
+                Location = new Point(x, cy),
+                Size = new Size(cw, S(24)),
+                Font = cbFont,
+                AutoEllipsis = false,
+                UseMnemonic = false,
+                Checked = true
+            };
+            cb.CheckedChanged += (_, _) => OnOverlayMetricCheckboxChanged(cb, settingKey);
+            return cb;
+        }
+
+        _chkOverlayCpu = MakeOverlayMetricCheckBox(0, y, colW, TelemetryOverlayForm.ShowCpuSettingKey);
+        _chkOverlayGpu = MakeOverlayMetricCheckBox(col2X, y, col2W, TelemetryOverlayForm.ShowGpuSettingKey);
+        p.Controls.Add(_chkOverlayCpu);
+        p.Controls.Add(_chkOverlayGpu);
+        y += S(26);
+
+        _chkOverlayIgpu = MakeOverlayMetricCheckBox(0, y, colW, TelemetryOverlayForm.ShowIgpuSettingKey);
+        _chkOverlayFans = MakeOverlayMetricCheckBox(col2X, y, col2W, TelemetryOverlayForm.ShowFansSettingKey);
+        p.Controls.Add(_chkOverlayIgpu);
+        p.Controls.Add(_chkOverlayFans);
+        y += S(26);
+
+        _chkOverlayPowerClock = MakeOverlayMetricCheckBox(0, y, w, TelemetryOverlayForm.ShowPowerClockSettingKey);
+        p.Controls.Add(_chkOverlayPowerClock);
+        y += S(36);
+
+        _lblOsdToasts = MakeLabel(0, y + S(2), w - S(56), S(22), bold: true);
         _tglOsdToasts = new NToggle { Location = new Point(w - S(44), y), Size = new Size(S(40), S(22)) };
         _tglOsdToasts.CheckedChanged += (_, _) =>
         {
@@ -568,9 +687,9 @@ public sealed class ExtraForm : NForm
         };
         p.Controls.Add(_lblOsdToasts);
         p.Controls.Add(_tglOsdToasts);
-        y += S(42);
+        y += S(34);
 
-        _lblFnOsd = MakeLabel(0, y + S(3), w - S(56), S(22));
+        _lblFnOsd = MakeLabel(0, y + S(2), w - S(56), S(22));
         _tglFnOsd = new NToggle { Location = new Point(w - S(44), y), Size = new Size(S(40), S(22)) };
         _tglFnOsd.CheckedChanged += (_, _) =>
         {
@@ -579,12 +698,12 @@ public sealed class ExtraForm : NForm
         };
         p.Controls.Add(_lblFnOsd);
         p.Controls.Add(_tglFnOsd);
-        y += S(46);
+        y += S(38);
 
         _btnTestOsd = new NTileButton
         {
             Location = new Point(0, y),
-            Size = new Size(S(160), S(34)),
+            Size = new Size(S(176), S(34)),
             IconKind = NIconKind.Overlay,
             TileLayout = NTileLayout.IconLeft,
             Secondary = true,
@@ -592,10 +711,39 @@ public sealed class ExtraForm : NForm
         };
         _btnTestOsd.Click += (_, _) => _testOsdCallback();
         p.Controls.Add(_btnTestOsd);
-        y += S(50);
+        y += S(44);
 
-        _lblOverlayNote = MakeLabel(0, y, w, S(64));
+        _lblOverlayNote = MakeLabel(0, y, w, S(62));
         p.Controls.Add(_lblOverlayNote);
+    }
+
+    private void OnOverlayMetricCheckboxChanged(CheckBox cb, string key)
+    {
+        if (_suppressUi) return;
+
+        bool anyChecked =
+            _chkOverlayCpu.Checked ||
+            _chkOverlayGpu.Checked ||
+            _chkOverlayIgpu.Checked ||
+            _chkOverlayFans.Checked ||
+            _chkOverlayPowerClock.Checked;
+
+        if (!anyChecked)
+        {
+            _suppressUi = true;
+            try
+            {
+                cb.Checked = true;
+            }
+            finally
+            {
+                _suppressUi = false;
+            }
+            return;
+        }
+
+        SettingsManager.Save(key, cb.Checked ? 1 : 0);
+        _engine.RefreshOverlay();
     }
 
     private void BuildTabSystem(int w)
@@ -1080,6 +1228,14 @@ public sealed class ExtraForm : NForm
                 Loc.Get("Loc_CornerBottomRight")
             });
             _cmbCorner.SelectedIndex = Math.Min(prevCorner, _cmbCorner.Items.Count - 1);
+            _lblOverlayOpacity.Text = Loc.Get("NH_OverlayOpacity");
+            _lblOverlayScale.Text = Loc.Get("NH_OverlayScale");
+            _lblOverlayMetrics.Text = Loc.Get("NH_OverlayMetrics");
+            _chkOverlayCpu.Text = Loc.Get("NH_OverlayMetricCpu");
+            _chkOverlayGpu.Text = Loc.Get("NH_OverlayMetricGpu");
+            _chkOverlayIgpu.Text = Loc.Get("NH_OverlayMetricIgpu");
+            _chkOverlayFans.Text = Loc.Get("NH_OverlayMetricFans");
+            _chkOverlayPowerClock.Text = Loc.Get("NH_OverlayMetricPowerClock");
             _lblOsdToasts.Text = Loc.Get("NH_OsdToasts");
             _lblFnOsd.Text = Loc.Get("NH_FnOsd");
             _btnTestOsd.Text = Loc.IsRussian ? "Показать тест OSD" : "Preview OSD Toast";
@@ -1220,6 +1376,16 @@ public sealed class ExtraForm : NForm
             var corner = SettingsManager.Get(TelemetryOverlayForm.CornerSettingKey, "TopLeft");
             int ci = Array.FindIndex(OverlayCornerKeys, k => string.Equals(k, corner, StringComparison.OrdinalIgnoreCase));
             _cmbCorner.SelectedIndex = ci >= 0 ? ci : 0;
+            var ov = TelemetryOverlayForm.OverlaySettings.Load();
+            _sldOverlayOpacity.Value = ov.OpacityPercent;
+            _lblOverlayOpacityVal.Text = $"{ov.OpacityPercent}%";
+            _sldOverlayScale.Value = ov.ScalePercent;
+            _lblOverlayScaleVal.Text = $"{ov.ScalePercent}%";
+            _chkOverlayCpu.Checked = ov.ShowCpu;
+            _chkOverlayGpu.Checked = ov.ShowGpu;
+            _chkOverlayIgpu.Checked = ov.ShowIgpu;
+            _chkOverlayFans.Checked = ov.ShowFans;
+            _chkOverlayPowerClock.Checked = ov.ShowPowerClock;
             _tglOsdToasts.Checked = _engine.OsdToastsEnabled;
             _tglFnOsd.Checked = _engine.FnOsdEnabled;
             _tglFnOsd.Enabled = _tglOsdToasts.Checked;

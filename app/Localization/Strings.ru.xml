@@ -624,6 +624,14 @@
     <sys:String x:Key="NH_HotkeyClear">Сбросить</sys:String>
     <sys:String x:Key="NH_OverlayEnable">Полноэкранный оверлей телеметрии</sys:String>
     <sys:String x:Key="NH_OverlayCorner">Угол экрана</sys:String>
+    <sys:String x:Key="NH_OverlayOpacity">Прозрачность фона</sys:String>
+    <sys:String x:Key="NH_OverlayScale">Масштаб оверлея</sys:String>
+    <sys:String x:Key="NH_OverlayMetrics">Отображаемые метрики</sys:String>
+    <sys:String x:Key="NH_OverlayMetricCpu">Температура CPU</sys:String>
+    <sys:String x:Key="NH_OverlayMetricGpu">Дискретная видеокарта (dGPU)</sys:String>
+    <sys:String x:Key="NH_OverlayMetricIgpu">Встроенная графика (iGPU)</sys:String>
+    <sys:String x:Key="NH_OverlayMetricFans">Обороты вентиляторов (RPM)</sys:String>
+    <sys:String x:Key="NH_OverlayMetricPowerClock">Мощность и частота (Вт / ГГц)</sys:String>
     <sys:String x:Key="NH_OsdToasts">Всплывающие уведомления OSD</sys:String>
     <sys:String x:Key="NH_AcerServicesHeader">Фоновые службы Acer</sys:String>
     <sys:String x:Key="NH_AcerStopServices">Остановить и отключить</sys:String>

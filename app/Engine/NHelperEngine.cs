@@ -285,6 +285,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public event Action<string, string?, OsdBadgeKind>? RichStatusOsdRequested;
     public event Action? ToggleMainPopupRequested;
     public event Action<bool>? ToggleOverlayRequested;
+    public event Action? RefreshOverlayRequested;
     public event Action<bool, bool>? KeepAwakeRequested;
 
     public void Start()
@@ -1446,8 +1447,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public void RefreshOverlay()
     {
         if (!OverlayEnabled) return;
-        ToggleOverlayRequested?.Invoke(false);
-        ToggleOverlayRequested?.Invoke(true);
+        RefreshOverlayRequested?.Invoke();
     }
 
     public void SetKeepAwake(bool enabled)
@@ -1969,16 +1969,28 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     {
         if (IsDisposed) return;
         InvalidateCurveCache();
+        bool prevOverlay = OverlayEnabled;
         if (_previewMode)
         {
+            OverlayEnabled = SettingsManager.Get(TelemetryOverlayForm.VisibleSettingKey, OverlayEnabled ? 1 : 0) == 1;
+            SyncOverlayAfterImport(prevOverlay);
             StateChanged?.Invoke();
             return;
         }
         LoadSavedPreferences();
+        SyncOverlayAfterImport(prevOverlay);
         _inputEvents.RegisterHotkeys();
         _inputEvents.RefreshNitroKeyInterception();
         _appProfiles.RestartWatcher();
         StateChanged?.Invoke();
+    }
+
+    internal void SyncOverlayAfterImport(bool prevOverlay)
+    {
+        if (OverlayEnabled != prevOverlay)
+            ToggleOverlayRequested?.Invoke(OverlayEnabled);
+        else if (OverlayEnabled)
+            RefreshOverlay();
     }
 
     private static string SafeGetModelName()

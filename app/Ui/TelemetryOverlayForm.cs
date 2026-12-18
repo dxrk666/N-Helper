@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -24,6 +26,20 @@ public sealed class TelemetryOverlayForm : Form
 {
     public const string VisibleSettingKey = "TelemetryOverlayVisible";
     public const string CornerSettingKey = "TelemetryOverlayCorner";
+    public const string OpacitySettingKey = "TelemetryOverlayOpacity";
+    public const string ScaleSettingKey = "TelemetryOverlayScale";
+    public const string ShowCpuSettingKey = "TelemetryOverlayShowCpu";
+    public const string ShowGpuSettingKey = "TelemetryOverlayShowGpu";
+    public const string ShowIgpuSettingKey = "TelemetryOverlayShowIgpu";
+    public const string ShowFansSettingKey = "TelemetryOverlayShowFans";
+    public const string ShowPowerClockSettingKey = "TelemetryOverlayShowPowerClock";
+
+    internal const int MinOpacityPercent = 40;
+    internal const int MaxOpacityPercent = 100;
+    internal const int DefaultOpacityPercent = 85;
+    internal const int MinScalePercent = 80;
+    internal const int MaxScalePercent = 150;
+    internal const int DefaultScalePercent = 100;
 
     private const byte AC_SRC_OVER = 0x00;
     private const byte AC_SRC_ALPHA = 0x01;
@@ -66,8 +82,12 @@ public sealed class TelemetryOverlayForm : Form
     private IntPtr _foregroundHook;
     private IntPtr _higherBandHwnd;
     private volatile bool _sampling;
+    private bool _resamplePending;
     private volatile bool _isActive;
     private bool _updateFailed;
+    private OverlaySettings _settings = OverlaySettings.Default;
+    private OverlaySettings _lastRenderedSettings;
+    private bool _hasRenderedSettings;
     private string _lastLine = "";
     private string _lastCorner = "";
     private Rectangle _lastArea = Rectangle.Empty;
@@ -75,6 +95,87 @@ public sealed class TelemetryOverlayForm : Form
     private int _lastDpi;
     private bool _lastFullscreen;
     private Size _lastMonitorSize = Size.Empty;
+
+    internal readonly record struct OverlaySettings(
+        int OpacityPercent,
+        int ScalePercent,
+        bool ShowCpu,
+        bool ShowGpu,
+        bool ShowIgpu,
+        bool ShowFans,
+        bool ShowPowerClock)
+    {
+        public static OverlaySettings Default => new(
+            DefaultOpacityPercent,
+            DefaultScalePercent,
+            ShowCpu: true,
+            ShowGpu: true,
+            ShowIgpu: true,
+            ShowFans: true,
+            ShowPowerClock: true);
+
+        public OverlaySettings Normalize()
+        {
+            int opacity = Math.Clamp(OpacityPercent, MinOpacityPercent, MaxOpacityPercent);
+            int scale = Math.Clamp(ScalePercent, MinScalePercent, MaxScalePercent);
+            bool showCpu = ShowCpu;
+            if (!showCpu && !ShowGpu && !ShowIgpu && !ShowFans && !ShowPowerClock)
+                showCpu = true;
+            return new OverlaySettings(opacity, scale, showCpu, ShowGpu, ShowIgpu, ShowFans, ShowPowerClock);
+        }
+
+        public static OverlaySettings Create(
+            int opacityPercent,
+            int scalePercent,
+            bool showCpu,
+            bool showGpu,
+            bool showIgpu,
+            bool showFans,
+            bool showPowerClock) =>
+            new OverlaySettings(opacityPercent, scalePercent, showCpu, showGpu, showIgpu, showFans, showPowerClock).Normalize();
+
+        public bool HasSameMetrics(OverlaySettings other) =>
+            ShowCpu == other.ShowCpu &&
+            ShowGpu == other.ShowGpu &&
+            ShowIgpu == other.ShowIgpu &&
+            ShowFans == other.ShowFans &&
+            ShowPowerClock == other.ShowPowerClock;
+
+        public static OverlaySettings Load() => Create(
+            SettingsManager.Get(OpacitySettingKey, DefaultOpacityPercent),
+            SettingsManager.Get(ScaleSettingKey, DefaultScalePercent),
+            SettingsManager.Get(ShowCpuSettingKey, 1) == 1,
+            SettingsManager.Get(ShowGpuSettingKey, 1) == 1,
+            SettingsManager.Get(ShowIgpuSettingKey, 1) == 1,
+            SettingsManager.Get(ShowFansSettingKey, 1) == 1,
+            SettingsManager.Get(ShowPowerClockSettingKey, 1) == 1);
+
+        public void Save()
+        {
+            var normalized = Normalize();
+            SettingsManager.Save(OpacitySettingKey, normalized.OpacityPercent);
+            SettingsManager.Save(ScaleSettingKey, normalized.ScalePercent);
+            SettingsManager.Save(ShowCpuSettingKey, normalized.ShowCpu ? 1 : 0);
+            SettingsManager.Save(ShowGpuSettingKey, normalized.ShowGpu ? 1 : 0);
+            SettingsManager.Save(ShowIgpuSettingKey, normalized.ShowIgpu ? 1 : 0);
+            SettingsManager.Save(ShowFansSettingKey, normalized.ShowFans ? 1 : 0);
+            SettingsManager.Save(ShowPowerClockSettingKey, normalized.ShowPowerClock ? 1 : 0);
+        }
+    }
+
+    internal readonly record struct OverlayTelemetryInput(
+        int CpuTempC,
+        double? CpuWatts,
+        int? CpuClockMhz,
+        bool HasDgpu,
+        bool DgpuSleepingD3,
+        int DgpuTempC,
+        double? DgpuWatts,
+        int? DgpuLoadPct,
+        string? IgpuName,
+        int? IgpuLoadPct,
+        int CpuFanRpm,
+        int GpuFanRpm);
 
     internal readonly record struct OverlayTargetArea(Rectangle Area, Size MonitorSize, int Dpi, bool IsFullscreen);
     internal readonly record struct OverlayPlacement(int X, int Y, int Width, int Height, int PadX, int PadY, float Scale, float FontPx);
@@ -126,11 +227,8 @@ public sealed class TelemetryOverlayForm : Form
 
         if (_isActive == active)
         {
-            if (active && !string.Equals(_lastCorner, GetCorner(), StringComparison.OrdinalIgnoreCase))
-            {
-                InvalidateLayout();
-                TriggerRefresh();
-            }
+            if (active)
+                RefreshFromSettings();
             return;
         }
 
@@ -141,6 +239,7 @@ public sealed class TelemetryOverlayForm : Form
             _updateFailed = false;
             _higherBandHwnd = IntPtr.Zero;
             _lastOverlayRect = Rectangle.Empty;
+            _settings = OverlaySettings.Load();
             InvalidateLayout();
             InstallForegroundHook();
             _refreshTimer.Start();
@@ -149,6 +248,7 @@ public sealed class TelemetryOverlayForm : Form
         }
         else
         {
+            _resamplePending = false;
             _refreshTimer.Stop();
             _settleTimer.Stop();
             UninstallForegroundHook();
@@ -156,6 +256,28 @@ public sealed class TelemetryOverlayForm : Form
             if (Visible) Hide();
             Logger.Info("Telemetry OSD: disabled.");
         }
+    }
+
+    public void RefreshFromSettings()
+    {
+        if (IsDisposed || !_isActive) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action(RefreshFromSettings)); }
+            catch { }
+            return;
+        }
+
+        var next = OverlaySettings.Load();
+        bool metricsChanged = !_settings.HasSameMetrics(next);
+        _settings = next;
+        InvalidateLayout();
+
+        if (!string.IsNullOrEmpty(_lastLine))
+            RenderBar(_lastLine, targetOverride: null, forceRaise: false);
+
+        if (metricsChanged || string.IsNullOrEmpty(_lastLine))
+            TriggerRefresh();
     }
 
     protected override void WndProc(ref Message m)
@@ -260,6 +382,7 @@ public sealed class TelemetryOverlayForm : Form
         _lastDpi = 0;
         _lastCorner = "";
         _lastFullscreen = false;
+        _hasRenderedSettings = false;
     }
 
     private void OnRefreshTick(object? sender, EventArgs e)
@@ -270,22 +393,24 @@ public sealed class TelemetryOverlayForm : Form
 
     private void TriggerRefresh()
     {
-        if (_sampling || !_isActive || IsDisposed) return;
+        if (!_isActive || IsDisposed) return;
+        if (_sampling)
+        {
+            _resamplePending = true;
+            return;
+        }
+
         _sampling = true;
+        _resamplePending = false;
+        var settingsSnapshot = _settings;
         var ct = _disposeToken;
 
         _ = Task.Run(async () =>
         {
+            string? text = null;
             try
             {
-                var text = await CollectTelemetryLineAsync(ct).ConfigureAwait(false);
-                if (IsDisposed || !_isActive || ct.IsCancellationRequested) return;
-
-                try
-                {
-                    BeginInvoke(new Action(() => RenderBar(text, targetOverride: null, forceRaise: false)));
-                }
-                catch { }
+                text = await CollectTelemetryLineAsync(settingsSnapshot, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
             catch (ObjectDisposedException) { }
@@ -294,77 +419,207 @@ public sealed class TelemetryOverlayForm : Form
                 if (!IsDisposed && !ct.IsCancellationRequested)
                     Logger.Warn("Telemetry OSD: sample failed.", ex);
             }
-            finally
+
+            if (IsDisposed || ct.IsCancellationRequested)
+            {
+                _sampling = false;
+                return;
+            }
+
+            try
+            {
+                BeginInvoke(new Action(() => OnSampleCompleted(text, settingsSnapshot)));
+            }
+            catch
             {
                 _sampling = false;
             }
         });
     }
 
-    private async Task<string> CollectTelemetryLineAsync(CancellationToken ct)
+    private void OnSampleCompleted(string? text, OverlaySettings sampledSettings)
     {
-        var ec = AcerWmiManager.GetSystemTelemetry();
+        _sampling = false;
+        bool resample = _resamplePending;
+        _resamplePending = false;
+
+        if (IsDisposed || !_isActive) return;
+
+        bool metricsMatch = _settings.HasSameMetrics(sampledSettings);
+        if (!string.IsNullOrEmpty(text) && (metricsMatch || string.IsNullOrEmpty(_lastLine)))
+            RenderBar(text, targetOverride: null, forceRaise: false);
+
+        if (resample || !metricsMatch)
+            TriggerRefresh();
+    }
+
+    internal static int ComputeBackgroundAlpha(int opacityPercent) =>
+        (int)Math.Round(255.0 * Math.Clamp(opacityPercent, MinOpacityPercent, MaxOpacityPercent) / 100.0);
+
+    internal static string FormatTelemetryLine(
+        OverlayTelemetryInput data,
+        OverlaySettings settings,
+        bool isAntiCheatPaused)
+    {
+        var s = settings.Normalize();
+        var segments = new List<string>(4);
+
+        if (s.ShowCpu)
+        {
+            var cpuTemp = data.CpuTempC > 0 ? TemperatureDisplay.Short(data.CpuTempC) : "--";
+            var cpuParts = $"CPU {cpuTemp}";
+            if (s.ShowPowerClock && !isAntiCheatPaused && data.CpuWatts is { } pw)
+                cpuParts += $" · {pw.ToString("0", CultureInfo.InvariantCulture)}W";
+            if (s.ShowPowerClock && data.CpuClockMhz is { } clk && clk > 0)
+                cpuParts += $" · {(clk / 1000.0).ToString("0.0", CultureInfo.InvariantCulture)}GHz";
+            segments.Add(cpuParts);
+        }
+
+        string? gpuParts = null;
+        if (data.HasDgpu && !data.DgpuSleepingD3)
+        {
+            if (s.ShowGpu)
+            {
+                var gTempText = data.DgpuTempC > 0 ? TemperatureDisplay.Short(data.DgpuTempC) : "--";
+                gpuParts = $"GPU {gTempText}";
+                if (s.ShowPowerClock && data.DgpuWatts is { } gw && gw > 0.5)
+                    gpuParts += $" · {gw.ToString("0", CultureInfo.InvariantCulture)}W";
+                if (data.DgpuLoadPct is { } gl && gl >= 0)
+                    gpuParts += $" · {gl}%";
+            }
+            else if (s.ShowIgpu && data.IgpuLoadPct is { } il)
+            {
+                gpuParts = $"{ShortenIgpuName(data.IgpuName)} {il}%";
+            }
+        }
+        else if (data.HasDgpu && data.DgpuSleepingD3)
+        {
+            if (s.ShowGpu && s.ShowIgpu)
+            {
+                gpuParts = data.IgpuLoadPct is { } il
+                    ? $"{ShortenIgpuName(data.IgpuName)} {il}% · dGPU D3"
+                    : "dGPU D3";
+            }
+            else if (s.ShowGpu)
+            {
+                gpuParts = "dGPU D3";
+            }
+            else if (s.ShowIgpu && data.IgpuLoadPct is { } il)
+            {
+                gpuParts = $"{ShortenIgpuName(data.IgpuName)} {il}%";
+            }
+        }
+        else
+        {
+            if (s.ShowIgpu && data.IgpuLoadPct is { } il)
+                gpuParts = $"{ShortenIgpuName(data.IgpuName)} {il}%";
+        }
+
+        if (!string.IsNullOrWhiteSpace(gpuParts))
+            segments.Add(gpuParts);
+
+        if (s.ShowPowerClock && !s.ShowCpu && !s.ShowGpu)
+        {
+            var pwrParts = new List<string>(3);
+            if (!isAntiCheatPaused && data.CpuWatts is { } pw)
+                pwrParts.Add($"CPU {pw.ToString("0", CultureInfo.InvariantCulture)}W");
+            if (data.CpuClockMhz is { } clk && clk > 0)
+                pwrParts.Add($"{(clk / 1000.0).ToString("0.0", CultureInfo.InvariantCulture)}GHz");
+            if (data.HasDgpu && !data.DgpuSleepingD3 && data.DgpuWatts is { } gw && gw > 0.5)
+                pwrParts.Add($"GPU {gw.ToString("0", CultureInfo.InvariantCulture)}W");
+            if (pwrParts.Count > 0)
+                segments.Add(string.Join(" · ", pwrParts));
+        }
+
+        if (s.ShowFans)
+            segments.Add(data.GpuFanRpm > 0 ? $"FAN {data.CpuFanRpm}/{data.GpuFanRpm}" : $"FAN {data.CpuFanRpm}");
+
+        return segments.Count > 0 ? string.Join("   |   ", segments) : "--";
+    }
+
+    private async Task<string> CollectTelemetryLineAsync(OverlaySettings settings, CancellationToken ct)
+    {
+        var s = settings.Normalize();
+
+        (int CpuTemp, int CpuRpm, int GpuTemp, int GpuRpm) ec = default;
+        if (s.ShowCpu || s.ShowGpu || s.ShowFans)
+            ec = AcerWmiManager.GetSystemTelemetry();
 
         int cpuTempVal = ec.CpuTemp;
         double? cpuWatts = null;
         int? cpuClockMhz = null;
 
-        if (PawnIo.HasAmdCpu)
+        if (s.ShowCpu || s.ShowPowerClock)
         {
-            var cpu = AmdCpuTelemetry.ReadSample(ec.CpuTemp);
-            if (cpu.TempC > 0) cpuTempVal = (int)Math.Round(cpu.TempC);
-            cpuWatts = cpu.PowerWatts;
-            cpuClockMhz = cpu.ClockMhz;
-        }
-        else if (CpuClock.TryRead(out var mhz) && mhz > 100)
-        {
-            cpuClockMhz = (int)Math.Round(mhz);
-        }
-
-        var cpuTemp = cpuTempVal > 0 ? TemperatureDisplay.Short(cpuTempVal) : "--";
-        var cpuParts = $"CPU {cpuTemp}";
-        if (cpuWatts is { } pw) cpuParts += $" · {pw:0}W";
-        if (cpuClockMhz is { } clk) cpuParts += $" · {clk / 1000.0:0.0}GHz";
-
-        string? gpuParts;
-        if (_gpuManager != null && _gpuManager.IsGpuAwake)
-        {
-            var nvml = await _gpuManager.GetNvmlTelemetryAsync(ct).ConfigureAwait(false);
-            if (!nvml.HasData && _gpuManager.IsGpuSleeping)
+            if (PawnIo.HasAmdCpu)
             {
-                var igpu = PawnIo.HasAmdCpu ? AmdIgpuTelemetry.ReadSample() : null;
-                gpuParts = igpu?.LoadPercent is { } iload
-                    ? $"{ShortenIgpuName(igpu.Value.Name)} {iload}% · dGPU D3"
-                    : "dGPU D3";
+                var cpu = AmdCpuTelemetry.ReadSample(ec.CpuTemp);
+                if (cpu.TempC > 0) cpuTempVal = (int)Math.Round(cpu.TempC);
+                cpuWatts = cpu.PowerWatts;
+                cpuClockMhz = cpu.ClockMhz;
             }
-            else
+            else if (s.ShowPowerClock && CpuClock.TryRead(out var mhz) && mhz > 100)
             {
-                var gTemp = nvml.HasData && nvml.CoreTemp > 0 ? nvml.CoreTemp : ec.GpuTemp;
-                var gTempText = gTemp > 0 ? TemperatureDisplay.Short(gTemp) : "--";
-                gpuParts = $"GPU {gTempText}";
-                if (nvml.HasData && nvml.PowerDrawW > 0.5) gpuParts += $" · {nvml.PowerDrawW:0}W";
-                if (nvml.HasData && nvml.GpuLoad >= 0) gpuParts += $" · {nvml.GpuLoad}%";
+                cpuClockMhz = (int)Math.Round(mhz);
             }
         }
-        else if (_gpuManager != null)
+
+        bool hasDgpu = _gpuManager != null;
+        bool dgpuSleepingD3 = false;
+        int dgpuTempC = 0;
+        double? dgpuWatts = null;
+        int? dgpuLoadPct = null;
+
+        if (_gpuManager != null && (s.ShowGpu || s.ShowIgpu || (s.ShowPowerClock && !s.ShowCpu)))
         {
-            var igpu = PawnIo.HasAmdCpu ? AmdIgpuTelemetry.ReadSample() : null;
-            gpuParts = igpu?.LoadPercent is { } iload
-                ? $"{ShortenIgpuName(igpu.Value.Name)} {iload}% · dGPU D3"
-                : "dGPU D3";
-        }
-        else
-        {
-            var igpu = PawnIo.HasAmdCpu ? AmdIgpuTelemetry.ReadSample() : null;
-            gpuParts = igpu?.LoadPercent is { } iload
-                ? $"{ShortenIgpuName(igpu.Value.Name)} {iload}%"
-                : null;
+            bool gpuAwake = _gpuManager.IsGpuAwake;
+            dgpuSleepingD3 = !gpuAwake;
+
+            if (gpuAwake && (s.ShowGpu || (s.ShowPowerClock && !s.ShowCpu)))
+            {
+                var nvml = await _gpuManager.GetNvmlTelemetryAsync(ct).ConfigureAwait(false);
+                if (!nvml.HasData && _gpuManager.IsGpuSleeping)
+                {
+                    dgpuSleepingD3 = true;
+                }
+                else
+                {
+                    dgpuTempC = nvml.HasData && nvml.CoreTemp > 0 ? nvml.CoreTemp : ec.GpuTemp;
+                    if (nvml.HasData && nvml.PowerDrawW > 0.5)
+                        dgpuWatts = nvml.PowerDrawW;
+                    if (nvml.HasData && nvml.GpuLoad >= 0)
+                        dgpuLoadPct = nvml.GpuLoad;
+                }
+            }
         }
 
-        var fanParts = ec.GpuRpm > 0 ? $"FAN {ec.CpuRpm}/{ec.GpuRpm}" : $"FAN {ec.CpuRpm}";
-        return string.IsNullOrWhiteSpace(gpuParts)
-            ? $"{cpuParts}   |   {fanParts}"
-            : $"{cpuParts}   |   {gpuParts}   |   {fanParts}";
+        string? igpuName = null;
+        int? igpuLoadPct = null;
+        if (s.ShowIgpu && PawnIo.HasAmdCpu && (!hasDgpu || dgpuSleepingD3 || !s.ShowGpu))
+        {
+            var igpu = AmdIgpuTelemetry.ReadSample();
+            if (igpu.HasValue)
+            {
+                igpuName = igpu.Value.Name;
+                igpuLoadPct = igpu.Value.LoadPercent;
+            }
+        }
+
+        var input = new OverlayTelemetryInput(
+            CpuTempC: cpuTempVal,
+            CpuWatts: cpuWatts,
+            CpuClockMhz: cpuClockMhz,
+            HasDgpu: hasDgpu,
+            DgpuSleepingD3: dgpuSleepingD3,
+            DgpuTempC: dgpuTempC,
+            DgpuWatts: dgpuWatts,
+            DgpuLoadPct: dgpuLoadPct,
+            IgpuName: igpuName,
+            IgpuLoadPct: igpuLoadPct,
+            CpuFanRpm: ec.CpuRpm,
+            GpuFanRpm: ec.GpuRpm);
+
+        return FormatTelemetryLine(input, s, PawnIo.IsAntiCheatPaused);
     }
 
     private void RenderBar(string line, OverlayTargetArea? targetOverride, bool forceRaise)
@@ -377,10 +632,15 @@ public sealed class TelemetryOverlayForm : Form
             target.Area != _lastArea ||
             target.Dpi != _lastDpi ||
             target.IsFullscreen != _lastFullscreen;
+        var appearanceChanged =
+            !_hasRenderedSettings ||
+            _lastRenderedSettings.OpacityPercent != _settings.OpacityPercent ||
+            _lastRenderedSettings.ScalePercent != _settings.ScalePercent;
 
         if (string.Equals(line, _lastLine, StringComparison.Ordinal) &&
             string.Equals(corner, _lastCorner, StringComparison.OrdinalIgnoreCase) &&
-            !layoutChanged)
+            !layoutChanged &&
+            !appearanceChanged)
         {
             if (forceRaise || IsOccludedByVisibleWindow())
                 RaiseToTop(allowRePromote: true);
@@ -400,19 +660,39 @@ public sealed class TelemetryOverlayForm : Form
         _lastDpi = target.Dpi;
         _lastFullscreen = target.IsFullscreen;
         _lastMonitorSize = target.MonitorSize;
+        _lastRenderedSettings = _settings;
+        _hasRenderedSettings = true;
 
         try
         {
-            var scale = Math.Max(0.75f, target.Dpi / 96f);
-            var baseFontPx = BaseFontDip * scale;
+            var dpiScale = Math.Max(0.75f, target.Dpi / 96f);
+            var userScale = Math.Clamp(_settings.ScalePercent, MinScalePercent, MaxScalePercent) / 100f;
+            var contentScale = dpiScale * userScale;
+            var baseFontPx = BaseFontDip * contentScale;
             var measured = MeasureText(line, baseFontPx);
-            var placement = ComputePlacement(target.Area, target.Dpi, corner, measured.Width, measured.Height, BaseFontDip);
+            var placement = ComputePlacement(
+                target.Area,
+                target.Dpi,
+                corner,
+                measured.Width,
+                measured.Height,
+                BaseFontDip,
+                allowShrink: true,
+                scalePercent: _settings.ScalePercent);
 
             if (Math.Abs(placement.FontPx - baseFontPx) > 0.25f)
             {
                 var fixedFontPx = placement.FontPx;
                 measured = MeasureText(line, fixedFontPx);
-                placement = ComputePlacement(target.Area, target.Dpi, corner, measured.Width, measured.Height, fixedFontPx / scale, allowShrink: false);
+                placement = ComputePlacement(
+                    target.Area,
+                    target.Dpi,
+                    corner,
+                    measured.Width,
+                    measured.Height,
+                    fixedFontPx / contentScale,
+                    allowShrink: false,
+                    scalePercent: _settings.ScalePercent);
             }
 
             using var font = new Font("Cascadia Mono", placement.FontPx, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -426,7 +706,8 @@ public sealed class TelemetryOverlayForm : Form
 
                 var radius = 9f * placement.Scale;
                 using var path = RoundedRect(new RectangleF(0.5f, 0.5f, placement.Width - 1f, placement.Height - 1f), radius);
-                using var bg = new SolidBrush(Color.FromArgb(208, 12, 13, 18));
+                var bgAlpha = ComputeBackgroundAlpha(_settings.OpacityPercent);
+                using var bg = new SolidBrush(Color.FromArgb(bgAlpha, 12, 13, 18));
                 var accent = NTheme.BrandAccent;
                 using var border = new Pen(Color.FromArgb(88, accent.R, accent.G, accent.B), Math.Max(1f, placement.Scale));
                 g.FillPath(bg, path);
@@ -474,27 +755,32 @@ public sealed class TelemetryOverlayForm : Form
         float measuredTextWidth,
         float measuredTextHeight,
         float baseFontDip = BaseFontDip,
-        bool allowShrink = true)
+        bool allowShrink = true,
+        int scalePercent = DefaultScalePercent)
     {
         var safeArea = area.Width > 0 && area.Height > 0 ? area : new Rectangle(0, 0, 1920, 1080);
-        var scale = Math.Max(0.75f, (dpi > 0 ? dpi : 96) / 96f);
-        var margin = (int)Math.Round(14 * scale);
-        var padX = (int)Math.Round(14 * scale);
-        var padY = (int)Math.Round(7 * scale);
-        var dotReserve = (int)Math.Round(10 * scale);
+        var dpiScale = Math.Max(0.75f, (dpi > 0 ? dpi : 96) / 96f);
+        var userScale = Math.Clamp(scalePercent, MinScalePercent, MaxScalePercent) / 100f;
+        var contentScale = dpiScale * userScale;
+
+        var margin = (int)Math.Round(14 * dpiScale);
+        var padX = (int)Math.Round(14 * contentScale);
+        var padY = (int)Math.Round(7 * contentScale);
+        var dotReserve = (int)Math.Round(10 * contentScale);
 
         var maxWidth = Math.Max(160, safeArea.Width - margin * 2);
         var maxTextWidth = Math.Max(80f, maxWidth - padX * 2 - dotReserve);
-        var baseFontPx = Math.Max(8f, baseFontDip * scale);
+        var baseFontPx = Math.Max(8f, baseFontDip * contentScale);
         var fit = allowShrink && measuredTextWidth > maxTextWidth
-            ? Math.Clamp(maxTextWidth / Math.Max(1f, measuredTextWidth), 0.65f, 1.0f)
+            ? Math.Clamp(maxTextWidth / Math.Max(1f, measuredTextWidth), 0.50f, 1.0f)
             : 1.0f;
         var fontPx = Math.Max(8f, baseFontPx * fit);
 
         var rawWidth = (int)Math.Ceiling(measuredTextWidth * fit) + padX * 2 + dotReserve;
         var width = Math.Clamp(rawWidth, Math.Min(180, maxWidth), maxWidth);
         var maxHeight = Math.Max(24, safeArea.Height - margin * 2);
-        var height = Math.Clamp(Math.Max(26, (int)Math.Ceiling(measuredTextHeight * fit) + padY * 2), 24, maxHeight);
+        var minHeight = Math.Max(24, (int)Math.Round(26 * contentScale));
+        var height = Math.Clamp(Math.Max(minHeight, (int)Math.Ceiling(measuredTextHeight * fit) + padY * 2), 24, maxHeight);
 
         var (x, y) = corner switch
         {
@@ -507,7 +793,7 @@ public sealed class TelemetryOverlayForm : Form
         x = Math.Clamp(x, safeArea.Left, Math.Max(safeArea.Left, safeArea.Right - width));
         y = Math.Clamp(y, safeArea.Top, Math.Max(safeArea.Top, safeArea.Bottom - height));
 
-        return new OverlayPlacement(x, y, width, height, padX, padY, scale, fontPx);
+        return new OverlayPlacement(x, y, width, height, padX, padY, contentScale, fontPx);
     }
 
     internal static bool IsWindowCoveringMonitor(Rectangle windowRect, Rectangle monitorRect, int tolerancePx = 2)

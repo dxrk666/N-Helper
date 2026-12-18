@@ -75,6 +75,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _engine.RichStatusOsdRequested += OnRichStatusOsdRequested;
         _engine.ToggleMainPopupRequested += OnToggleMainPopupRequested;
         _engine.ToggleOverlayRequested += OnToggleOverlayRequested;
+        _engine.RefreshOverlayRequested += OnRefreshOverlayRequested;
         _engine.KeepAwakeRequested += OnKeepAwakeRequested;
 
         AppEvents.AppearanceChanged += OnAppearanceChanged;
@@ -400,6 +401,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void OnRichStatusOsdRequested(string title, string? sub, OsdBadgeKind badge) => RunOnUi(() => _osd.ShowStatus(title, sub, badge));
     private void OnToggleMainPopupRequested() => RunOnUi(ToggleMainPopup);
     private void OnToggleOverlayRequested(bool enabled) => RunOnUi(() => SetOverlayVisible(enabled));
+    private void OnRefreshOverlayRequested() => RunOnUi(() => _overlay?.RefreshFromSettings());
     private void OnKeepAwakeRequested(bool disp, bool sys) => RunOnUi(() => KeepAwake.Apply(disp, sys));
     private void OnAppearanceChanged() => RunOnUi(() => { RefreshTrayIcon(force: true); RebuildTrayMenu(force: false); });
     private void OnLanguageChanged() => RunOnUi(() => { RebuildTrayMenu(force: true); RefreshTrayIcon(force: false); });
@@ -431,6 +433,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _engine.RichStatusOsdRequested -= OnRichStatusOsdRequested;
         _engine.ToggleMainPopupRequested -= OnToggleMainPopupRequested;
         _engine.ToggleOverlayRequested -= OnToggleOverlayRequested;
+        _engine.RefreshOverlayRequested -= OnRefreshOverlayRequested;
         _engine.KeepAwakeRequested -= OnKeepAwakeRequested;
 
         AppEvents.AppearanceChanged -= OnAppearanceChanged;
