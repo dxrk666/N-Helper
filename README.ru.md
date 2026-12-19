@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Лёгкая open-source утилита управления для ноутбуков Acer Nitro и Predator.</b><br/>
-  Один файл ~2.2 МБ · ~25 МБ ОЗУ в фоне · Без телеметрии · Лицензия MIT
+  Один файл ~2.5 МБ · ~25 МБ ОЗУ в фоне · Без телеметрии · Лицензия MIT
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@
 
 | Параметр | NitroSense / PredatorSense | N-Helper |
 |---|---|---|
-| **Размер / стек** | ~300–500 МБ установщик + UWP/Electron | ~2.2 МБ один исполняемый файл |
+| **Размер / стек** | ~300–500 МБ установщик + UWP/Electron | ~2.5 МБ один исполняемый файл (~1 МБ ZIP) |
 | **ОЗУ в фоне** | 300–600+ МБ | ~25 МБ |
 | **Фоновые службы** | Несколько постоянных служб Acer и телеметрии | Нет (один процесс в трее) |
 | **Телеметрия** | Аналитика OEM и фоновые службы обновлений | Ноль сетевых запросов (проверка релизов только вручную) |
@@ -63,7 +63,7 @@ N-Helper определяет реальные интерфейсы ноутбу
 
 <p align="center">
   <img src="docs/screenshots/telemetry-osd.png" alt="Полноэкранный оверлей телеметрии N-Helper без DLL-инъекций" width="638" /><br/>
-  <sub>OSD 2.0 — Полноэкранный оверлей телеметрии без внедрения DLL (стили Card и Compact, 10-сегментные полоски, 60-секундные графики мощности · Win32 <code>UpdateLayeredWindow</code>)</sub>
+  <sub>OSD 2.0 — Полноэкранный оверлей телеметрии без внедрения DLL (стили Card и Compact, частота dGPU в МГц с автоскрытием во сне D3, 10-сегментные полоски, 60-секундные графики мощности · Win32 <code>UpdateLayeredWindow</code>)</sub>
 </p>
 
 ---
@@ -73,25 +73,27 @@ N-Helper определяет реальные интерфейсы ноутбу
 | Раздел | Функции |
 |---|---|
 | **Режимы питания** | `Эко` / `Тихий` / `Баланс` / `Произв.` / `Турбо` (по возможностям модели и AC/DC) + перехват клавиш **Nitro** / **Mode** |
-| **Вентиляторы** | `Авто` / `Макс` / 60 FPS **кривые CPU и GPU** по профилям, плавность спада (Fan Ramp), **CoolBoost** и **Анти-троттлинг** |
-| **AMD Ryzen** | Живые `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM` и лимиты **Ryzen SMU** (5 пресетов) через [PawnIO](https://pawnio.eu/) |
+| **Вентиляторы** | `Авто` / `Макс` / 60 FPS **кривые CPU и GPU** по профилям, плавность спада (Fan Ramp), **CoolBoost**, **Анти-троттлинг**, **Custom Fan Failsafe** (потеря датчика CPU → `Авто`) и неотключаемый **термопорог 95 °C / 98 °C** (`>= 85%` при `95 °C`, `100%` при `98 °C`) |
+| **AMD Ryzen** | Живые `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM` и лимиты **Ryzen SMU** (5 пресетов) через [PawnIO](https://pawnio.eu/) для **Ryzen 4000/5000** (Renoir / Lucienne / Cezanne, mailbox `0x03B10564`, All-Core Curve Optimizer `0x55` на Cezanne) и **Rembrandt / Phoenix / Hawk Point+** (`0x03B10578`, CO `0x4C`) |
 | **Intel Core** | Понижающие лимиты **PL1 / PL2** (`MSR 0x610`, не выше потолка `MCHBAR 0x59A0`), Windows EPP и CPU Boost через PawnIO |
-| **NVIDIA GPU и MUX** | Строгий сон **D3**, BIOS MUX (`Гибрид / Дискрет.`), **Advanced Optimus (DDS)**, WhisperMode, разгон, лимит температуры и частоты |
+| **NVIDIA GPU и MUX** | Строгий сон **D3**, BIOS MUX (`Гибрид / Дискрет.`), **Advanced Optimus (DDS)**, WhisperMode, разгон, а также независимые **Thermal Target** и **Clock Cap** на стоковых офсетах `0/0` (без активации GPU OC и пробуждения GPU из D3) |
 | **Экран** | Частота обновления (`60–240 Гц`), автопереключение **Сеть / Батарея** и **LCD Overdrive** |
 | **Клавиатура и звук** | Авто **4-Zone RGB** (ENEK HID / WMI эффекты, цвет, яркость) или **одноцветная** яркость + автовыключение 30с; **DTS:X / TrueHarmony** |
 | **Батарея и система** | **Лимит заряда 80%**, калибровка, здоровье (`mWh` и циклы), USB-зарядка, Keep Awake, Mic Pin, службы Acer, BIOS WMI, Boot Logo, бэкап JSON, обезличенный ZIP диагностики |
-| **Игры и безопасность** | **Автопрофили приложений**, **Сцены** (AC/DC), **оверлей телеметрии** без DLL, push-режим **Авто-Античит** и **CrashGuard** |
-| **Оформление** | Тёмная / Светлая / Системная темы, **4 акцента** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), **RU / EN**, ручная проверка обновлений |
+| **Игры и безопасность** | **Автопрофили приложений**, **Сцены** (AC/DC), **Telemetry OSD 2.0** без DLL-инъекций (`Compact` и `Card` с частотой dGPU в `MHz`, автоскрытие в D3), push-режим **Авто-Античит** и **CrashGuard** |
+| **Оформление** | Тёмная / Светлая / Системная темы, **4 акцента** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), опциональный **Popup Fade In** (выкл. по умолчанию), **RU / EN**, ручная проверка обновлений |
 
 ---
 
 ## Поддерживаемые ноутбуки
 
+N-Helper работает универсально на игровых ноутбуках Acer без жёсткой привязки к конкретной модели:
+
 - **Acer Nitro 5** (`AN515-*`, `AN517-*`)
 - **Acer Nitro 16 / 17** (`AN16-*`, `AN17-*`)
 - **Acer Nitro V 15 / V 16** (`ANV15-*`, `ANV16-*`)
 - **Acer Predator Helios / Neo / Triton** (`PH315-*`, `PH16-*`, `PHN16-*`, `PT*`)
-- **Процессоры:** AMD Ryzen Mobile (4000–8000 / Ryzen AI) и Intel Core Mobile (10–14 Gen / Core Ultra)
+- **Процессоры:** AMD Ryzen Mobile (4000–8000 / Ryzen AI — `Renoir / Lucienne / Cezanne`, `Rembrandt / Phoenix / Hawk Point+`) и Intel Core Mobile (10–14 Gen / Core Ultra)
 
 ### Проверенные модели
 
@@ -104,7 +106,7 @@ N-Helper определяет реальные интерфейсы ноутбу
 
 ## Установка
 
-1. **Скачайте последний релиз:** `NHelper-v1.3.0-win-x64.zip` (~2.2 МБ) со страницы [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) и распакуйте `NHelper.exe` в постоянную папку (например, `C:\NHelper\NHelper.exe`).
+1. **Скачайте последний релиз:** загрузите `NHelper-vX.Y.Z-win-x64.zip` (~1 МБ ZIP / ~2.5 МБ один исполняемый файл) со страницы [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) и распакуйте `NHelper.exe` в постоянную папку (например, `C:\NHelper\NHelper.exe`). Архив содержит `NHelper.exe`, `LICENSE` (MIT) и `COPYING` (LGPL-2.1 для модулей PawnIO).
 2. **Установите .NET 10 Desktop Runtime (x64):** нужен один раз — [скачать с официального сайта Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (*«.NET Desktop Runtime 10.x — Windows x64»*).
 3. *(Опционально)* **Установите драйвер PawnIO:** нужен только для телеметрии Ватт/Vcore процессора, лимитов AMD SMU или Intel PL1/PL2 — [скачать с pawnio.eu](https://pawnio.eu/). Без PawnIO утилита всё равно полностью работает через Acer EC/WMI.
 4. **Запустите `NHelper.exe`:** разрешите запуск от администратора (нужно для Acer WMI/EC и задачи автозапуска), включите **Автозапуск** и при желании нажмите **Дополнительно → Система → Остановить и отключить**, чтобы службы Acer не перехватывали управление.
@@ -117,8 +119,8 @@ N-Helper определяет реальные интерфейсы ноутбу
 - **Безопасно для античитов:**
   - Полноэкранный оверлей работает через Win32 `UpdateLayeredWindow` **без внедрения DLL**.
   - **Авто-Античит** отслеживает процессы Vanguard / FACEIT / EAC / BattlEye, закрывает дескрипторы и выгружает `PawnIO.sys` до закрытия игры.
-- **Безопасные настройки по умолчанию:** разгон GPU, лимиты CPU, ограничения батареи, прямой опрос EC, опасные параметры BIOS и запись Boot Logo выключены до явного подтверждения пользователя; **CrashGuard** откатывает тюнинг после неожиданного сбоя.
-- **Неподписанный open-source бинарник:** релизные сборки компилируются открыто в GitHub Actions без платного сертификата подписи кода, поэтому SmartScreen или эвристика отдельных антивирусов могут выдавать ложное срабатывание. Сверить бинарник можно по файлу `SHA256SUMS.txt` в релизе или собрав проект из исходников самостоятельно.
+- **Безопасные настройки по умолчанию:** разгон GPU, лимиты CPU, ограничения батареи, прямой опрос EC, опасные параметры BIOS и запись Boot Logo выключены до явного подтверждения пользователя; Thermal Target и Clock Cap работают независимо на стоковых офсетах `0/0` без активации GPU OC, лимиты Intel только понижающие, **Custom Fan Failsafe** сбрасывает кулеры в `Авто` при потере датчика CPU с неотключаемым **термопорогом 95 °C / 98 °C** (`>= 85%` при `95 °C`, `100%` при `98 °C`), а **CrashGuard** откатывает тюнинг после неожиданного сбоя.
+- **Неподписанный open-source бинарник:** релизные сборки компилируются открыто в GitHub Actions без платного сертификата подписи кода, поэтому SmartScreen или эвристика отдельных антивирусов могут выдавать ложное срабатывание. Проверить загрузку можно через **GitHub Build Provenance attestation** (`gh attestation verify NHelper-vX.Y.Z-win-x64.zip --repo dxrk666/N-Helper`) и `SHA256SUMS.txt` на странице релиза или собрав проект из исходников самостоятельно.
 
 ---
 
@@ -130,10 +132,10 @@ N-Helper определяет реальные интерфейсы ноутбу
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Прогон всех юнит-тестов (574 теста)
+# Прогон всех юнит-тестов (700+ тестов)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
-# Сборка лёгкого single-file exe (~2.2 МБ)
+# Сборка лёгкого single-file exe (~2.5 МБ)
 dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o dist
 ```
 
@@ -155,9 +157,11 @@ N-Helper остаётся бесплатным и open-source под лицен�
 
 ---
 
-## Лицензия
+## Лицензия и благодарности
 
-Распространяется под лицензией [MIT](LICENSE). Модули PawnIO из [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) поставляются в неизменном виде под LGPL-2.1 (файл `COPYING` включён в релизный ZIP-архив и в [`assets/pawnio/COPYING`](assets/pawnio/COPYING)):
+- **Лицензия:** [MIT License](LICENSE) — свободное и открытое ПО.
+- **Вдохновлено:** минималистичным интерфейсом в трее [G-Helper](https://github.com/seerge/g-helper) (чистая реализация под MIT; код и ресурсы под GPL не используются).
+- **Модули аппаратной телеметрии:** неизменённые модули PawnIO под LGPL-2.1 из [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) (`COPYING` включён в релизный ZIP-архив и в [`assets/pawnio/COPYING`](assets/pawnio/COPYING)):
 
 | Модуль | SHA-256 |
 |---|---|

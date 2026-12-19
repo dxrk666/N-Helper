@@ -41,7 +41,7 @@ Official Acer NitroSense and PredatorSense rely on heavy Electron/UWP stacks and
 
 | Metric | NitroSense / PredatorSense | N-Helper |
 |---|---|---|
-| **Footprint / Size** | ~300–500 MB installer + UWP/Electron stack | ~2.5 MB single executable |
+| **Footprint / Size** | ~300–500 MB installer + UWP/Electron stack | ~2.5 MB single executable (~1 MB ZIP) |
 | **Idle RAM** | 300–600+ MB | ~25 MB |
 | **Background Services** | Multiple persistent Acer & telemetry services | None (single tray process) |
 | **Telemetry** | OEM analytics & background update daemons | Zero network calls (manual update check only) |
@@ -63,7 +63,7 @@ N-Helper probes your laptop's real hardware interfaces (Acer WMI, EC HID, CPU ve
 
 <p align="center">
   <img src="docs/screenshots/telemetry-osd.png" alt="N-Helper Non-Injected Fullscreen Telemetry OSD" width="638" /><br/>
-  <sub>OSD 2.0 — Non-injected Fullscreen Telemetry Overlay (Card &amp; Compact styles, 10-segment load bars, 60s power sparklines · Win32 <code>UpdateLayeredWindow</code>)</sub>
+  <sub>OSD 2.0 — Non-injected Fullscreen Telemetry Overlay (Card &amp; Compact styles, live dGPU clock in MHz auto-hidden in D3 sleep, 10-segment load bars, 60s power sparklines · Win32 <code>UpdateLayeredWindow</code>)</sub>
 </p>
 
 ---
@@ -73,15 +73,15 @@ N-Helper probes your laptop's real hardware interfaces (Acer WMI, EC HID, CPU ve
 | Category | Capabilities |
 |---|---|
 | **Performance Modes** | `Eco` / `Quiet` / `Balanced` / `Performance` / `Turbo` (filtered by model & AC/DC) + physical **Nitro** / **Mode** key hooks |
-| **Fan Control** | `Auto` / `Max` / 60 FPS **CPU & GPU curves** per profile, Fan Ramp Smoothing, **CoolBoost**, and **Anti-Throttle** boost |
-| **AMD Ryzen CPU** | Live `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM`, and **Ryzen SMU** wattage/temp limits (5 presets) via [PawnIO](https://pawnio.eu/) |
+| **Fan Control** | `Auto` / `Max` / 60 FPS **CPU & GPU curves** per profile, Fan Ramp Smoothing, **CoolBoost**, **Anti-Throttle** boost, **Custom Fan Failsafe** (CPU sensor loss → `Auto`), and non-disableable **95 °C / 98 °C** thermal floor (`>= 85%` at `95 °C`, `100%` at `98 °C`) |
+| **AMD Ryzen CPU** | Live `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM`, and **Ryzen SMU** wattage/temp limits (5 presets) via [PawnIO](https://pawnio.eu/) for **Ryzen 4000/5000** (Renoir / Lucienne / Cezanne, mailbox `0x03B10564`, All-Core Curve Optimizer `0x55` on Cezanne) and **Rembrandt / Phoenix / Hawk Point+** (`0x03B10578`, CO `0x4C`) |
 | **Intel Core CPU** | Lower-only **PL1 / PL2** power caps (`MSR 0x610`, bounded by `MCHBAR 0x59A0`), Windows EPP, and CPU Boost via PawnIO |
-| **NVIDIA GPU & MUX** | Strict **D3 sleep** respect, BIOS MUX (`Hybrid / Discrete`), **Advanced Optimus (DDS)** detection, WhisperMode, OC, Thermal Target, Clock Cap |
+| **NVIDIA GPU & MUX** | Strict **D3 sleep** respect, BIOS MUX (`Hybrid / Discrete`), **Advanced Optimus (DDS)** detection, WhisperMode, OC, plus independent **Thermal Target** and **Clock Cap** at stock `0/0` offsets (without arming GPU OC or waking D3 GPUs) |
 | **Display** | Refresh rate control (`60–240 Hz`), **Auto AC / Battery** switching, and **LCD Overdrive** |
 | **Keyboard & Audio** | Auto **4-Zone RGB** (ENEK HID / WMI effects, color, brightness) or **Single-Color** stepped brightness + 30s Auto-Off; **DTS:X / TrueHarmony** presets |
 | **Battery & System** | **80% Charge Limit**, Calibration, Health (`mWh` & cycles), USB Charging, Keep Awake, Mic Pin, Acer Services toggle, BIOS WMI viewer, Boot Logo, JSON Backup, redacted Diagnostics ZIP |
-| **Gaming & Safety** | **Per-App Profiles**, **Scenes** (AC/DC auto-switch), non-injected **Telemetry OSD**, push-based **Auto Anti-Cheat Pause**, and **CrashGuard** recovery |
-| **Personalization** | Dark / Light / System themes, **4 Brand Accents** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), **EN / RU** UI, manual GitHub update check |
+| **Gaming & Safety** | **Per-App Profiles**, **Scenes** (AC/DC auto-switch), non-injected **Telemetry OSD 2.0** (`Compact` & `Card` with live dGPU `MHz`, auto-hidden in D3), push-based **Auto Anti-Cheat Pause**, and **CrashGuard** recovery |
+| **Personalization** | Dark / Light / System themes, **4 Brand Accents** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), optional **Popup Fade In** (off by default), **EN / RU** UI, manual GitHub update check |
 
 ---
 
@@ -93,7 +93,7 @@ N-Helper works generically across Acer gaming laptops without per-model hardcodi
 - **Acer Nitro 16 / 17** (`AN16-*`, `AN17-*`)
 - **Acer Nitro V 15 / V 16** (`ANV15-*`, `ANV16-*`)
 - **Acer Predator Helios / Neo / Triton** (`PH315-*`, `PH16-*`, `PHN16-*`, `PT*`)
-- **CPUs:** AMD Ryzen Mobile (4000–8000 / Ryzen AI) & Intel Core Mobile (10th–14th Gen / Core Ultra)
+- **CPUs:** AMD Ryzen Mobile (4000–8000 / Ryzen AI — `Renoir / Lucienne / Cezanne`, `Rembrandt / Phoenix / Hawk Point+`) & Intel Core Mobile (10th–14th Gen / Core Ultra)
 
 ### Tested Models
 
@@ -106,7 +106,7 @@ N-Helper works generically across Acer gaming laptops without per-model hardcodi
 
 ## Installation
 
-1. **Download the latest release:** Grab `NHelper-v1.3.0-win-x64.zip` (~2.5 MB) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`).
+1. **Download the latest release:** Grab `NHelper-vX.Y.Z-win-x64.zip` (~1 MB ZIP / ~2.5 MB single executable) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`). The archive includes `NHelper.exe`, `LICENSE` (MIT), and `COPYING` (LGPL-2.1 for PawnIO modules).
 2. **Install .NET 10 Desktop Runtime (x64):** Required once on Windows — [Download from Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (*".NET Desktop Runtime 10.x — Windows x64"*).
 3. *(Optional)* **Install PawnIO Driver:** Needed only for direct CPU wattage/Vcore telemetry, AMD Ryzen SMU limits, or Intel PL1/PL2 caps — [Download signed driver from pawnio.eu](https://pawnio.eu/). N-Helper runs cleanly without it using Acer EC/WMI alone.
 4. **Run `NHelper.exe`:** Grant UAC administrator elevation (needed for Acer WMI/EC control and scheduled startup), enable **Run on Startup**, and optionally click **Extra → System → Stop & Disable** to stop stock Acer background services from conflicting with N-Helper.
@@ -119,8 +119,8 @@ N-Helper works generically across Acer gaming laptops without per-model hardcodi
 - **Anti-Cheat Friendly:**
   - The fullscreen telemetry bar uses Win32 `UpdateLayeredWindow` with **zero DLL injection**.
   - **Auto Anti-Cheat Pause** watches anti-cheat processes (Vanguard, FACEIT, EAC, BattlEye, etc.), closes every handle, and stops/unloads `PawnIO.sys` until the game exits.
-- **Safe First-Run Defaults:** CPU power tuning, GPU overclocking, battery charge limits, direct EC probing, dangerous BIOS edits, and Boot Logo writes stay untouched until explicitly opted in. Intel caps are lower-only, and **CrashGuard** reverts custom tuning after an unexpected crash.
-- **Unsigned Open-Source Binary:** Release binaries are built publicly in GitHub Actions without a paid code-signing certificate, so Windows SmartScreen or heuristic antivirus engines may report a false positive. Verify downloads against `SHA256SUMS.txt` on the release page or build from source yourself.
+- **Safe First-Run Defaults:** CPU power tuning, GPU overclocking, battery charge limits, direct EC probing, dangerous BIOS edits, and Boot Logo writes stay untouched until explicitly opted in. Thermal Target and Clock Cap work independently at stock `0/0` offsets without arming GPU OC, Intel caps are lower-only, **Custom Fan Failsafe** resets to `Auto` on CPU sensor loss with a non-disableable **95 °C / 98 °C** thermal floor (`>= 85%` at `95 °C`, `100%` at `98 °C`), and **CrashGuard** reverts custom tuning after an unexpected crash.
+- **Unsigned Open-Source Binary:** Release binaries are built publicly in GitHub Actions without a paid code-signing certificate, so Windows SmartScreen or heuristic antivirus engines may report a false positive. Verify downloads via **GitHub Build Provenance attestation** (`gh attestation verify NHelper-vX.Y.Z-win-x64.zip --repo dxrk666/N-Helper`) and `SHA256SUMS.txt` on the release page, or build from source yourself.
 
 ---
 
@@ -132,7 +132,7 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) 
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Run full unit test suite (574 tests)
+# Run full unit test suite (700+ tests)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Build lightweight single-file executable (~2.5 MB)
