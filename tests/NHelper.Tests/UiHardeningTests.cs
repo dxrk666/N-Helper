@@ -1208,20 +1208,27 @@ public class UiHardeningTests
             Assert.True(tglFadeIn.Bottom <= hdrBackup.Top);
             Assert.True(btnCheckUpdates.Bottom <= lookPage.Height);
 
+            var onClick = typeof(NToggle).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(onClick);
+            void ClickToggle(NToggle toggle) => onClick!.Invoke(toggle, new object[] { EventArgs.Empty });
+
             if (registryWritable)
             {
                 Assert.True(tglFadeIn.Checked);
-                tglFadeIn.Checked = false;
+                ClickToggle(tglFadeIn);
+                Assert.False(tglFadeIn.Checked);
                 Assert.Equal(0, SettingsManager.Get(NTheme.PopupFadeInKey, -1));
-                tglFadeIn.Checked = true;
+                ClickToggle(tglFadeIn);
+                Assert.True(tglFadeIn.Checked);
                 Assert.Equal(1, SettingsManager.Get(NTheme.PopupFadeInKey, -1));
             }
             else
             {
-                tglFadeIn.Checked = false;
-                Assert.False(tglFadeIn.Checked);
-                tglFadeIn.Checked = true;
-                Assert.True(tglFadeIn.Checked);
+                bool initial = tglFadeIn.Checked;
+                ClickToggle(tglFadeIn);
+                Assert.Equal(!initial, tglFadeIn.Checked);
+                ClickToggle(tglFadeIn);
+                Assert.Equal(initial, tglFadeIn.Checked);
             }
         });
     }
