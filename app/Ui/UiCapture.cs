@@ -233,7 +233,8 @@ public static class UiCapture
                     IgpuLoadPct: null,
                     CpuFanRpm: 3400,
                     GpuFanRpm: 3800,
-                    CpuLoadPct: 68);
+                    CpuLoadPct: 68,
+                    DgpuClockMhz: 2430);
                 cpuHistory = Array.Empty<float>();
                 gpuHistory = Array.Empty<float>();
                 break;
@@ -282,7 +283,8 @@ public static class UiCapture
                     IgpuLoadPct: 18,
                     CpuFanRpm: 2100,
                     GpuFanRpm: 0,
-                    CpuLoadPct: 24);
+                    CpuLoadPct: 24,
+                    DgpuClockMhz: null);
                 gpuHistory = BuildNanSeries(40);
                 cpuHistory = BuildSparklineSeries(40, minWatts: 14f, maxWatts: 24f, phaseOffset: 0.90);
                 break;
@@ -347,7 +349,8 @@ public static class UiCapture
             IgpuLoadPct: null,
             CpuFanRpm: 3400,
             GpuFanRpm: 3800,
-            CpuLoadPct: 72);
+            CpuLoadPct: 72,
+            DgpuClockMhz: 2430);
 
     private static float[] BuildSparklineSeries(int count, float minWatts, float maxWatts, double phaseOffset)
     {

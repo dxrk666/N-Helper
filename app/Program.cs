@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using NHelper.Diagnostics;
 using NHelper.Engine;
@@ -90,6 +91,12 @@ internal static class Program
             Logger.Error("Unhandled exception.", e.ExceptionObject as Exception);
         Application.ThreadException += (_, e) =>
             Logger.Error("UI thread exception.", e.Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            try { Logger.Error("Unobserved task exception.", e.Exception); }
+            catch { }
+            e.SetObserved();
+        };
 
         bool startMinimized = ShouldStartMinimized(args);
 
@@ -104,7 +111,10 @@ internal static class Program
                     using var ev = EventWaitHandle.OpenExisting(AppIdentity.ShowWindowEvent);
                     ev.Set();
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    Logger.Warn("Single-instance wakeup signal failed.", ex);
+                }
             }
             return;
         }
@@ -119,7 +129,10 @@ internal static class Program
             if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
                 StartupManager.SyncStartupTaskPathIfEnabled(exePath);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Logger.Warn("Startup task path sync failed.", ex);
+        }
 
         using var engine = new NHelperEngine(previewMode: false);
         using var context = new TrayApplicationContext(engine, startMinimized);

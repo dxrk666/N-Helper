@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
 using NHelper.Diagnostics;
@@ -99,20 +100,50 @@ public static class CrashGuard
     /// normal Windows shutdown afterward won't false-trip (even if a prior boot had BSOD EventID 41
     /// logged during this boot's startup), while an actual crash still triggers recovery.
     /// </summary>
-    public static void MarkCleanOnManualTrayExit()
-    {
-        var remaining = ApplyManualTrayExit(ActiveDirty);
-        if (!remaining.HasFlag(TuningDomains.AmdSmu))
-            MarkClean(TuningDomains.AmdSmu);
+    public static void MarkCleanOnManualTrayExit() =>
+        MarkCleanOnManualTrayExit(
+            getActiveDirty: () => ActiveDirty,
+            queryLatestEvent41RecordId: QueryLatestKernelPower41RecordId,
+            markClean: MarkClean,
+            saveSetting: SettingsManager.Save,
+            deleteSetting: SettingsManager.Delete,
+            utcNow: () => DateTime.UtcNow);
 
-        if (ActiveDirty != TuningDomains.None)
+    internal static void MarkCleanOnManualTrayExit(
+        Func<TuningDomains> getActiveDirty,
+        Func<long?> queryLatestEvent41RecordId,
+        Action<TuningDomains> markClean,
+        Action<string, object> saveSetting,
+        Action<string> deleteSetting,
+        Func<DateTime> utcNow)
+    {
+        var remaining = ApplyManualTrayExit(getActiveDirty());
+        DateTime exitUtc = default;
+        long? baselineRecordId = null;
+
+        if (remaining != TuningDomains.None)
         {
-            var marker = FormatManualExitMarker(DateTime.UtcNow, QueryLatestKernelPower41RecordId());
-            SettingsManager.Save(ManualExitKey, marker);
+            exitUtc = utcNow();
+            baselineRecordId = queryLatestEvent41RecordId();
+        }
+
+        if (!remaining.HasFlag(TuningDomains.AmdSmu))
+            markClean(TuningDomains.AmdSmu);
+
+        if (getActiveDirty() != TuningDomains.None)
+        {
+            if (exitUtc == default)
+            {
+                exitUtc = utcNow();
+                baselineRecordId = queryLatestEvent41RecordId();
+            }
+
+            var marker = FormatManualExitMarker(exitUtc, baselineRecordId);
+            saveSetting(ManualExitKey, marker);
         }
         else
         {
-            SettingsManager.Delete(ManualExitKey);
+            deleteSetting(ManualExitKey);
         }
     }
 
@@ -258,6 +289,8 @@ public static class CrashGuard
         return recovered;
     }
 
+    // Primary boot-session mechanism: Windows Fast Startup (HiberbootEnabled) resumes from hiberfil.sys
+    // across normal shutdowns, so BootId / Kernel-General EventID 12 are not drop-in replacements.
     internal static DateTime CurrentBootEpochUtc() =>
         DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
 
@@ -367,6 +400,43 @@ public static class CrashGuard
         }
     }
 
+    internal static bool EvaluateEvent41Stream(
+        IEnumerable<(DateTime? TimeCreated, long? RecordId)> events,
+        DateTime domainBootUtc,
+        ManualExitMarker marker,
+        int maxValidEvents = 5,
+        int maxRawEvents = 50)
+    {
+        var rawChecked = 0;
+        var validChecked = 0;
+
+        using var enumerator = events.GetEnumerator();
+        while (rawChecked < maxRawEvents && validChecked < maxValidEvents && enumerator.MoveNext())
+        {
+            rawChecked++;
+            var (timeCreated, recordId) = enumerator.Current;
+            if (timeCreated is not { } created)
+                continue;
+
+            validChecked++;
+            var createdUtc = created.ToUniversalTime();
+            if (IsEvent41NewerThanMarker(createdUtc, recordId, domainBootUtc, marker))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<(DateTime? TimeCreated, long? RecordId)> ReadKernelPower41Events(EventLogReader reader)
+    {
+        while (true)
+        {
+            using var evt = reader.ReadEvent();
+            if (evt is null) yield break;
+            yield return (evt.TimeCreated, evt.RecordId);
+        }
+    }
+
     private static bool HasUnexpectedShutdownAfter(DateTime domainBootUtc, ManualExitMarker marker)
     {
         try
@@ -380,18 +450,7 @@ public static class CrashGuard
             };
 
             using var reader = new EventLogReader(query);
-            for (var i = 0; i < 5; i++)
-            {
-                using var evt = reader.ReadEvent();
-                if (evt is null) break;
-                if (evt.TimeCreated is not { } created) continue;
-
-                var createdUtc = created.ToUniversalTime();
-                if (IsEvent41NewerThanMarker(createdUtc, evt.RecordId, domainBootUtc, marker))
-                    return true;
-
-                break; // Reverse chronological order: older events cannot match.
-            }
+            return EvaluateEvent41Stream(ReadKernelPower41Events(reader), domainBootUtc, marker);
         }
         catch (Exception ex)
         {

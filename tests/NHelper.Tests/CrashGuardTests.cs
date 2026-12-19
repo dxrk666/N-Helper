@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using NHelper.Managers;
 using Xunit;
 
@@ -127,5 +129,105 @@ public class CrashGuardTests
         Assert.True(legacy.IsManualExit);
         Assert.Null(legacy.ExitUtc);
         Assert.Null(legacy.BaselineEvent41RecordId);
+    }
+
+    [Fact]
+    public void EvaluateEvent41Stream_SkipsLeadingNullTimestampsWithoutBurningValidBudget()
+    {
+        var boot1 = new DateTime(2026, 12, 12, 10, 0, 0, DateTimeKind.Utc);
+        var exitUtc = boot1.AddMinutes(30);
+        var crashUtc = boot1.AddHours(1);
+        var marker = CrashGuard.ParseManualExitMarker(CrashGuard.FormatManualExitMarker(exitUtc, 5000L));
+
+        var events = Enumerable.Repeat<(DateTime? TimeCreated, long? RecordId)>((null, null), 8)
+            .Append((crashUtc, 5001L));
+
+        Assert.True(CrashGuard.EvaluateEvent41Stream(events, boot1, marker));
+    }
+
+    [Fact]
+    public void EvaluateEvent41Stream_CapsRawEventsToPreventUnboundedScanOnCorruptLog()
+    {
+        var boot1 = new DateTime(2026, 12, 12, 10, 0, 0, DateTimeKind.Utc);
+        var exitUtc = boot1.AddMinutes(30);
+        var crashUtc = boot1.AddHours(1);
+        var marker = CrashGuard.ParseManualExitMarker(CrashGuard.FormatManualExitMarker(exitUtc, 5000L));
+
+        var rawReads = 0;
+        IEnumerable<(DateTime? TimeCreated, long? RecordId)> CorruptInfiniteStream()
+        {
+            while (true)
+            {
+                rawReads++;
+                yield return rawReads <= 55 ? (null, null) : (crashUtc, 5001L);
+            }
+        }
+
+        Assert.False(CrashGuard.EvaluateEvent41Stream(CorruptInfiniteStream(), boot1, marker));
+        Assert.Equal(50, rawReads);
+    }
+
+    [Fact]
+    public void MarkCleanOnManualTrayExit_CapturesBaselineBeforeMarkCleanAndSkipsQueryWhenOnlyAmdSmuDirty()
+    {
+        var fixedExitUtc = new DateTime(2026, 12, 12, 12, 0, 0, DateTimeKind.Utc);
+
+        // Case 1: AmdSmu + GpuOc dirty -> baseline captured BEFORE MarkClean(AmdSmu), ManualExitKey written.
+        var dirty1 = TuningDomains.AmdSmu | TuningDomains.GpuOc;
+        var ops1 = new List<string>();
+        string? savedMarker = null;
+
+        CrashGuard.MarkCleanOnManualTrayExit(
+            getActiveDirty: () => dirty1,
+            queryLatestEvent41RecordId: () =>
+            {
+                ops1.Add("query41");
+                return 777L;
+            },
+            markClean: d =>
+            {
+                ops1.Add($"clean:{d}");
+                dirty1 &= ~d;
+            },
+            saveSetting: (k, v) =>
+            {
+                ops1.Add($"save:{k}");
+                savedMarker = Assert.IsType<string>(v);
+            },
+            deleteSetting: k => ops1.Add($"delete:{k}"),
+            utcNow: () => fixedExitUtc);
+
+        Assert.Equal(new[] { "query41", "clean:AmdSmu", $"save:{CrashGuard.ManualExitKey}" }, ops1);
+        Assert.Equal(TuningDomains.GpuOc, dirty1);
+        Assert.NotNull(savedMarker);
+        var parsed = CrashGuard.ParseManualExitMarker(savedMarker);
+        Assert.True(parsed.IsManualExit);
+        Assert.Equal(fixedExitUtc, parsed.ExitUtc);
+        Assert.Equal(777L, parsed.BaselineEvent41RecordId);
+
+        // Case 2: Only AmdSmu dirty -> Event 41 query skipped, ManualExitKey deleted, no stray marker written.
+        var dirty2 = TuningDomains.AmdSmu;
+        var ops2 = new List<string>();
+        var queryCalled = false;
+
+        CrashGuard.MarkCleanOnManualTrayExit(
+            getActiveDirty: () => dirty2,
+            queryLatestEvent41RecordId: () =>
+            {
+                queryCalled = true;
+                return 888L;
+            },
+            markClean: d =>
+            {
+                ops2.Add($"clean:{d}");
+                dirty2 &= ~d;
+            },
+            saveSetting: (k, _) => ops2.Add($"save:{k}"),
+            deleteSetting: k => ops2.Add($"delete:{k}"),
+            utcNow: () => fixedExitUtc);
+
+        Assert.False(queryCalled);
+        Assert.Equal(TuningDomains.None, dirty2);
+        Assert.Equal(new[] { "clean:AmdSmu", $"delete:{CrashGuard.ManualExitKey}" }, ops2);
     }
 }

@@ -1089,6 +1089,249 @@ public class UiHardeningTests
         }
     }
 
+    [Fact]
+    public void MainPopupForm_ComputeFadeOpacity_EaseOutCurvesAndClamps()
+    {
+        Assert.Equal(0.0, MainPopupForm.ComputeFadeOpacity(0.0, MainPopupForm.FadeDurationMs), 6);
+        Assert.Equal(0.0, MainPopupForm.ComputeFadeOpacity(-25.0, MainPopupForm.FadeDurationMs), 6);
+
+        double half = MainPopupForm.ComputeFadeOpacity(MainPopupForm.FadeDurationMs * 0.5, MainPopupForm.FadeDurationMs);
+        Assert.Equal(0.75, half, 6);
+        Assert.True(half > 0.5); // quadratic ease-out exceeds linear midpoint
+
+        Assert.Equal(1.0, MainPopupForm.ComputeFadeOpacity(MainPopupForm.FadeDurationMs, MainPopupForm.FadeDurationMs), 6);
+        Assert.Equal(1.0, MainPopupForm.ComputeFadeOpacity(MainPopupForm.FadeDurationMs * 2.0, MainPopupForm.FadeDurationMs), 6);
+        Assert.Equal(1.0, MainPopupForm.ComputeFadeOpacity(10.0, 0.0), 6);
+        Assert.Equal(1.0, MainPopupForm.ComputeFadeOpacity(10.0, -5.0), 6);
+    }
+
+    [Fact]
+    public void MainPopupForm_PrepareAndCancelFadeIn_RespectsSettingAndPreviewMode()
+    {
+        using var regGuard = new RegistryValueGuard(NTheme.PopupFadeInKey);
+        bool registryWritable = SettingsManager.TrySave(NTheme.PopupFadeInKey, 0);
+
+        RunOnSta(() =>
+        {
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+
+            // 1) Disabled by default (0): stays at Opacity = 1.0 even when preview bypass is enabled.
+            using (var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false))
+            {
+                popup.BypassPreviewModeForFadeTests = true;
+                popup.PrepareForFadeInIfEnabled(enabledOverride: false);
+                Assert.False(popup.IsFadeArmed);
+                Assert.False(popup.IsFadeTimerRunning);
+                Assert.Equal(1.0, popup.Opacity, 6);
+
+                if (registryWritable)
+                {
+                    popup.PrepareForFadeInIfEnabled();
+                    Assert.False(popup.IsFadeArmed);
+                    Assert.False(popup.IsFadeTimerRunning);
+                    Assert.Equal(1.0, popup.Opacity, 6);
+                }
+            }
+
+            // 2) Enabled while previewMode is active (no test bypass): must bypass fade for --capture / tests.
+            if (registryWritable)
+                Assert.True(SettingsManager.TrySave(NTheme.PopupFadeInKey, 1));
+            using (var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false))
+            {
+                popup.PrepareForFadeInIfEnabled(enabledOverride: true);
+                Assert.False(popup.IsFadeArmed);
+                Assert.False(popup.IsFadeTimerRunning);
+                Assert.Equal(1.0, popup.Opacity, 6);
+
+                if (registryWritable)
+                {
+                    popup.PrepareForFadeInIfEnabled();
+                    Assert.False(popup.IsFadeArmed);
+                    Assert.False(popup.IsFadeTimerRunning);
+                    Assert.Equal(1.0, popup.Opacity, 6);
+                }
+            }
+
+            // 3) Enabled with non-preview fade behavior: arms at Opacity = 0.0, starts timer on show, and resets on cancel.
+            using (var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false))
+            {
+                popup.BypassPreviewModeForFadeTests = true;
+                popup.StartPosition = FormStartPosition.Manual;
+                popup.Location = new Point(-32000, -32000);
+                if (registryWritable)
+                    popup.PrepareForFadeInIfEnabled();
+                else
+                    popup.PrepareForFadeInIfEnabled(enabledOverride: true);
+
+                Assert.True(popup.IsFadeArmed);
+                Assert.Equal(0.0, popup.Opacity, 6);
+
+                popup.Show();
+                Assert.True(popup.IsFadeTimerRunning);
+
+                popup.CancelFadeInAndResetOpacity();
+                Assert.False(popup.IsFadeArmed);
+                Assert.False(popup.IsFadeTimerRunning);
+                Assert.Equal(1.0, popup.Opacity, 6);
+                popup.Hide();
+            }
+        });
+    }
+
+    [Fact]
+    public void ExtraForm_PopupFadeInControl_FitsLookTabWithoutOverlapAndPersists()
+    {
+        using var regGuard = new RegistryValueGuard(NTheme.PopupFadeInKey);
+        bool registryWritable = SettingsManager.TrySave(NTheme.PopupFadeInKey, 1);
+
+        RunOnSta(() =>
+        {
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+            using var extra = new ExtraForm(engine, () => { });
+
+            var pages = GetPrivateField<Panel[]>(extra, "_pages");
+            var lookPage = pages[4];
+            var lblAutoHide = GetPrivateField<Label>(extra, "_lblAutoHide");
+            var tglAutoHide = GetPrivateField<NToggle>(extra, "_tglAutoHide");
+            var lblFadeIn = GetPrivateField<Label>(extra, "_lblPopupFadeIn");
+            var tglFadeIn = GetPrivateField<NToggle>(extra, "_tglPopupFadeIn");
+            var hdrBackup = GetPrivateField<NSectionHeader>(extra, "_hdrBackup");
+            var btnCheckUpdates = GetPrivateField<NTileButton>(extra, "_btnCheckUpdates");
+
+            Assert.Same(lookPage, lblFadeIn.Parent);
+            Assert.Same(lookPage, tglFadeIn.Parent);
+            Assert.False(string.IsNullOrWhiteSpace(lblFadeIn.Text));
+            Assert.Equal(Loc.Get("NH_PopupFadeInLabel"), lblFadeIn.Text);
+            Assert.True(lblFadeIn.Top >= lblAutoHide.Bottom);
+            Assert.True(tglFadeIn.Top >= tglAutoHide.Bottom);
+            Assert.True(lblFadeIn.Bottom <= hdrBackup.Top);
+            Assert.True(tglFadeIn.Bottom <= hdrBackup.Top);
+            Assert.True(btnCheckUpdates.Bottom <= lookPage.Height);
+
+            if (registryWritable)
+            {
+                Assert.True(tglFadeIn.Checked);
+                tglFadeIn.Checked = false;
+                Assert.Equal(0, SettingsManager.Get(NTheme.PopupFadeInKey, -1));
+                tglFadeIn.Checked = true;
+                Assert.Equal(1, SettingsManager.Get(NTheme.PopupFadeInKey, -1));
+            }
+            else
+            {
+                tglFadeIn.Checked = false;
+                Assert.False(tglFadeIn.Checked);
+                tglFadeIn.Checked = true;
+                Assert.True(tglFadeIn.Checked);
+            }
+        });
+    }
+
+    [Fact]
+    public void FansPowerForm_StatusLabelsWrapWithoutClipping_AndAmdSmuPartialAndRussianLocalizationWork()
+    {
+        Loc.SetCaptureOverride(Loc.Russian);
+        NTheme.SetCaptureOverride(ThemePreference.Dark);
+        NTheme.SetAccentCaptureOverride(AccentPreset.NitroOrange);
+        try
+        {
+            // 1) Russian AMD SMU status localization + parity with EN
+            var limits = new AmdSmuLimits(45, 50, 60, 90);
+            var fullOk = AmdRyzenSmuManager.FinalizeLimitWrites(limits, true, true, true, true, false, () => { });
+            Assert.True(fullOk.Ok);
+            Assert.False(fullOk.PartialSuccess);
+            Assert.Contains("Применено:", fullOk.Message);
+
+            var partial = AmdRyzenSmuManager.FinalizeLimitWrites(limits, true, true, false, false, false, () => { });
+            Assert.True(partial.Ok);
+            Assert.True(partial.PartialSuccess);
+            Assert.Contains("Частично применено (2/4):", partial.Message);
+
+            var rejected = AmdRyzenSmuManager.FinalizeLimitWrites(limits, false, false, false, false, false, () => { });
+            Assert.False(rejected.Ok);
+            Assert.Contains("Прошивка SMU отклонила", rejected.Message);
+
+            Assert.False(string.IsNullOrWhiteSpace(Loc.Get("NH_SmuMgmtOff")));
+            Assert.False(string.IsNullOrWhiteSpace(Loc.Get("NH_SmuNoCustomSaved")));
+            Assert.False(string.IsNullOrWhiteSpace(Loc.Get("NH_SmuMailboxNoAnswer")));
+
+            RunOnSta(() =>
+            {
+                var prevCtx = SynchronizationContext.Current;
+                var wfCtx = new WindowsFormsSynchronizationContext();
+                SynchronizationContext.SetSynchronizationContext(wfCtx);
+                try
+                {
+                    using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+                    var actions = new FansPowerForm.CpuPowerActions(
+                        GetEppSnapshot: () => new CpuPowerManager.EppSnapshot(50, 50, false, "test", null),
+                        GetBoostModeSnapshot: () => new CpuPowerManager.BoostModeSnapshot(
+                            Array.Empty<CpuPowerManager.BoostModeOption>(), 2, 2, false, "test", null),
+                        ApplyEppAsync: v => Task.FromResult(new CpuPowerManager.EppApplyResult(true, "OK", v)),
+                        ApplyBoostModeAsync: v => Task.FromResult(new CpuPowerManager.BoostApplyResult(true, "OK", v)),
+                        ApplyAmdSmuAsync: (_, _, l, _) => Task.FromResult(
+                            AmdRyzenSmuManager.FinalizeLimitWrites(l, true, true, false, false, false, () => { })),
+                        ApplyIntelCapAsync: (_, _, _) => Task.FromResult(new CpuPowerCap.Result(true, "OK")),
+                        SkipPreviewPowerShortCircuit: true);
+
+                    using var fans = new FansPowerForm(engine, actions);
+                    _ = fans.Handle;
+                    PumpUntilCompleted(fans.RefreshWindowsPowerStateAsync());
+
+                    var pnlCpu = GetPrivateField<Panel>(fans, "_pnlCpu");
+                    var btnApplyCpu = GetPrivateField<NTileButton>(fans, "_btnApplyCpu");
+                    var lblCpuFeedback = GetPrivateField<Label>(fans, "_lblCpuFeedback");
+                    var pnlGpu = GetPrivateField<Panel>(fans, "_pnlGpu");
+                    var btnApplyGpu = GetPrivateField<NTileButton>(fans, "_btnApplyGpu");
+                    var lblGpuFeedback = GetPrivateField<Label>(fans, "_lblGpuFeedback");
+
+                    // 2) Status labels sit cleanly below Apply buttons and inside panel bounds without clipping long multi-line messages.
+                    Assert.True(lblCpuFeedback.Top >= btnApplyCpu.Bottom);
+                    Assert.True(lblCpuFeedback.Bottom <= pnlCpu.Height);
+                    Assert.True(lblGpuFeedback.Top >= btnApplyGpu.Bottom);
+                    Assert.True(lblGpuFeedback.Bottom <= pnlGpu.Height);
+
+                    const string longCpuMsg = "SMU: Почтовый ящик MP1 SMU не ответил на GetSmuVersion (0x02); запись отменена · EPP 50% · Буст Агрессивный (2)";
+                    var measuredCpu = TextRenderer.MeasureText(
+                        longCpuMsg,
+                        lblCpuFeedback.Font,
+                        new Size(lblCpuFeedback.Width, int.MaxValue),
+                        TextFormatFlags.WordBreak);
+                    Assert.True(
+                        lblCpuFeedback.Height >= measuredCpu.Height,
+                        $"Expected CPU feedback height ({lblCpuFeedback.Height}) >= measured wrapped height ({measuredCpu.Height}).");
+
+                    const string longGpuMsg = "NVIDIA RTX 4060 Laptop GPU: смещение ядра +150 MHz, память +500 MHz, целевая температура 84 °C, потолок 2400 MHz";
+                    var measuredGpu = TextRenderer.MeasureText(
+                        longGpuMsg,
+                        lblGpuFeedback.Font,
+                        new Size(lblGpuFeedback.Width, int.MaxValue),
+                        TextFormatFlags.WordBreak);
+                    Assert.True(
+                        lblGpuFeedback.Height >= measuredGpu.Height,
+                        $"Expected GPU feedback height ({lblGpuFeedback.Height}) >= measured wrapped height ({measuredGpu.Height}).");
+
+                    // 3) PartialSuccess displays localized partial text and accent styling distinct from Success & Warning.
+                    PumpUntilCompleted(fans.ApplyCpuSettingsAsync());
+                    Assert.Contains("Частично применено (2/4):", lblCpuFeedback.Text);
+                    Assert.NotEqual(NTheme.Current.Success, lblCpuFeedback.ForeColor);
+                    Assert.NotEqual(NTheme.Current.Warning, lblCpuFeedback.ForeColor);
+                    Assert.Equal(NTheme.EnsureContrast(NTheme.Current.Accent, NTheme.Current.Surface, 4.5), lblCpuFeedback.ForeColor);
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(prevCtx);
+                    wfCtx.Dispose();
+                }
+            });
+        }
+        finally
+        {
+            NTheme.SetAccentCaptureOverride(null);
+            NTheme.SetCaptureOverride(null);
+            Loc.SetCaptureOverride(null);
+        }
+    }
+
     private static void PumpUntilCompleted(Task task, int timeoutMs = 5000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);

@@ -33,6 +33,7 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
 
     private bool? _hardwareSupported;
     private readonly HashSet<string> _actionStatusLogged = new(StringComparer.Ordinal);
+    private int _disposeWarnLogged;
 
     internal static T EnsureMta<T>(Func<T> action)
     {
@@ -496,7 +497,7 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
 
     public bool TryGetClassMethods(string className, out string[] methods)
     {
-        var (ok, foundMethods) = EnsureMta(() =>
+        var (ok, foundMethods) = RunLocked(() =>
         {
             try
             {
@@ -745,7 +746,7 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
         }
     }
 
-    private static ManagementObject? AcquireWmiInstance(
+    private ManagementObject? AcquireWmiInstance(
         string className,
         out ManagementObjectSearcher? searcherOut,
         out ManagementObjectCollection? collectionOut)
@@ -772,8 +773,8 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
             {
                 // Release local WMI handles on both empty result and exception so
                 // callers do not need to call Invalidate*Locked() after a failed lookup.
-                try { collection?.Dispose(); } catch { }
-                try { searcher?.Dispose(); } catch { }
+                DisposeQuietly(collection, $"{className} collection");
+                DisposeQuietly(searcher, $"{className} searcher");
             }
         }
 
@@ -791,9 +792,9 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
 
     private void InvalidateGamingLocked()
     {
-        try { _gaming?.Dispose(); } catch { }
-        try { _gamingCollection?.Dispose(); } catch { }
-        try { _gamingSearcher?.Dispose(); } catch { }
+        DisposeQuietly(_gaming, "gaming instance");
+        DisposeQuietly(_gamingCollection, "gaming collection");
+        DisposeQuietly(_gamingSearcher, "gaming searcher");
         _gaming = null;
         _gamingCollection = null;
         _gamingSearcher = null;
@@ -801,9 +802,9 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
 
     private void InvalidateBatteryLocked()
     {
-        try { _battery?.Dispose(); } catch { }
-        try { _batteryCollection?.Dispose(); } catch { }
-        try { _batterySearcher?.Dispose(); } catch { }
+        DisposeQuietly(_battery, "battery instance");
+        DisposeQuietly(_batteryCollection, "battery collection");
+        DisposeQuietly(_batterySearcher, "battery searcher");
         _battery = null;
         _batteryCollection = null;
         _batterySearcher = null;
@@ -811,12 +812,27 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
 
     private void InvalidateActionLocked()
     {
-        try { _action?.Dispose(); } catch { }
-        try { _actionCollection?.Dispose(); } catch { }
-        try { _actionSearcher?.Dispose(); } catch { }
+        DisposeQuietly(_action, "action instance");
+        DisposeQuietly(_actionCollection, "action collection");
+        DisposeQuietly(_actionSearcher, "action searcher");
         _action = null;
         _actionCollection = null;
         _actionSearcher = null;
         _actionUnavailable = false;
+    }
+
+    private void DisposeQuietly(IDisposable? resource, string label)
+    {
+        if (resource == null) return;
+
+        try
+        {
+            resource.Dispose();
+        }
+        catch (Exception ex)
+        {
+            if (Interlocked.Exchange(ref _disposeWarnLogged, 1) == 0)
+                Logger.Warn($"WMI: failed to dispose {label} COM handle.", ex);
+        }
     }
 }

@@ -46,6 +46,24 @@ public static class AcerWmiManager
     internal static bool WriteGamingScalar(string methodName, ulong input) =>
         Transport.WriteGamingScalar(methodName, input);
 
+    internal static bool TryReadGamingMiscRaw(uint setting, out ulong? raw)
+    {
+        ulong? captured = null;
+        var ok = Transport.ExecuteLocked(() =>
+            Transport.TryInvokeGamingRaw(AcerWmiProtocol.GetGamingMiscSetting, setting, out captured));
+        raw = captured;
+        return ok;
+    }
+
+    internal static bool TryWriteGamingMiscRaw(ulong payload, out ulong? raw)
+    {
+        ulong? captured = null;
+        var ok = Transport.ExecuteLocked(() =>
+            Transport.TryInvokeGamingRaw(AcerWmiProtocol.SetGamingMiscSetting, payload, out captured));
+        raw = captured;
+        return ok;
+    }
+
     internal static bool WriteGamingArray(string methodName, byte[] input) =>
         Transport.WriteGamingArray(methodName, input);
 

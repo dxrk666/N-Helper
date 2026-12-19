@@ -264,7 +264,8 @@ public sealed class TelemetryOverlayForm : Form
         int? IgpuLoadPct,
         int CpuFanRpm,
         int GpuFanRpm,
-        int? CpuLoadPct = null);
+        int? CpuLoadPct = null,
+        int? DgpuClockMhz = null);
 
     internal readonly record struct OverlayTargetArea(Rectangle Area, Size MonitorSize, int Dpi, bool IsFullscreen);
     internal readonly record struct OverlayPlacement(int X, int Y, int Width, int Height, int PadX, int PadY, float Scale, float FontPx);
@@ -864,7 +865,7 @@ public sealed class TelemetryOverlayForm : Form
         {
             if (s.ShowGpu)
             {
-                gpuTokens = new List<CompactToken>(7);
+                gpuTokens = new List<CompactToken>(9);
                 gpuTokens.Add(new CompactToken("GPU", CompactTokenKind.Label));
                 gpuTokens.Add(new CompactToken(" ", CompactTokenKind.Separator));
 
@@ -882,6 +883,15 @@ public sealed class TelemetryOverlayForm : Form
                         $"{gw.ToString("0", CultureInfo.InvariantCulture)}W",
                         CompactTokenKind.Value,
                         SlotTemplate: "150W"));
+                }
+
+                if (s.ShowPowerClock && data.DgpuClockMhz is { } gclk && gclk > 0)
+                {
+                    gpuTokens.Add(new CompactToken(" \u00b7 ", CompactTokenKind.Separator));
+                    gpuTokens.Add(new CompactToken(
+                        $"{gclk.ToString(CultureInfo.InvariantCulture)}MHz",
+                        CompactTokenKind.Value,
+                        SlotTemplate: "3000MHz"));
                 }
 
                 if (data.DgpuLoadPct is { } gl && gl >= 0)
@@ -1106,6 +1116,7 @@ public sealed class TelemetryOverlayForm : Form
         int dgpuTempC = 0;
         double? dgpuWatts = null;
         int? dgpuLoadPct = null;
+        int? dgpuClockMhz = null;
 
         if (_gpuManager != null && (s.ShowGpu || s.ShowIgpu || (s.ShowPowerClock && !s.ShowCpu)))
         {
@@ -1126,6 +1137,8 @@ public sealed class TelemetryOverlayForm : Form
                         dgpuWatts = nvml.PowerDrawW;
                     if (nvml.HasData && nvml.GpuLoad >= 0)
                         dgpuLoadPct = nvml.GpuLoad;
+                    if (nvml.HasData && nvml.CurrentCoreClock > 0)
+                        dgpuClockMhz = nvml.CurrentCoreClock;
                 }
             }
         }
@@ -1155,7 +1168,8 @@ public sealed class TelemetryOverlayForm : Form
             IgpuLoadPct: igpuLoadPct,
             CpuFanRpm: ec.CpuRpm,
             GpuFanRpm: ec.GpuRpm,
-            CpuLoadPct: cpuLoadPct);
+            CpuLoadPct: cpuLoadPct,
+            DgpuClockMhz: dgpuClockMhz);
 
         return (input, PawnIo.IsAntiCheatPaused);
     }
@@ -1640,6 +1654,7 @@ public sealed class TelemetryOverlayForm : Form
         public int? FanRpm { get; init; }
         public string? WattsText { get; init; }
         public string? ClockText { get; init; }
+        public bool UseMhzClockSlot { get; init; }
         public bool ShowDgpuD3Badge { get; init; }
         public bool GraphActive { get; init; }
     }
@@ -1664,6 +1679,7 @@ public sealed class TelemetryOverlayForm : Form
         public float RpmUnitW { get; init; }
         public float WattsSlotW { get; init; }
         public float ClockSlotW { get; init; }
+        public float GpuClockSlotW { get; init; }
         public float MidDotW { get; init; }
         public float BarTotalW { get; init; }
         public float BarSegW { get; init; }
@@ -1698,6 +1714,9 @@ public sealed class TelemetryOverlayForm : Form
                 string? watts = s.ShowPowerClock && data.DgpuWatts is { } gw && gw > 0.5
                     ? $"{gw.ToString("0", CultureInfo.InvariantCulture)}W"
                     : null;
+                string? clock = s.ShowPowerClock && data.DgpuClockMhz is { } gclk && gclk > 0
+                    ? $"{gclk.ToString(CultureInfo.InvariantCulture)}MHz"
+                    : null;
                 bool graphActive = (data.DgpuWatts is { } gwp && gwp > 0.5) || HasAnyFinitePoint(gpuHistory);
 
                 gpuRow = new CardRowModel
@@ -1711,6 +1730,8 @@ public sealed class TelemetryOverlayForm : Form
                     ShowLoadBar = s.ShowLoadBars && loadPct.HasValue,
                     FanRpm = fanRpm,
                     WattsText = watts,
+                    ClockText = clock,
+                    UseMhzClockSlot = clock != null,
                     GraphActive = graphActive
                 };
             }
@@ -1872,6 +1893,7 @@ public sealed class TelemetryOverlayForm : Form
         float rpmUnitW = MeasureGlyphSize(g, "RPM", unitFont, sf).Width;
         float wattsSlotW = MeasureGlyphSize(g, "150W", mainFont, sf).Width;
         float clockSlotW = MeasureGlyphSize(g, "5.5GHz", mainFont, sf).Width;
+        float gpuClockSlotW = MeasureGlyphSize(g, "3000MHz", mainFont, sf).Width;
         float midDotW = MeasureGlyphSize(g, " \u00b7 ", mainFont, sf).Width;
 
         float barSegW = Math.Max(2f, 4f * scale);
@@ -1939,7 +1961,10 @@ public sealed class TelemetryOverlayForm : Form
                 if (row.WattsText != null && row.ClockText != null)
                     pwrW += midDotW;
                 if (row.ClockText != null)
-                    pwrW += Math.Max(clockSlotW, MeasureGlyphSize(g, row.ClockText, mainFont, sf).Width);
+                {
+                    float baseSlotW = row.UseMhzClockSlot ? gpuClockSlotW : clockSlotW;
+                    pwrW += Math.Max(baseSlotW, MeasureGlyphSize(g, row.ClockText, mainFont, sf).Width);
+                }
                 AddItem(pwrW);
             }
 
@@ -1985,6 +2010,7 @@ public sealed class TelemetryOverlayForm : Form
             RpmUnitW = rpmUnitW,
             WattsSlotW = wattsSlotW,
             ClockSlotW = clockSlotW,
+            GpuClockSlotW = gpuClockSlotW,
             MidDotW = midDotW,
             BarTotalW = barTotalW,
             BarSegW = barSegW,
@@ -2170,7 +2196,8 @@ public sealed class TelemetryOverlayForm : Form
             if (row.ClockText != null)
             {
                 float cW = MeasureGlyphSize(g, row.ClockText, mainFont, sf).Width;
-                float slotW = Math.Max(m.ClockSlotW, cW);
+                float baseSlotW = row.UseMhzClockSlot ? m.GpuClockSlotW : m.ClockSlotW;
+                float slotW = Math.Max(baseSlotW, cW);
                 DrawText(g, row.ClockText, mainFont, ValueInkColor, shadowBrush, x + (slotW - cW), mainY, drawShadow, sf);
                 x += slotW;
             }

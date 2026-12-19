@@ -295,9 +295,26 @@ public class PreReleaseBugFixTests
         {
             File.WriteAllText(tempPath, backupJson);
             var result = SettingsBackupManager.ImportFromFile(tempPath);
-            Assert.True(result.Ok);
-            var expectedAfterBackup = registryWritable ? backupCurve : expectedAfterReload;
-            Assert.Equal(expectedAfterBackup, engine.GetCpuCurve(PowerProfile.Balanced));
+            if (registryWritable)
+            {
+                Assert.True(result.Ok);
+                Assert.Equal(backupCurve, engine.GetCpuCurve(PowerProfile.Balanced));
+            }
+            else
+            {
+                Assert.False(result.Ok);
+                Assert.Equal(customCurve, engine.GetCpuCurve(PowerProfile.Balanced));
+
+                var store = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                var memResult = SettingsBackupManager.ImportFromFile(
+                    tempPath,
+                    () => new Dictionary<string, object?>(store, StringComparer.OrdinalIgnoreCase),
+                    (k, v) => { store[k] = v; return true; },
+                    k => store.Remove(k),
+                    AppEvents.RaiseSettingsImported);
+                Assert.True(memResult.Ok);
+                Assert.Equal(expectedAfterReload, engine.GetCpuCurve(PowerProfile.Balanced));
+            }
         }
         finally
         {

@@ -105,7 +105,7 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
 
     public void UpdateLiveSensor(int? tempC, int? rpmOrNull, int? estimatedPct = null)
     {
-        int? nextSpeed = estimatedPct ?? (tempC is > 0 ? FanCurveHelper.InterpolateSpeed(_points, tempC.Value) : null);
+        int? nextSpeed = estimatedPct ?? (tempC is > 0 ? FanCurveHelper.InterpolateSpeedWithThermalFloor(_points, tempC.Value) : null);
         string nextStatus = tempC is > 0
             ? (rpmOrNull is > 0 ? $"{tempC}°C · {rpmOrNull} RPM" : $"{tempC}°C")
             : "";
@@ -338,11 +338,21 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
             g.DrawLines(linePen, screenPts);
         }
 
+        // Non-disableable high-temperature thermal floor guide (95°C -> 85%, 98°C -> 100%)
+        var floor95Start = ToScreen(new FanPoint(FanSafety.ThermalFloorTempC, FanSafety.ThermalFloorPercent), plot);
+        var floor98Step = ToScreen(new FanPoint(FanSafety.ThermalCeilingTempC, FanSafety.ThermalFloorPercent), plot);
+        var floor98Top = ToScreen(new FanPoint(FanSafety.ThermalCeilingTempC, FanSafety.ThermalCeilingPercent), plot);
+        var floor100End = ToScreen(new FanPoint(MaxTemp, FanSafety.ThermalCeilingPercent), plot);
+        using (var floorPen = new Pen(NTheme.WithAlpha(NTheme.HotRed, 115), 1.3f * scale) { DashStyle = DashStyle.Dot })
+        {
+            g.DrawLines(floorPen, new[] { floor95Start, floor98Step, floor98Top, floor100End });
+        }
+
         // Live sensor dot on curve
         if (_liveTempC is > 0)
         {
             int clampedT = Math.Clamp(_liveTempC.Value, MinTemp, MaxTemp);
-            int speed = Math.Clamp(_liveSpeedPct ?? FanCurveHelper.InterpolateSpeed(_points, clampedT), 0, 100);
+            int speed = Math.Clamp(_liveSpeedPct ?? FanCurveHelper.InterpolateSpeedWithThermalFloor(_points, clampedT), 0, 100);
             var liveSp = ToScreen(new FanPoint(clampedT, speed), plot);
 
             using var glowPen = new Pen(NTheme.WithAlpha(strokeColor, 90), 1f * scale) { DashStyle = DashStyle.Dash };
@@ -383,7 +393,10 @@ public sealed class NFanCurveCanvas : Control, INThemedControl
         {
             var pt = _points[tipIdx];
             var sp = screenPts[tipIdx];
-            var tip = $"{pt.TempC}°C → {pt.SpeedPct}%";
+            int floorPct = FanSafety.ApplyThermalFloor(pt.SpeedPct, pt.TempC);
+            var tip = floorPct > pt.SpeedPct
+                ? $"{pt.TempC}°C → {pt.SpeedPct}% (min {floorPct}%)"
+                : $"{pt.TempC}°C → {pt.SpeedPct}%";
             using var tipFont = new Font("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Point);
             var sz = g.MeasureString(tip, tipFont);
             float tw = sz.Width + 12f * scale;

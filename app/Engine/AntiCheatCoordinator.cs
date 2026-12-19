@@ -133,6 +133,7 @@ internal sealed class AntiCheatCoordinator : IDisposable
 
             AppEvents.AutoAntiCheatChanged += Refresh;
             AppEvents.SettingsImported += Refresh;
+            AppEvents.PawnIoStateChanged += OnPawnIoStateChanged;
         }
 
         Refresh();
@@ -280,6 +281,41 @@ internal sealed class AntiCheatCoordinator : IDisposable
                 _pausedByUs = false;
             }
         }
+    }
+
+    private void OnPawnIoStateChanged()
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested || !_isEnabled() || _isPawnPaused())
+            return;
+
+        WatcherRegistration? active;
+        lock (_watcherGate)
+        {
+            active = _watcher;
+        }
+
+        if (active != null)
+        {
+            QueueWatcherEvaluation(active);
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (IsDisposed || _stopToken.IsCancellationRequested || !_isEnabled() || _isPawnPaused())
+                    return;
+
+                var names = _snapshotProcesses();
+                await EvaluateRunningProcessesAsync(names, _stopToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Logger.Warn("AutoAntiCheat: PawnIO state re-evaluation failed.", ex);
+            }
+        });
     }
 
     private void QueueWatcherEvaluation(WatcherRegistration reg)
@@ -453,6 +489,7 @@ internal sealed class AntiCheatCoordinator : IDisposable
             {
                 AppEvents.AutoAntiCheatChanged -= Refresh;
                 AppEvents.SettingsImported -= Refresh;
+                AppEvents.PawnIoStateChanged -= OnPawnIoStateChanged;
             }
 
             oldWatcher = _watcher;

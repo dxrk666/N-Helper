@@ -161,6 +161,53 @@ public class AntiThrottleTests
         Assert.False(engine.AntiThrottleEnabled);
     }
 
+    [Theory]
+    [InlineData(0, 89, 1)]
+    [InlineData(40, 89, 40)]
+    [InlineData(55, 90, 55)]
+    [InlineData(70, 94, 70)]
+    [InlineData(40, 95, 85)]
+    [InlineData(92, 95, 92)]
+    [InlineData(60, 97, 85)]
+    [InlineData(40, 98, 100)]
+    [InlineData(88, 98, 100)]
+    [InlineData(120, 100, 100)]
+    public void FanSafety_ApplyThermalFloor_LeavesBelow95UntouchedAndEnforces85At95And100At98(
+        int targetPercent,
+        int cpuTempC,
+        int expected)
+    {
+        Assert.Equal(expected, FanSafety.ApplyThermalFloor(targetPercent, cpuTempC));
+        Assert.Equal(expected, FanCurveHelper.ApplyThermalFloor(targetPercent, cpuTempC));
+    }
+
+    [Fact]
+    public void FanRampState_Next_HandlesFirstApplyImmediateRiseHoldAsymmetricRampAndHotBypass()
+    {
+        var ramp = new FanRampState();
+        var t0 = new DateTime(2026, 12, 19, 12, 0, 0, DateTimeKind.Utc);
+        var tick = TimeSpan.FromSeconds(1);
+        var hold = FanRamp.Hold; // 3s
+
+        // First call applies immediately
+        Assert.Equal(40, ramp.Next(target: 40, temperature: 55, ratePerSecond: 10, tick, hold, t0));
+        Assert.Equal(40, ramp.Applied);
+
+        // Rise applies immediately without dwell
+        Assert.Equal(80, ramp.Next(target: 80, temperature: 75, ratePerSecond: 10, tick, hold, t0.AddSeconds(1)));
+
+        // Descent holds during dwell (< 3s)
+        Assert.Equal(80, ramp.Next(target: 30, temperature: 60, ratePerSecond: 10, tick, hold, t0.AddSeconds(2)));
+        Assert.Equal(80, ramp.Next(target: 30, temperature: 60, ratePerSecond: 10, tick, hold, t0.AddSeconds(4)));
+
+        // After 3s dwell (at t0 + 5s), steps down asymmetrically by ratePerSecond * tick = 10%
+        Assert.Equal(70, ramp.Next(target: 30, temperature: 60, ratePerSecond: 10, tick, hold, t0.AddSeconds(5)));
+        Assert.Equal(60, ramp.Next(target: 30, temperature: 60, ratePerSecond: 10, tick, hold, t0.AddSeconds(6)));
+
+        // At or above NeverRampDownAtOrAbove (90 C), bypasses dwell/rate and goes straight to target
+        Assert.Equal(50, ramp.Next(target: 50, temperature: FanRamp.NeverRampDownAtOrAbove, ratePerSecond: 10, tick, hold, t0.AddSeconds(7)));
+    }
+
     private sealed class RegistryValueGuard : IDisposable
     {
         private readonly bool _accessible;

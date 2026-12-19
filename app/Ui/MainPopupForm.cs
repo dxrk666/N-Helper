@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -47,6 +48,13 @@ public sealed class MainPopupForm : NForm
     internal Func<AcerServiceManager.AcerServiceState>? AcerServicesStateReaderOverride { get; set; }
     private DateTime _suppressAutoHideUntilUtc = DateTime.MinValue;
     private readonly ToolTip _toolTip = new();
+    private readonly System.Windows.Forms.Timer _fadeTimer = new() { Interval = 15 };
+    private long _fadeStartTick;
+    private bool _fadeArmed;
+    internal const double FadeDurationMs = 165.0;
+    internal bool BypassPreviewModeForFadeTests { get; set; }
+    internal bool IsFadeTimerRunning => _fadeTimer.Enabled;
+    internal bool IsFadeArmed => _fadeArmed;
 
     private IReadOnlyList<PowerProfile> _displayedModes = Array.Empty<PowerProfile>();
     private PopupLayoutState? _lastDynamicLayout;
@@ -194,6 +202,7 @@ public sealed class MainPopupForm : NForm
         ApplyTheme();
         RefreshFromEngine();
 
+        _fadeTimer.Tick += OnFadeTimerTick;
         _engine.TelemetryUpdated += OnEngineTelemetryUpdated;
         _engine.StateChanged += OnEngineStateChanged;
         AppEvents.AppearanceChanged += OnAppearanceOrLangChanged;
@@ -233,6 +242,57 @@ public sealed class MainPopupForm : NForm
             Location = target;
     }
 
+    internal static double ComputeFadeOpacity(double elapsedMs, double durationMs)
+    {
+        if (durationMs <= 0.0) return 1.0;
+        double t = Math.Clamp(elapsedMs / durationMs, 0.0, 1.0);
+        return 1.0 - (1.0 - t) * (1.0 - t);
+    }
+
+    internal void PrepareForFadeInIfEnabled(bool? enabledOverride = null)
+    {
+        _fadeTimer.Stop();
+        bool allowFade = !_engine.IsPreviewMode || BypassPreviewModeForFadeTests;
+        bool settingEnabled = enabledOverride ?? (SettingsManager.Get(NTheme.PopupFadeInKey, 0) == 1);
+        bool enabled = allowFade && settingEnabled;
+        if (!enabled)
+        {
+            _fadeArmed = false;
+            if (Opacity != 1.0) Opacity = 1.0;
+            return;
+        }
+
+        _fadeArmed = true;
+        Opacity = 0.0;
+    }
+
+    internal void CancelFadeInAndResetOpacity()
+    {
+        _fadeTimer.Stop();
+        _fadeArmed = false;
+        if (!IsDisposed && Opacity != 1.0)
+            Opacity = 1.0;
+    }
+
+    private void OnFadeTimerTick(object? sender, EventArgs e)
+    {
+        bool allowFade = !_engine.IsPreviewMode || BypassPreviewModeForFadeTests;
+        if (IsDisposed || !Visible || !_fadeArmed || !allowFade)
+        {
+            CancelFadeInAndResetOpacity();
+            return;
+        }
+
+        double elapsedMs = (Stopwatch.GetTimestamp() - _fadeStartTick) * 1000.0 / Stopwatch.Frequency;
+        Opacity = ComputeFadeOpacity(elapsedMs, FadeDurationMs);
+        if (elapsedMs >= FadeDurationMs)
+        {
+            _fadeTimer.Stop();
+            _fadeArmed = false;
+            Opacity = 1.0;
+        }
+    }
+
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
@@ -244,10 +304,23 @@ public sealed class MainPopupForm : NForm
     {
         base.OnVisibleChanged(e);
         _isVisible = Visible;
-        if (!Visible && !_engine.IsPreviewMode)
+        if (Visible)
         {
-            LastHiddenUtc = DateTime.UtcNow;
-            _onHidden?.Invoke();
+            bool allowFade = !_engine.IsPreviewMode || BypassPreviewModeForFadeTests;
+            if (_fadeArmed && allowFade)
+            {
+                _fadeStartTick = Stopwatch.GetTimestamp();
+                _fadeTimer.Start();
+            }
+        }
+        else
+        {
+            CancelFadeInAndResetOpacity();
+            if (!_engine.IsPreviewMode)
+            {
+                LastHiddenUtc = DateTime.UtcNow;
+                _onHidden?.Invoke();
+            }
         }
     }
 
@@ -256,6 +329,7 @@ public sealed class MainPopupForm : NForm
         base.OnKeyDown(e);
         if (e.KeyCode == Keys.Escape)
         {
+            CancelFadeInAndResetOpacity();
             Hide();
             e.Handled = true;
         }
@@ -274,6 +348,7 @@ public sealed class MainPopupForm : NForm
             if (DateTime.UtcNow < _suppressAutoHideUntilUtc) return;
             if (ContainsFocus || _hasOwnedChildFocused()) return;
             if (Bounds.Contains(Cursor.Position)) return;
+            CancelFadeInAndResetOpacity();
             Hide();
         }));
     }
@@ -283,9 +358,11 @@ public sealed class MainPopupForm : NForm
         if (e.CloseReason == CloseReason.UserClosing && !_engine.IsPreviewMode)
         {
             e.Cancel = true;
+            CancelFadeInAndResetOpacity();
             Hide();
             return;
         }
+        CancelFadeInAndResetOpacity();
         base.OnFormClosing(e);
     }
 
@@ -1835,70 +1912,80 @@ public sealed class MainPopupForm : NForm
 
     private async void RefreshStartupCheckedAsync()
     {
-        if (_startupCheckInFlight || IsDisposed) return;
-        _startupCheckInFlight = true;
         try
         {
-            bool isEnabled = await Task.Run(StartupManager.CheckStartupTask);
-            if (IsDisposed) return;
-            _cachedStartupChecked = isEnabled;
-            if (!_chkStartup.Enabled) return;
+            if (_startupCheckInFlight || IsDisposed) return;
+            _startupCheckInFlight = true;
+            try
+            {
+                bool isEnabled = await Task.Run(StartupManager.CheckStartupTask);
+                if (IsDisposed) return;
+                _cachedStartupChecked = isEnabled;
+                if (!_chkStartup.Enabled) return;
 
-            bool prevSuppress = _suppressUiEvents;
-            _suppressUiEvents = true;
-            try { _chkStartup.Checked = isEnabled; }
-            finally { _suppressUiEvents = prevSuppress; }
+                bool prevSuppress = _suppressUiEvents;
+                _suppressUiEvents = true;
+                try { _chkStartup.Checked = isEnabled; }
+                finally { _suppressUiEvents = prevSuppress; }
+            }
+            finally
+            {
+                _startupCheckInFlight = false;
+            }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: RefreshStartupCheckedAsync failed.", ex);
         }
-        finally
-        {
-            _startupCheckInFlight = false;
-        }
     }
 
     private async void OnStartupCheckedChanged(object? sender, EventArgs e)
     {
-        if (_suppressUiEvents || _engine.IsPreviewMode) return;
-        bool target = _chkStartup.Checked;
-        _chkStartup.Enabled = false;
         try
         {
-            var exe = Environment.ProcessPath ?? Application.ExecutablePath;
-            bool ok = await Task.Run(() => StartupManager.ToggleStartupTask(target, exe));
-            if (IsDisposed) return;
+            if (_suppressUiEvents || _engine.IsPreviewMode) return;
+            bool target = _chkStartup.Checked;
+            _chkStartup.Enabled = false;
+            try
+            {
+                var exe = Environment.ProcessPath ?? Application.ExecutablePath;
+                bool ok = await Task.Run(() => StartupManager.ToggleStartupTask(target, exe));
+                if (IsDisposed) return;
 
-            if (ok)
-            {
-                _cachedStartupChecked = target;
+                if (ok)
+                {
+                    _cachedStartupChecked = target;
+                }
+                else
+                {
+                    bool prevSuppress = _suppressUiEvents;
+                    _suppressUiEvents = true;
+                    try { _chkStartup.Checked = !target; }
+                    finally { _suppressUiEvents = prevSuppress; }
+                    _cachedStartupChecked = !target;
+                }
             }
-            else
+            catch (Exception ex)
             {
-                bool prevSuppress = _suppressUiEvents;
-                _suppressUiEvents = true;
-                try { _chkStartup.Checked = !target; }
-                finally { _suppressUiEvents = prevSuppress; }
-                _cachedStartupChecked = !target;
+                Logger.Warn("UI: OnStartupCheckedChanged failed.", ex);
+                if (!IsDisposed)
+                {
+                    bool prevSuppress = _suppressUiEvents;
+                    _suppressUiEvents = true;
+                    try { _chkStartup.Checked = !target; }
+                    finally { _suppressUiEvents = prevSuppress; }
+                    _cachedStartupChecked = !target;
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                    _chkStartup.Enabled = true;
             }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: OnStartupCheckedChanged failed.", ex);
-            if (!IsDisposed)
-            {
-                bool prevSuppress = _suppressUiEvents;
-                _suppressUiEvents = true;
-                try { _chkStartup.Checked = !target; }
-                finally { _suppressUiEvents = prevSuppress; }
-                _cachedStartupChecked = !target;
-            }
-        }
-        finally
-        {
-            if (!IsDisposed)
-                _chkStartup.Enabled = true;
         }
     }
 
@@ -2142,6 +2229,10 @@ public sealed class MainPopupForm : NForm
     {
         if (disposing)
         {
+            CancelFadeInAndResetOpacity();
+            _fadeTimer.Tick -= OnFadeTimerTick;
+            _fadeTimer.Dispose();
+
             try { _disposeCts.Cancel(); } catch { }
             _disposeCts.Dispose();
 

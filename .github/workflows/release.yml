@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -58,10 +60,27 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/release | Out-Null
           $zipName = "NHelper-${{ steps.version.outputs.tag }}-win-x64.zip"
           $zipPath = "dist/release/$zipName"
-          Compress-Archive -Path "dist/publish/NHelper.exe", "LICENSE" -DestinationPath $zipPath -Force
+          Compress-Archive -Path "dist/publish/NHelper.exe", "LICENSE", "assets/pawnio/COPYING" -DestinationPath $zipPath -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entryNames = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+          } finally {
+            $zip.Dispose()
+          }
+          foreach ($required in @("NHelper.exe", "LICENSE", "COPYING")) {
+            if ($entryNames -notcontains $required) {
+              throw "Release archive $zipPath is missing required entry '$required'."
+            }
+          }
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
           "$hash  $zipName" | Set-Content -Path "dist/release/SHA256SUMS.txt" -Encoding ascii
           Get-ChildItem dist/release | Format-Table Name, Length
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/release/NHelper-${{ steps.version.outputs.tag }}-win-x64.zip
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

@@ -284,16 +284,29 @@ public static class CpuPowerManager
     /// <summary>Apply the CPU state for a profile on the current AC/DC side.</summary>
     public static Task ApplyProfileLimitsAsync(PowerProfile profile, bool isOnline)
     {
-        int version;
+        var version = EnqueueProfileRequest(profile, isOnline);
+        return Task.Run(() => ApplyProfile(version));
+    }
+
+    internal static int EnqueueProfileRequest(PowerProfile profile, bool isOnline)
+    {
         lock (RequestGate)
         {
             // Coalesce rapid profile switches: only the newest request is allowed to run.
             _pendingProfile = profile;
             _pendingIsOnline = isOnline;
-            version = ++_pendingVersion;
+            return ++_pendingVersion;
         }
+    }
 
-        return Task.Run(() => ApplyProfile(version));
+    internal static long GetLastAppliedVersionForTests()
+    {
+        lock (RequestGate) return _lastAppliedVersion;
+    }
+
+    internal static void SetLastAppliedVersionForTests(long version)
+    {
+        lock (RequestGate) _lastAppliedVersion = version;
     }
 
     /// <summary>
@@ -733,11 +746,39 @@ public static class CpuPowerManager
         return result;
     }
 
-    private static void ApplyProfile(int version)
+    private static bool IsProfileRequestStaleLocked(int version) =>
+        version != _pendingVersion || version <= _lastAppliedVersion;
+
+    private static void ApplyProfile(int version) => ApplyProfileCore(version, lockAcquireHook: null);
+
+    internal static void ApplyProfileCore(
+        int version,
+        Func<IPowerSchemeBackend, TimeSpan, IDisposable?>? lockAcquireHook)
     {
+        // Fast-path staleness check before waiting up to 5s on the cross-process powercfg mutex.
+        lock (RequestGate)
+        {
+            if (IsProfileRequestStaleLocked(version))
+            {
+                if (version != _pendingVersion)
+                    Logger.Info($"CPU power: coalesced stale request v{version} (latest v{_pendingVersion}).");
+                return;
+            }
+        }
+
         var backend = _backend;
         var store = _backupStore;
-        if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(5), out var lockHandle))
+        IDisposable? lockHandle;
+        if (lockAcquireHook != null)
+        {
+            lockHandle = lockAcquireHook(backend, TimeSpan.FromSeconds(5));
+            if (lockHandle == null)
+            {
+                Logger.Warn("CPU power: could not acquire powercfg mutex; skipping apply.");
+                return;
+            }
+        }
+        else if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(5), out lockHandle))
         {
             Logger.Warn("CPU power: could not acquire powercfg mutex; skipping apply.");
             return;
@@ -790,7 +831,11 @@ public static class CpuPowerManager
             var applied = ApplySide(backend, schemeGuid.Value, isOnline, target.Min, target.Max, isActiveScheme: true);
             if (applied)
             {
-                _lastAppliedVersion = version;
+                lock (RequestGate)
+                {
+                    if (version > _lastAppliedVersion)
+                        _lastAppliedVersion = version;
+                }
                 Logger.Info($"CPU power: {profile} ({(isOnline ? "AC" : "DC")}) -> min {target.Min}%, max {target.Max}%.");
             }
             else

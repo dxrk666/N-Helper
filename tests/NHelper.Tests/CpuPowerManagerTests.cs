@@ -932,4 +932,50 @@ public class CpuPowerManagerTests
             }));
         Assert.Equal(1, calls);
     }
+
+    [Fact]
+    public void ApplyProfileCore_StaleOrAlreadyAppliedVersion_ExitsBeforeAcquiringMutex()
+    {
+        var backend = new FakePowerSchemeBackend();
+        using var scope = CpuPowerManager.UseBackendForTests(backend);
+        long previousLastApplied = CpuPowerManager.GetLastAppliedVersionForTests();
+
+        try
+        {
+            int staleVersion = CpuPowerManager.EnqueueProfileRequest(PowerProfile.Balanced, isOnline: true);
+            int latestVersion = CpuPowerManager.EnqueueProfileRequest(PowerProfile.Performance, isOnline: true);
+
+            int lockAcquireAttempts = 0;
+
+            // Superseded request (v1 != _pendingVersion) must skip mutex acquisition entirely.
+            CpuPowerManager.ApplyProfileCore(staleVersion, (_, _) =>
+            {
+                lockAcquireAttempts++;
+                return null;
+            });
+            Assert.Equal(0, lockAcquireAttempts);
+
+            // Already-applied request (version <= _lastAppliedVersion) must also skip mutex acquisition.
+            CpuPowerManager.SetLastAppliedVersionForTests(latestVersion);
+            CpuPowerManager.ApplyProfileCore(latestVersion, (_, _) =>
+            {
+                lockAcquireAttempts++;
+                return null;
+            });
+            Assert.Equal(0, lockAcquireAttempts);
+
+            // Fresh pending request (> _lastAppliedVersion) proceeds to acquire the mutex.
+            int freshVersion = CpuPowerManager.EnqueueProfileRequest(PowerProfile.Turbo, isOnline: true);
+            CpuPowerManager.ApplyProfileCore(freshVersion, (_, _) =>
+            {
+                lockAcquireAttempts++;
+                return null; // Simulate lock timeout without touching Windows power settings.
+            });
+            Assert.Equal(1, lockAcquireAttempts);
+        }
+        finally
+        {
+            CpuPowerManager.SetLastAppliedVersionForTests(previousLastApplied);
+        }
+    }
 }

@@ -64,6 +64,7 @@ public static class NTheme
     public const string TrayIconStyleKey = "TrayIconStyle";
     public const string PinMainPopupKey = "MainPopupPinned";
     public const string AutoHidePopupKey = "MainPopupAutoHide";
+    public const string PopupFadeInKey = "PopupFadeIn";
 
     public static readonly Color NitroOrangeAccent = Color.FromArgb(255, 107, 0);   // #FF6B00
     public static readonly Color NitroRedAccent = Color.FromArgb(229, 26, 46);      // #E51A2E

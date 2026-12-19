@@ -148,6 +148,8 @@ public sealed class ExtraForm : NForm
     private NComboBox _cmbTrayStyle = null!;
     private Label _lblAutoHide = null!;
     private NToggle _tglAutoHide = null!;
+    private Label _lblPopupFadeIn = null!;
+    private NToggle _tglPopupFadeIn = null!;
     private NSectionHeader _hdrBackup = null!;
     private NTileButton _btnExportJson = null!;
     private NTileButton _btnImportJson = null!;
@@ -418,9 +420,9 @@ public sealed class ExtraForm : NForm
         };
         _btnApplyScene.Click += async (_, _) =>
         {
-            if (_lstScenes.SelectedIndex < 0 || _lstScenes.SelectedIndex >= _scenes.Count) return;
             try
             {
+                if (_lstScenes.SelectedIndex < 0 || _lstScenes.SelectedIndex >= _scenes.Count) return;
                 await _engine.ApplySceneAsync(_scenes[_lstScenes.SelectedIndex]);
             }
             catch (Exception ex)
@@ -842,8 +844,15 @@ public sealed class ExtraForm : NForm
         };
         _btnAcerStop.Click += async (_, _) =>
         {
-            if (_engine.IsPreviewMode && AcerDisableServicesOverride == null) return;
-            await HandleAcerServicesActionAsync(AcerDisableServicesOverride ?? AcerServiceManager.DisableAllAsync, "AcerStop");
+            try
+            {
+                if (_engine.IsPreviewMode && AcerDisableServicesOverride == null) return;
+                await HandleAcerServicesActionAsync(AcerDisableServicesOverride ?? AcerServiceManager.DisableAllAsync, "AcerStop");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: AcerStop click failed.", ex);
+            }
         };
 
         _btnAcerStart = new NTileButton
@@ -858,8 +867,15 @@ public sealed class ExtraForm : NForm
         };
         _btnAcerStart.Click += async (_, _) =>
         {
-            if (_engine.IsPreviewMode && AcerRestoreServicesOverride == null) return;
-            await HandleAcerServicesActionAsync(AcerRestoreServicesOverride ?? AcerServiceManager.RestoreAllAsync, "AcerStart");
+            try
+            {
+                if (_engine.IsPreviewMode && AcerRestoreServicesOverride == null) return;
+                await HandleAcerServicesActionAsync(AcerRestoreServicesOverride ?? AcerServiceManager.RestoreAllAsync, "AcerStart");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: AcerStart click failed.", ex);
+            }
         };
 
         p.Controls.Add(_btnAcerStop);
@@ -1070,6 +1086,16 @@ public sealed class ExtraForm : NForm
         p.Controls.Add(_tglAutoHide);
         y += S(38);
 
+        _lblPopupFadeIn = MakeLabel(0, y + S(2), w - S(56), S(22));
+        _tglPopupFadeIn = new NToggle { Location = new Point(w - S(44), y), Size = new Size(S(40), S(22)) };
+        _tglPopupFadeIn.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressUi) SettingsManager.Save(NTheme.PopupFadeInKey, _tglPopupFadeIn.Checked ? 1 : 0);
+        };
+        p.Controls.Add(_lblPopupFadeIn);
+        p.Controls.Add(_tglPopupFadeIn);
+        y += S(38);
+
         _hdrBackup = new NSectionHeader { Location = new Point(0, y), Size = new Size(w, S(22)), IconKind = NIconKind.Backup };
         p.Controls.Add(_hdrBackup);
         y += S(28);
@@ -1126,10 +1152,16 @@ public sealed class ExtraForm : NForm
         };
         _btnCheckUpdates.Click += async (_, _) =>
         {
-            _btnCheckUpdates.Enabled = false;
-            try { await UpdateManager.CheckForUpdatesInteractiveAsync(this); }
-            catch (Exception ex) { Logger.Warn("UI: CheckForUpdatesInteractiveAsync failed.", ex); }
-            finally { if (!IsDisposed) _btnCheckUpdates.Enabled = true; }
+            try
+            {
+                _btnCheckUpdates.Enabled = false;
+                try { await UpdateManager.CheckForUpdatesInteractiveAsync(this); }
+                finally { if (!IsDisposed) _btnCheckUpdates.Enabled = true; }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: CheckForUpdatesInteractiveAsync failed.", ex);
+            }
         };
 
         int linkStart = half + S(10);
@@ -1344,6 +1376,7 @@ public sealed class ExtraForm : NForm
             _cmbTrayStyle.SelectedIndex = Math.Clamp(prevTr, 0, 2);
 
             _lblAutoHide.Text = Loc.Get("NH_AutoHideLabel");
+            _lblPopupFadeIn.Text = Loc.Get("NH_PopupFadeInLabel");
             _hdrBackup.Title = Loc.Get("NH_BackupHeader");
             _btnExportJson.Text = Loc.Get("NH_ExportJson");
             _btnImportJson.Text = Loc.Get("NH_ImportJson");
@@ -1381,6 +1414,8 @@ public sealed class ExtraForm : NForm
         _toolTip.SetToolTip(_btnBootLogo, Loc.Get("NH_TipBootLogo"));
         _toolTip.SetToolTip(_btnDiag, Loc.Get("NH_TipDiag"));
         _toolTip.SetToolTip(_tglAutoHide, Loc.Get("NH_PinTooltip"));
+        _toolTip.SetToolTip(_lblPopupFadeIn, Loc.Get("NH_PopupFadeInTip"));
+        _toolTip.SetToolTip(_tglPopupFadeIn, Loc.Get("NH_PopupFadeInTip"));
         _toolTip.SetToolTip(_btnExportJson, Loc.Get("Loc_SettingsBackupDesc"));
         _toolTip.SetToolTip(_btnImportJson, Loc.Get("Loc_SettingsBackupDesc"));
         _toolTip.SetToolTip(_btnCheckUpdates, Loc.Get("NH_VersionCheckTooltip"));
@@ -1501,6 +1536,7 @@ public sealed class ExtraForm : NForm
             _cmbLang.SelectedIndex = Loc.IsRussian ? 0 : 1;
             _cmbTrayStyle.SelectedIndex = (int)NTheme.TrayStyle;
             _tglAutoHide.Checked = SettingsManager.Get(NTheme.AutoHidePopupKey, 1) == 1;
+            _tglPopupFadeIn.Checked = SettingsManager.Get(NTheme.PopupFadeInKey, 0) == 1;
 
             _lblBackupStatus.Text = Loc.IsRussian
                 ? "Настройки хранятся в HKCU\\Software\\NHelper."
@@ -1785,48 +1821,51 @@ public sealed class ExtraForm : NForm
 
     private async void ApplyMicPinFromUi()
     {
-        if (_suppressUi || _engine.IsPreviewMode || _micPinInFlight || IsDisposed) return;
-
-        bool enabled = _tglMicPin.Checked;
-        double[] levels = { 0.75, 0.85, 0.95, 1.00 };
-        double lvl = levels[Math.Clamp(_cmbMicLevel.SelectedIndex, 0, levels.Length - 1)];
-
-        _micPinInFlight = true;
-        _tglMicPin.Enabled = false;
-        _cmbMicLevel.Enabled = false;
         try
         {
-            await Task.Run(() =>
-            {
-                if (!enabled)
-                {
-                    foreach (var pin in MicrophoneManager.Pins)
-                        MicrophoneManager.RemovePin(pin.Id);
-                    _engine.RefreshMicWatcher();
-                    return;
-                }
+            if (_suppressUi || _engine.IsPreviewMode || _micPinInFlight || IsDisposed) return;
 
-                var devices = MicrophoneManager.Enumerate();
-                foreach (var d in devices)
+            bool enabled = _tglMicPin.Checked;
+            double[] levels = { 0.75, 0.85, 0.95, 1.00 };
+            double lvl = levels[Math.Clamp(_cmbMicLevel.SelectedIndex, 0, levels.Length - 1)];
+
+            _micPinInFlight = true;
+            _tglMicPin.Enabled = false;
+            _cmbMicLevel.Enabled = false;
+            try
+            {
+                await Task.Run(() =>
                 {
-                    MicrophoneManager.SavePin(d.Id, lvl);
-                    MicrophoneManager.SetLevel(d.Id, lvl);
+                    if (!enabled)
+                    {
+                        foreach (var pin in MicrophoneManager.Pins)
+                            MicrophoneManager.RemovePin(pin.Id);
+                        _engine.RefreshMicWatcher();
+                        return;
+                    }
+
+                    var devices = MicrophoneManager.Enumerate();
+                    foreach (var d in devices)
+                    {
+                        MicrophoneManager.SavePin(d.Id, lvl);
+                        MicrophoneManager.SetLevel(d.Id, lvl);
+                    }
+                    _engine.RefreshMicWatcher();
+                });
+            }
+            finally
+            {
+                _micPinInFlight = false;
+                if (!IsDisposed)
+                {
+                    _tglMicPin.Enabled = true;
+                    _cmbMicLevel.Enabled = true;
                 }
-                _engine.RefreshMicWatcher();
-            });
+            }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: ApplyMicPinFromUi failed.", ex);
-        }
-        finally
-        {
-            _micPinInFlight = false;
-            if (!IsDisposed)
-            {
-                _tglMicPin.Enabled = true;
-                _cmbMicLevel.Enabled = true;
-            }
         }
     }
 
@@ -2068,125 +2107,134 @@ public sealed class ExtraForm : NForm
 
     private async void OnOpenBiosClick(object? sender, EventArgs e)
     {
-        if (_engine.IsPreviewMode) return;
-        _btnBios.Enabled = false;
         try
         {
-            var snap = await AcerBiosManager.ReadSettingsAsync();
-            if (IsDisposed) return;
-            if (snap.Settings.Count == 0)
+            if (_engine.IsPreviewMode) return;
+            _btnBios.Enabled = false;
+            try
             {
-                MessageBox.Show(snap.StatusMessage ?? "BIOS WMI settings unavailable.", Loc.Get("NH_BiosSettings"), MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
+                var snap = await AcerBiosManager.ReadSettingsAsync();
+                if (IsDisposed) return;
+                if (snap.Settings.Count == 0)
+                {
+                    MessageBox.Show(snap.StatusMessage ?? "BIOS WMI settings unavailable.", Loc.Get("NH_BiosSettings"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                using var dlg = new BiosEditorDialog(snap);
+                dlg.ShowDialog(this);
             }
-            using var dlg = new BiosEditorDialog(snap);
-            dlg.ShowDialog(this);
+            finally
+            {
+                if (!IsDisposed) _btnBios.Enabled = true;
+            }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: OnOpenBiosClick failed.", ex);
         }
-        finally
-        {
-            if (!IsDisposed) _btnBios.Enabled = true;
-        }
     }
 
     private async void OnBootLogoClick(object? sender, EventArgs e)
     {
-        if (_engine.IsPreviewMode) return;
-        _btnBootLogo.Enabled = false;
         try
         {
-            var current = await Task.Run(BootLogo.Read);
-            if (IsDisposed) return;
-
-            var prompt = current.HasValue
-                ? (Loc.IsRussian
-                    ? $"Текущий кастомный логотип: {current.Value.Name}\n\nДа — выбрать новую картинку (JPG/PNG/GIF)\nНет — вернуть стандартный логотип Acer\nОтмена — закрыть"
-                    : $"Active custom logo: {current.Value.Name}\n\nYes — choose new picture (JPG/PNG/GIF)\nNo — restore Acer default logo\nCancel — close")
-                : (Loc.IsRussian
-                    ? "Установлен стандартный логотип Acer.\n\nДа — выбрать картинку загрузки (JPG/PNG/GIF)\nНет — восстановить настройки по умолчанию"
-                    : "Default Acer boot logo is active.\n\nYes — choose custom boot image (JPG/PNG/GIF)\nNo — restore defaults");
-
-            var title = Loc.Get("NH_BootLogoTitle");
-            var res = MessageBox.Show(this, prompt, title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3);
-            if (res == DialogResult.Cancel || IsDisposed) return;
-
-            if (res == DialogResult.No)
+            if (_engine.IsPreviewMode) return;
+            _btnBootLogo.Enabled = false;
+            try
             {
-                var restoreResult = await Task.Run(() =>
+                var current = await Task.Run(BootLogo.Read);
+                if (IsDisposed) return;
+
+                var prompt = current.HasValue
+                    ? (Loc.IsRussian
+                        ? $"Текущий кастомный логотип: {current.Value.Name}\n\nДа — выбрать новую картинку (JPG/PNG/GIF)\nНет — вернуть стандартный логотип Acer\nОтмена — закрыть"
+                        : $"Active custom logo: {current.Value.Name}\n\nYes — choose new picture (JPG/PNG/GIF)\nNo — restore Acer default logo\nCancel — close")
+                    : (Loc.IsRussian
+                        ? "Установлен стандартный логотип Acer.\n\nДа — выбрать картинку загрузки (JPG/PNG/GIF)\nНет — восстановить настройки по умолчанию"
+                        : "Default Acer boot logo is active.\n\nYes — choose custom boot image (JPG/PNG/GIF)\nNo — restore defaults");
+
+                var title = Loc.Get("NH_BootLogoTitle");
+                var res = MessageBox.Show(this, prompt, title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3);
+                if (res == DialogResult.Cancel || IsDisposed) return;
+
+                if (res == DialogResult.No)
                 {
-                    bool ok = BootLogo.Restore(out var err, userInitiated: true);
-                    return (ok, err);
+                    var restoreResult = await Task.Run(() =>
+                    {
+                        bool ok = BootLogo.Restore(out var err, userInitiated: true);
+                        return (ok, err);
+                    });
+                    if (IsDisposed) return;
+
+                    MessageBox.Show(
+                        restoreResult.ok ? (Loc.IsRussian ? "Стандартный логотип Acer восстановлен." : "Acer default boot logo restored.") : restoreResult.err,
+                        title, MessageBoxButtons.OK, restoreResult.ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                    return;
+                }
+
+                using var ofd = new OpenFileDialog
+                {
+                    Title = Loc.IsRussian ? "Выберите картинку для Boot Logo" : "Select Boot Logo image",
+                    Filter = "Images (*.jpg;*.jpeg;*.png;*.bmp;*.gif)|*.jpg;*.jpeg;*.png;*.bmp;*.gif"
+                };
+                if (ofd.ShowDialog(this) != DialogResult.OK || IsDisposed) return;
+
+                string selectedFile = ofd.FileName;
+                var applyResult = await Task.Run(() =>
+                {
+                    bool applied = BootLogo.Apply(selectedFile, out var applyErr, userInitiated: true);
+                    return (applied, applyErr);
                 });
                 if (IsDisposed) return;
 
                 MessageBox.Show(
-                    restoreResult.ok ? (Loc.IsRussian ? "Стандартный логотип Acer восстановлен." : "Acer default boot logo restored.") : restoreResult.err,
-                    title, MessageBoxButtons.OK, restoreResult.ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-                return;
+                    applyResult.applied ? (Loc.IsRussian ? "Новый Boot Logo записан в EFI-раздел! Применится при следующей перезагрузке." : "Boot Logo written to EFI partition! It will appear on next reboot.") : applyResult.applyErr,
+                    title,
+                    MessageBoxButtons.OK,
+                    applyResult.applied ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
             }
-
-            using var ofd = new OpenFileDialog
+            finally
             {
-                Title = Loc.IsRussian ? "Выберите картинку для Boot Logo" : "Select Boot Logo image",
-                Filter = "Images (*.jpg;*.jpeg;*.png;*.bmp;*.gif)|*.jpg;*.jpeg;*.png;*.bmp;*.gif"
-            };
-            if (ofd.ShowDialog(this) != DialogResult.OK || IsDisposed) return;
-
-            string selectedFile = ofd.FileName;
-            var applyResult = await Task.Run(() =>
-            {
-                bool applied = BootLogo.Apply(selectedFile, out var applyErr, userInitiated: true);
-                return (applied, applyErr);
-            });
-            if (IsDisposed) return;
-
-            MessageBox.Show(
-                applyResult.applied ? (Loc.IsRussian ? "Новый Boot Logo записан в EFI-раздел! Применится при следующей перезагрузке." : "Boot Logo written to EFI partition! It will appear on next reboot.") : applyResult.applyErr,
-                title,
-                MessageBoxButtons.OK,
-                applyResult.applied ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                if (!IsDisposed) _btnBootLogo.Enabled = true;
+            }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: OnBootLogoClick failed.", ex);
         }
-        finally
-        {
-            if (!IsDisposed) _btnBootLogo.Enabled = true;
-        }
     }
 
     private async void OnExportDiagClick(object? sender, EventArgs e)
     {
-        if (_engine.IsPreviewMode) return;
-        _btnDiag.Enabled = false;
         try
         {
-            var res = await DiagnosticsCollector.ExportAsync(
-                ct => _engine.GpuManager != null
-                    ? _engine.GpuManager.GetDiagnosticsSnapshotAsync(ct)
-                    : Task.FromResult(new Dictionary<string, object?>()),
-                progress: null,
-                CancellationToken.None);
-            if (IsDisposed) return;
-            MessageBox.Show(
-                Loc.IsRussian
-                    ? $"Диагностика сохранена:\n{res.ZipPath}\nОшибок сбора: {res.ErrorCount}"
-                    : $"Diagnostics saved:\n{res.ZipPath}\nCollection errors: {res.ErrorCount}",
-                AppIdentity.ProductName,
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
+            if (_engine.IsPreviewMode) return;
+            _btnDiag.Enabled = false;
+            try
+            {
+                var res = await DiagnosticsCollector.ExportAsync(
+                    ct => _engine.GpuManager != null
+                        ? _engine.GpuManager.GetDiagnosticsSnapshotAsync(ct)
+                        : Task.FromResult(new Dictionary<string, object?>()),
+                    progress: null,
+                    CancellationToken.None);
+                if (IsDisposed) return;
+                MessageBox.Show(
+                    Loc.IsRussian
+                        ? $"Диагностика сохранена:\n{res.ZipPath}\nОшибок сбора: {res.ErrorCount}"
+                        : $"Diagnostics saved:\n{res.ZipPath}\nCollection errors: {res.ErrorCount}",
+                    AppIdentity.ProductName,
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            finally
+            {
+                if (!IsDisposed) _btnDiag.Enabled = true;
+            }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: OnExportDiagClick failed.", ex);
-        }
-        finally
-        {
-            if (!IsDisposed) _btnDiag.Enabled = true;
         }
     }
 

@@ -25,6 +25,7 @@ internal static class PawnIo
     private const int FunctionNameLength = 32;
     private const string DevicePath = @"\Device\PawnIO";
     public const string AntiCheatPausedKey = "PawnIoAntiCheatPaused";
+    internal static readonly TimeSpan LoadModuleFailureCooldown = TimeSpan.FromSeconds(45);
 
     private static readonly object Gate = new();
     private static readonly Channel IntelMsr = new("NHelper.assets.pawnio.IntelMSR.bin", "IntelMSR");
@@ -73,8 +74,15 @@ internal static class PawnIo
     {
         Interlocked.Exchange(ref _antiCheatPaused, paused ? 1 : 0);
         SettingsManager.Save(AntiCheatPausedKey, paused ? 1 : 0);
-        if (paused) CloseAllChannels();
-        else ResetInstalledCache();
+        if (paused)
+        {
+            CloseAllChannels();
+            AmdRyzenSmuManager.ResetVerificationCache();
+        }
+        else
+        {
+            ResetInstalledCache();
+        }
     }
 
     internal static void ReloadAntiCheatPausedCache() =>
@@ -115,14 +123,23 @@ internal static class PawnIo
     {
         lock (Gate)
         {
-            _installed = -1;
-            _pmTableResolved = false;
-            _pmTableRetryAfterUtc = DateTime.MinValue;
-            _pmTableBackoffLogged = false;
-            _pmTableConsecutiveFailures = 0;
-            _pmTableSuccessLogged = false;
-            _lastOpenFailureStatus = null;
+            ResetInstalledCacheLocked();
         }
+    }
+
+    private static void ResetInstalledCacheLocked()
+    {
+        _installed = -1;
+        _pmTableResolved = false;
+        _pmTableRetryAfterUtc = DateTime.MinValue;
+        _pmTableBackoffLogged = false;
+        _pmTableConsecutiveFailures = 0;
+        _pmTableSuccessLogged = false;
+        _lastOpenFailureStatus = null;
+        IntelMsr.ResetBackoff();
+        IntelMchbar.ResetBackoff();
+        AmdFam17.ResetBackoff();
+        RyzenSmu.ResetBackoff();
     }
 
     /// <summary>Closes every open \Device\PawnIO handle immediately so the kernel driver can unload.</summary>
@@ -140,6 +157,30 @@ internal static class PawnIo
             _pmTableBackoffLogged = false;
             _pmTableConsecutiveFailures = 0;
             _pmTableSuccessLogged = false;
+        }
+        AmdRyzenSmuManager.ResetVerificationCache();
+    }
+
+    /// <summary>
+    /// Probes the current CPU's primary PawnIO channel under <see cref="Gate"/> while
+    /// <see cref="IsAntiCheatPaused"/> may still be true so resume logic can confirm the driver
+    /// actually loads and responds before persisting <c>PawnIoAntiCheatPaused = 0</c>.
+    /// </summary>
+    internal static bool VerifyCurrentCpuForResume()
+    {
+        lock (Gate)
+        {
+            ResetInstalledCacheLocked();
+            if (!IsInstalled) return false;
+
+            Channel? channel = HasIntelCpu ? IntelMsr : (HasAmdCpu ? AmdFam17 : null);
+            if (channel is null) return false;
+
+            if (channel.EnsureOpen())
+                return true;
+
+            channel.Close();
+            return false;
         }
     }
 
@@ -570,12 +611,37 @@ internal static class PawnIo
         }
     }
 
-    private static bool LoadModule(SafeFileHandle device, string resource, string name)
+    internal static bool ShouldSkipLoadRetry(DateTime utcNow, DateTime retryAfterUtc) => utcNow < retryAfterUtc;
+
+    internal struct ChannelLoadBackoff
+    {
+        public DateTime RetryAfterUtc { get; private set; }
+        public bool FailureLogged { get; private set; }
+
+        public readonly bool ShouldSkipRetry(DateTime utcNow) => ShouldSkipLoadRetry(utcNow, RetryAfterUtc);
+
+        public bool RecordFailure(DateTime utcNow)
+        {
+            RetryAfterUtc = utcNow + LoadModuleFailureCooldown;
+            if (FailureLogged) return false;
+            FailureLogged = true;
+            return true;
+        }
+
+        public void Reset()
+        {
+            RetryAfterUtc = DateTime.MinValue;
+            FailureLogged = false;
+        }
+    }
+
+    private static bool LoadModule(SafeFileHandle device, string resource, string name, bool logOnError = true)
     {
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource);
         if (stream is null)
         {
-            Logger.Warn($"PawnIO: the {resource} resource is missing from the build.");
+            if (logOnError)
+                Logger.Warn($"PawnIO: the {resource} resource is missing from the build.");
             return false;
         }
 
@@ -585,31 +651,60 @@ internal static class PawnIo
 
         if (!DeviceIoControl(device, IoctlLoadBinary, blob, blob.Length, null, 0, out _, IntPtr.Zero))
         {
-            Logger.Warn($"PawnIO: the {name} module would not load (error {Marshal.GetLastWin32Error()}).");
+            if (logOnError)
+                Logger.Warn($"PawnIO: the {name} module would not load (error {Marshal.GetLastWin32Error()}).");
             return false;
         }
 
         return true;
     }
 
-    private sealed class Channel(string resource, string name)
+    internal sealed class Channel(string resource, string name)
     {
+        private ChannelLoadBackoff _loadBackoff;
+
         public string Name => name;
         public SafeFileHandle? Device { get; private set; }
 
-        public bool EnsureOpen()
+        internal bool IsInLoadCooldown(DateTime utcNow) => _loadBackoff.ShouldSkipRetry(utcNow);
+        internal bool LoadFailureLogged => _loadBackoff.FailureLogged;
+        internal void ResetBackoff() => _loadBackoff.Reset();
+
+        public bool EnsureOpen() =>
+            EnsureOpenCore(DateTime.UtcNow, OpenDevice, (handle, logOnError) => LoadModule(handle, resource, name, logOnError));
+
+        internal bool EnsureOpenCore(
+            DateTime utcNow,
+            Func<SafeFileHandle?> openDevice,
+            Func<SafeFileHandle, bool, bool> loadModule)
         {
             if (Device is not null) return true;
+            if (_loadBackoff.ShouldSkipRetry(utcNow)) return false;
 
-            var handle = OpenDevice();
+            var handle = openDevice();
             if (handle is null) return false;
 
-            if (!LoadModule(handle, resource, name))
+            bool loaded;
+            try
+            {
+                var shouldLog = !_loadBackoff.FailureLogged;
+                loaded = loadModule(handle, shouldLog);
+            }
+            catch
             {
                 handle.Dispose();
+                _loadBackoff.RecordFailure(utcNow);
+                throw;
+            }
+
+            if (!loaded)
+            {
+                handle.Dispose();
+                _loadBackoff.RecordFailure(utcNow);
                 return false;
             }
 
+            _loadBackoff.Reset();
             Device = handle;
             Logger.Info($"PawnIO: {name} module loaded.");
             return true;
@@ -619,6 +714,7 @@ internal static class PawnIo
         {
             Device?.Dispose();
             Device = null;
+            _loadBackoff.Reset();
         }
     }
 

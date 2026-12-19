@@ -157,4 +157,11 @@ N-Helper остаётся бесплатным и open-source под лицен�
 
 ## Лицензия
 
-Распространяется под лицензией [MIT](LICENSE). Модули PawnIO поставляются в неизменном виде под LGPL-2.1 (`assets/pawnio/COPYING`).
+Распространяется под лицензией [MIT](LICENSE). Модули PawnIO из [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) поставляются в неизменном виде под LGPL-2.1 (файл `COPYING` включён в релизный ZIP-архив и в [`assets/pawnio/COPYING`](assets/pawnio/COPYING)):
+
+| Модуль | SHA-256 |
+|---|---|
+| `AMDFamily17.bin` | `DAE74615761B78BDF064DFB3E136252DDCC6FC727D88F14738D0E5800D427A91` |
+| `IntelMCHBAR.bin` | `3F82B832D99B4AAC37D2A20FDB7C9BAA2A3BC0488612C9019C9484EB0E8A6EAE` |
+| `IntelMSR.bin` | `30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12` |
+| `RyzenSMU.bin` | `301D9CA397108E09F31BFBD5AC4C9BB4F352A5DE68532C32DB3BA7DDCDE93450` |

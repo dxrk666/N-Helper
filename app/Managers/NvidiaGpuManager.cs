@@ -15,6 +15,7 @@ using NvAPIWrapper.Native.Interfaces.GPU;
 using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
+using NHelper.Localization;
 
 namespace NHelper.Managers;
 
@@ -71,7 +72,7 @@ public class NvidiaGpuManager : IDisposable
     // rail back up. The Windows PnP power state is a cached value that costs nothing to read
     // and does not wake the device, so every GPU entry point consults it first instead of
     // probing optimistically.
-    private const string GpuSleepingError =
+    private const string GpuSleepingDiagnosticError =
         "The GPU is asleep. N-Helper skipped this clock operation to avoid waking it.";
 
     /// <summary>
@@ -107,9 +108,50 @@ public class NvidiaGpuManager : IDisposable
 
     public static int MinMemoryOffset => NegativeOffsetsAllowed ? NegativeMinMemoryOffset : 0;
 
+    public static string CoreOffsetKey(PowerProfile profile) => $"GpuCore_{profile}";
+    public static string MemoryOffsetKey(PowerProfile profile) => $"GpuMemory_{profile}";
+    internal static string LegacyMemoryOffsetKey(PowerProfile profile) => $"GpuMem_{profile}";
+
+    internal static int ResolveMemoryOffsetValue(int? canonicalValue, int? legacyValue)
+    {
+        if (canonicalValue is null)
+            return legacyValue ?? 0;
+        if (canonicalValue == 0 && legacyValue is { } legacy && legacy != 0)
+            return legacy;
+        return canonicalValue.Value;
+    }
+
     /// <summary>The core offset saved for a profile; the clock cap''s ceiling follows it.</summary>
     public static int SavedCoreOffset(PowerProfile profile) =>
-        SettingsManager.Get($"GpuCore_{profile}", 0);
+        SettingsManager.Get(CoreOffsetKey(profile), 0);
+
+    public static void SaveCoreOffset(PowerProfile profile, int mhz) =>
+        SettingsManager.Save(CoreOffsetKey(profile), mhz);
+
+    public static int SavedMemoryOffset(PowerProfile profile)
+    {
+        var rawCanonical = SettingsManager.Get(MemoryOffsetKey(profile), int.MinValue);
+        var rawLegacy = SettingsManager.Get(LegacyMemoryOffsetKey(profile), int.MinValue);
+        return ResolveMemoryOffsetValue(
+            rawCanonical == int.MinValue ? null : rawCanonical,
+            rawLegacy == int.MinValue ? null : rawLegacy);
+    }
+
+    public static void SaveMemoryOffset(PowerProfile profile, int mhz)
+    {
+        SettingsManager.Save(MemoryOffsetKey(profile), mhz);
+        SettingsManager.Delete(LegacyMemoryOffsetKey(profile));
+    }
+
+    public static bool HasAnySavedOffsets()
+    {
+        foreach (var profile in Enum.GetValues<PowerProfile>())
+        {
+            if (SavedCoreOffset(profile) != 0 || SavedMemoryOffset(profile) != 0)
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>Signed offset text: a positive value gets the "+" the card shows.</summary>
     public static string FormatOffset(int mhz) =>
@@ -148,10 +190,38 @@ public class NvidiaGpuManager : IDisposable
 
     public NvidiaGpuManager()
     {
+        MigrateLegacyMemoryKeyNames();
         MigrateLegacyDefaultOffsets();
 
         // NVAPI is initialized lazily. Creating the manager at tray startup must not power up
         // a sleeping dGPU just to sit in the notification area.
+    }
+
+    private static void MigrateLegacyMemoryKeyNames() =>
+        MigrateLegacyMemoryKeyNames(SettingsManager.Get, SettingsManager.Save, SettingsManager.Delete);
+
+    internal static void MigrateLegacyMemoryKeyNames(
+        Func<string, int, int> getInt,
+        Action<string, object> save,
+        Action<string> delete)
+    {
+        foreach (var profile in Enum.GetValues<PowerProfile>())
+        {
+            var legacyKey = LegacyMemoryOffsetKey(profile);
+            var legacyRaw = getInt(legacyKey, int.MinValue);
+            if (legacyRaw == int.MinValue)
+                continue;
+
+            var canonicalKey = MemoryOffsetKey(profile);
+            var canonicalRaw = getInt(canonicalKey, int.MinValue);
+            var resolved = ResolveMemoryOffsetValue(
+                canonicalRaw == int.MinValue ? null : canonicalRaw,
+                legacyRaw);
+
+            save(canonicalKey, resolved);
+            delete(legacyKey);
+            Logger.Info($"GPU OC: migrated legacy {legacyKey} ({legacyRaw}) to {canonicalKey} ({resolved}).");
+        }
     }
 
     private static void MigrateLegacyDefaultOffsets()
@@ -164,8 +234,8 @@ public class NvidiaGpuManager : IDisposable
         {
             foreach (var legacy in LegacyDefaultOffsets)
             {
-                var coreKey = $"GpuCore_{legacy.Profile}";
-                var memoryKey = $"GpuMemory_{legacy.Profile}";
+                var coreKey = CoreOffsetKey(legacy.Profile);
+                var memoryKey = MemoryOffsetKey(legacy.Profile);
                 var core = SettingsManager.Get(coreKey, int.MinValue);
                 var memory = SettingsManager.Get(memoryKey, int.MinValue);
 
@@ -183,8 +253,8 @@ public class NvidiaGpuManager : IDisposable
         // dashboard sliders and the tray apply the same values.
         foreach (var profile in Enum.GetValues<PowerProfile>())
         {
-            var coreKey = $"GpuCore_{profile}";
-            var memoryKey = $"GpuMemory_{profile}";
+            var coreKey = CoreOffsetKey(profile);
+            var memoryKey = MemoryOffsetKey(profile);
             var core = SettingsManager.Get(coreKey, 0);
             var memory = SettingsManager.Get(memoryKey, 0);
 
@@ -354,7 +424,7 @@ public class NvidiaGpuManager : IDisposable
         {
             if (_disposed)
             {
-                error = "The GPU manager has been disposed.";
+                error = Loc.Get("NH_GpuErrDisposed");
                 return false;
             }
 
@@ -364,7 +434,7 @@ public class NvidiaGpuManager : IDisposable
                 // itself brings the rail back up. The PnP state costs nothing to read.
                 if (!CanAttemptGpuAccessLocked())
                 {
-                    error = GpuSleepingError;
+                    error = Loc.Get("NH_GpuErrSleeping");
                     return false;
                 }
 
@@ -373,14 +443,14 @@ public class NvidiaGpuManager : IDisposable
                 if (_internalGpu == null)
                 {
                     MarkGpuSleepingLocked();
-                    error = "NVAPI is not initialized (GPU asleep or driver unavailable).";
+                    error = Loc.Get("NH_GpuErrNvapiUnavailable");
                     return false;
                 }
 
                 var states = GPUApi.GetPerformanceStates20(_internalGpu.Handle);
                 if (!states.Clocks.TryGetValue(PerformanceStateId.P0_3DPerformance, out var p0Clocks))
                 {
-                    error = "P0 performance state is unavailable.";
+                    error = Loc.Get("NH_GpuErrP0Unavailable");
                     return false;
                 }
 
@@ -391,7 +461,7 @@ public class NvidiaGpuManager : IDisposable
 
                 if (coreEntry == null || memoryEntry == null)
                 {
-                    error = "Editable graphics/memory clock entries are unavailable.";
+                    error = Loc.Get("NH_GpuErrEntriesUnavailable");
                     return false;
                 }
 
@@ -461,7 +531,7 @@ public class NvidiaGpuManager : IDisposable
                 if (!CanAttemptGpuAccessLocked())
                 {
                     result["gpuSleeping"] = true;
-                    result["error"] = GpuSleepingError;
+                    result["error"] = GpuSleepingDiagnosticError;
                     return result;
                 }
 
@@ -677,7 +747,7 @@ public class NvidiaGpuManager : IDisposable
     {
         if (!IsClockManagementEnabled())
         {
-            error = "GPU clock management is off. Enable 'N-Helper manages GPU clocks' on the GPU page first.";
+            error = Loc.Get("NH_GpuErrClockMgmtOff");
             return false;
         }
 
@@ -690,13 +760,13 @@ public class NvidiaGpuManager : IDisposable
 
         if (core < MinCoreOffset || core > MaxCoreOffset)
         {
-            error = $"Core offset {core} MHz is outside {MinCoreOffset}..{MaxCoreOffset} MHz.";
+            error = Loc.Format("NH_GpuErrCoreRange", core, MinCoreOffset, MaxCoreOffset);
             return false;
         }
 
         if (memory < MinMemoryOffset || memory > MaxMemoryOffset)
         {
-            error = $"Memory offset {memory} MHz is outside {MinMemoryOffset}..{MaxMemoryOffset} MHz.";
+            error = Loc.Format("NH_GpuErrMemRange", memory, MinMemoryOffset, MaxMemoryOffset);
             return false;
         }
 
@@ -704,7 +774,7 @@ public class NvidiaGpuManager : IDisposable
         {
             if (_disposed)
             {
-                error = "The GPU manager has been disposed.";
+                error = Loc.Get("NH_GpuErrDisposed");
                 return false;
             }
 
@@ -712,7 +782,7 @@ public class NvidiaGpuManager : IDisposable
             // told to retry once the GPU is actually in use.
             if (!CanAttemptGpuAccessLocked())
             {
-                error = GpuSleepingError;
+                error = Loc.Get("NH_GpuErrSleeping");
                 return false;
             }
 
@@ -725,14 +795,14 @@ public class NvidiaGpuManager : IDisposable
                     if (_internalGpu == null)
                     {
                         MarkGpuSleepingLocked();
-                        error = "NVAPI is not initialized (GPU asleep or driver unavailable).";
+                        error = Loc.Get("NH_GpuErrNvapiUnavailable");
                         return false;
                     }
 
                     var states = GPUApi.GetPerformanceStates20(_internalGpu.Handle);
                     if (!states.IsEditable)
                     {
-                        error = "The driver reports that performance states are not editable.";
+                        error = Loc.Get("NH_GpuErrPStatesReadOnly");
                         return false;
                     }
 
@@ -747,7 +817,7 @@ public class NvidiaGpuManager : IDisposable
 
                     if (!states.Clocks.TryGetValue(PerformanceStateId.P0_3DPerformance, out var p0Clocks))
                     {
-                        error = "P0 performance state is unavailable.";
+                        error = Loc.Get("NH_GpuErrP0Unavailable");
                         return false;
                     }
 
@@ -758,7 +828,7 @@ public class NvidiaGpuManager : IDisposable
 
                     if (coreEntry == null || memoryEntry == null)
                     {
-                        error = "Editable graphics/memory clock entries are unavailable.";
+                        error = Loc.Get("NH_GpuErrEntriesUnavailable");
                         return false;
                     }
 
@@ -775,15 +845,13 @@ public class NvidiaGpuManager : IDisposable
                     var memoryRange = memoryEntry.FrequencyDeltaInkHz.DeltaRange;
                     if (!IsWithinRange(core * 1000, coreRange.Minimum, coreRange.Maximum))
                     {
-                        error = $"Core offset {core} MHz is outside the driver range " +
-                                $"{coreRange.Minimum / 1000}..{coreRange.Maximum / 1000} MHz.";
+                        error = Loc.Format("NH_GpuErrCoreDriverRange", core, coreRange.Minimum / 1000, coreRange.Maximum / 1000);
                         return false;
                     }
 
                     if (!IsWithinRange(memory * 1000, memoryRange.Minimum, memoryRange.Maximum))
                     {
-                        error = $"Memory offset {memory} MHz is outside the driver range " +
-                                $"{memoryRange.Minimum / 1000}..{memoryRange.Maximum / 1000} MHz.";
+                        error = Loc.Format("NH_GpuErrMemDriverRange", memory, memoryRange.Minimum / 1000, memoryRange.Maximum / 1000);
                         return false;
                     }
 
@@ -811,9 +879,9 @@ public class NvidiaGpuManager : IDisposable
                         return true;
                     }
 
-                    error = $"Driver did not retain the offsets " +
-                            $"(wanted {core}/{memory}, read {appliedCore}/{appliedMemory})" +
-                            (readError == null ? "." : $": {readError}");
+                    error = readError == null
+                        ? Loc.Format("NH_GpuErrNotRetained", core, memory, appliedCore, appliedMemory)
+                        : Loc.Format("NH_GpuErrNotRetainedDetail", core, memory, appliedCore, appliedMemory, readError);
                     return false;
                 }
                 catch (Exception ex)
@@ -877,35 +945,55 @@ public class NvidiaGpuManager : IDisposable
     /// Clears the offsets N-Helper applied, but only when the GPU still reports exactly those
     /// values. If another tool changed them, they are left alone.
     /// </summary>
-    public bool TryClearAppliedOffsets(out string message)
+    public bool TryClearAppliedOffsets(out string message) =>
+        TryClearAppliedOffsetsCore(
+            out message,
+            () => TryGetAppliedOffsets(out var c, out var m) ? (true, c, m) : (false, 0, 0),
+            () => TryGetClocks(out var cc, out var cm, out var err) ? (true, cc, cm, err) : (false, 0, 0, err),
+            () => (TrySetClocksCore(0, 0, out var err, "disable-clear"), err),
+            () => CrashGuard.MarkClean(TuningDomains.GpuOc));
+
+    internal static bool TryClearAppliedOffsetsCore(
+        out string message,
+        Func<(bool Found, int Core, int Memory)> getApplied,
+        Func<(bool Ok, int Core, int Memory, string? Error)> getClocks,
+        Func<(bool Ok, string? Error)> clearClocks,
+        Action markClean)
     {
-        if (!TryGetAppliedOffsets(out var core, out var memory))
+        var (found, core, memory) = getApplied();
+        if (!found)
         {
-            message = "N-Helper has no record of applying a non-zero GPU offset.";
+            message = Loc.Get("NH_GpuClearNoRecord");
             return false;
         }
 
-        if (!TryGetClocks(out var currentCore, out var currentMemory, out var readError))
+        var (readOk, currentCore, currentMemory, readError) = getClocks();
+        if (!readOk)
         {
-            message = $"Could not read the current GPU offsets: {readError}";
+            message = Loc.Format("NH_GpuClearReadFailed", readError ?? "");
             return false;
         }
 
         if (currentCore != core || currentMemory != memory)
         {
-            message = $"The GPU is at {currentCore:+#;-#;0}/{currentMemory:+#;-#;0} MHz, not the " +
-                      $"{core:+#;-#;0}/{memory:+#;-#;0} MHz N-Helper applied. Leaving them untouched.";
+            message = Loc.Format(
+                "NH_GpuClearModifiedExternally",
+                FormatOffset(currentCore),
+                FormatOffset(currentMemory),
+                FormatOffset(core),
+                FormatOffset(memory));
             return false;
         }
 
-        if (!TrySetClocksCore(0, 0, out var error, "disable-clear"))
+        var (clearOk, error) = clearClocks();
+        if (!clearOk)
         {
-            message = $"Could not clear the GPU offsets: {error}";
+            message = Loc.Format("NH_GpuClearFailed", error ?? "");
             return false;
         }
 
-        CrashGuard.MarkClean(TuningDomains.GpuOc);
-        message = "N-Helper offsets cleared to 0/0.";
+        markClean();
+        message = Loc.Get("NH_GpuClearedOk");
         return true;
     }
 
@@ -990,8 +1078,8 @@ public class NvidiaGpuManager : IDisposable
             return;
         }
 
-        var core = SettingsManager.Get($"GpuCore_{currentProfile}", GetDefaultCore(currentProfile));
-        var memory = SettingsManager.Get($"GpuMemory_{currentProfile}", GetDefaultMemory(currentProfile));
+        var core = SavedCoreOffset(currentProfile);
+        var memory = SavedMemoryOffset(currentProfile);
 
         // A saved negative only applies while the capability is on; clamp here so turning it off heals
         // the write even though the value is still stored.
@@ -1040,6 +1128,45 @@ public class NvidiaGpuManager : IDisposable
     }
 
     /// <summary>
+    /// Reasserts saved GPU thermal target and boost clock cap after cold boot once NVAPI/NVML
+    /// is ready. Returns immediately without touching hardware when the profile has neither saved.
+    /// </summary>
+    public async Task ReassertThermalAndCapOnBootAsync(PowerProfile currentProfile)
+    {
+        bool needsThermal = GpuThermalTarget.SavedFor(currentProfile) > 0;
+        bool needsCap = GpuClockLimit.SavedFor(currentProfile) > 0;
+        if (!needsThermal && !needsCap)
+            return;
+
+        const int maxAttempts = 30;
+        const int delayMs = 2000;
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            if (_disposed) return;
+
+            bool ready = (needsThermal && GpuThermalTarget.Read() != null)
+                      || (needsCap && GpuClockLimit.CurrentCapMhz() != null);
+            if (ready)
+            {
+                if (needsThermal) GpuThermalTarget.Reassert(currentProfile);
+                if (needsCap) GpuClockLimit.Reassert(currentProfile);
+                return;
+            }
+
+            if ((IsGpuSleeping || GpuPowerState.IsAsleep) && attempt >= 3)
+            {
+                Logger.Info($"GPU tuning: startup: the dGPU is still asleep; {currentProfile} thermal/cap will apply after it wakes.");
+                return;
+            }
+
+            await Task.Delay(delayMs).ConfigureAwait(false);
+        }
+
+        Logger.Warn($"GPU tuning: could not reassert thermal/cap for {currentProfile} after {maxAttempts} attempts.");
+    }
+
+    /// <summary>
     /// Idempotent watchdog used after resume and on a timer. It only writes when a successful
     /// read shows the offsets drifted; a failed read is left alone so a sleeping dGPU is not woken.
     /// </summary>
@@ -1048,8 +1175,8 @@ public class NvidiaGpuManager : IDisposable
         if (!IsClockManagementEnabled())
             return Task.FromResult(true);
 
-        var core = SettingsManager.Get($"GpuCore_{profile}", GetDefaultCore(profile));
-        var memory = SettingsManager.Get($"GpuMemory_{profile}", GetDefaultMemory(profile));
+        var core = SavedCoreOffset(profile);
+        var memory = SavedMemoryOffset(profile);
 
         core = ClampOffsets(core, memory, out memory);
 
@@ -1094,8 +1221,8 @@ public class NvidiaGpuManager : IDisposable
             return 1;
         }
 
-        var coreOffset = SettingsManager.Get($"GpuCore_{profile}", GetDefaultCore(profile));
-        var memoryOffset = SettingsManager.Get($"GpuMemory_{profile}", GetDefaultMemory(profile));
+        var coreOffset = SavedCoreOffset(profile);
+        var memoryOffset = SavedMemoryOffset(profile);
 
         coreOffset = ClampOffsets(coreOffset, memoryOffset, out memoryOffset);
 
@@ -1141,14 +1268,14 @@ public class NvidiaGpuManager : IDisposable
 
     public void SaveCustomProfileOc(PowerProfile profile, int core, int memory)
     {
-        SettingsManager.Save($"GpuCore_{profile}", core);
-        SettingsManager.Save($"GpuMemory_{profile}", memory);
+        SaveCoreOffset(profile, core);
+        SaveMemoryOffset(profile, memory);
     }
 
     public async Task ResetProfileToDefaultsAsync(PowerProfile profile, string source = "reset")
     {
-        SettingsManager.Save($"GpuCore_{profile}", GetDefaultCore(profile));
-        SettingsManager.Save($"GpuMemory_{profile}", GetDefaultMemory(profile));
+        SaveCoreOffset(profile, GetDefaultCore(profile));
+        SaveMemoryOffset(profile, GetDefaultMemory(profile));
         await ApplyPowerProfileOcAsync(profile, allowStockReset: true, source: source);
     }
 

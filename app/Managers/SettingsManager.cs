@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Security;
 using Microsoft.Win32;
@@ -33,7 +34,7 @@ public static class SettingsManager
         {
             using RegistryKey? regKey = Registry.CurrentUser.OpenSubKey(RegPath);
             object? val = regKey?.GetValue(key);
-            if (val != null) return (T)Convert.ChangeType(val, typeof(T))!;
+            return ConvertFromRegistryValue(val, defaultValue);
         }
         catch (UnauthorizedAccessException) { }
         catch (SecurityException) { }
@@ -41,6 +42,9 @@ public static class SettingsManager
 
         return defaultValue;
     }
+
+    internal static T ConvertFromRegistryValue<T>(object? val, T defaultValue) =>
+        val is null ? defaultValue : (T)Convert.ChangeType(val, typeof(T), CultureInfo.InvariantCulture)!;
 
     public static string[] GetValueNames()
     {

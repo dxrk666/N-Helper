@@ -53,11 +53,12 @@ internal sealed class AcerFanTelemetryService
                     default:
                         // Legacy Quiet/Medium values act as a fixed custom percentage.
                         var speed = FanSafety.Clamp((int)profile);
-                        var behavior = InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorCustom);
+                        if (!InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorCustom))
+                            return false;
                         var cpu = InvokeFanSpeed(AcerWmiProtocol.CpuFanDevice, speed);
                         var gpuA = InvokeFanSpeed(AcerWmiProtocol.GpuFanDeviceA, speed);
                         var gpuB = InvokeFanSpeed(AcerWmiProtocol.GpuFanDeviceB, speed);
-                        return behavior && cpu && gpuA && gpuB;
+                        return cpu && gpuA && gpuB;
                 }
             });
         }).ConfigureAwait(false);
@@ -115,7 +116,7 @@ internal sealed class AcerFanTelemetryService
         }
         catch (OperationCanceledException)
         {
-            return true;
+            return false;
         }
     }
 
@@ -134,11 +135,12 @@ internal sealed class AcerFanTelemetryService
         {
             return _transport.ExecuteLocked(() =>
             {
-                var behavior = InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorCustom);
+                if (!InvokeFanBehaviorLocked(AcerWmiProtocol.FanBehaviorCustom))
+                    return false;
                 var cpu = InvokeFanSpeed(AcerWmiProtocol.CpuFanDevice, cpuSpeed);
                 var gpuA = InvokeFanSpeed(AcerWmiProtocol.GpuFanDeviceA, gpuSpeed);
                 var gpuB = InvokeFanSpeed(AcerWmiProtocol.GpuFanDeviceB, gpuSpeed);
-                return behavior && cpu && gpuA && gpuB;
+                return cpu && gpuA && gpuB;
             });
         }).ConfigureAwait(false);
     }
@@ -189,6 +191,7 @@ internal sealed class AcerFanTelemetryService
                 return cached;
         }
 
+        // Probe outside _readbackCacheGate so _transport._gate is never nested under it.
         if (!_transport.TryGetClassMethods(AcerWmiProtocol.GamingClass, out var methods))
             return false;
 

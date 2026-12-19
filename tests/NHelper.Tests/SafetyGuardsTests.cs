@@ -309,4 +309,178 @@ public class SafetyGuardsTests
         Assert.False(restoreOk);
         Assert.False(string.IsNullOrWhiteSpace(restoreError));
     }
+
+    [Fact]
+    public void BootLogo_ReplaceLogoFileWithRollback_SwapsFormatsAndCleansBackups()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"nhelper-bootlogo-swap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var oldJpg = Path.Combine(dir, BootLogo.JpegName);
+            var staleBak = Path.Combine(dir, BootLogo.JpegName + ".bak");
+            var staleTemp = Path.Combine(dir, "AcerLogo.stale.new");
+            File.WriteAllBytes(oldJpg, new byte[] { 1, 2, 3, 4 });
+            File.WriteAllBytes(staleBak, new byte[] { 9 });
+            File.WriteAllBytes(staleTemp, new byte[] { 8 });
+
+            var newGifBytes = new byte[] { 0x47, 0x49, 0x46, 0x38, 0x39, 0x61 };
+            var ok = BootLogo.ReplaceLogoFileWithRollback(
+                dir,
+                BootLogo.GifName,
+                newGifBytes,
+                onAfterVerified: () => true,
+                out var error);
+
+            Assert.True(ok, error);
+            Assert.Equal(string.Empty, error);
+            Assert.False(File.Exists(oldJpg));
+            Assert.False(File.Exists(staleBak));
+            Assert.False(File.Exists(staleTemp));
+            Assert.False(File.Exists(Path.Combine(dir, BootLogo.GifName + ".bak")));
+            Assert.Equal(newGifBytes, File.ReadAllBytes(Path.Combine(dir, BootLogo.GifName)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void BootLogo_ReplaceLogoFileWithRollback_RollsBackOnReadbackOrSwitchFailure()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"nhelper-bootlogo-rb-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var origJpg = Path.Combine(dir, BootLogo.JpegName);
+            var origBytes = new byte[] { 0xFF, 0xD8, 0xAA, 0xBB };
+            File.WriteAllBytes(origJpg, origBytes);
+
+            // 1. Simulated WMI switch failure when switching .jpg -> .gif
+            var gifBytes = new byte[] { 0x47, 0x49, 0x46, 0x38 };
+            var switchFailOk = BootLogo.ReplaceLogoFileWithRollback(
+                dir,
+                BootLogo.GifName,
+                gifBytes,
+                onAfterVerified: () => false,
+                out var switchErr);
+
+            Assert.False(switchFailOk);
+            Assert.False(string.IsNullOrWhiteSpace(switchErr));
+            Assert.Equal(origBytes, File.ReadAllBytes(origJpg));
+            Assert.False(File.Exists(Path.Combine(dir, BootLogo.GifName)));
+            Assert.False(File.Exists(origJpg + ".bak"));
+            Assert.Empty(Directory.GetFiles(dir, "AcerLogo.*.new"));
+
+            // 2. Simulated readback verification failure
+            var readbackFailOk = BootLogo.ReplaceLogoFileWithRollback(
+                dir,
+                BootLogo.GifName,
+                gifBytes,
+                onAfterVerified: () => true,
+                out var readbackErr,
+                readBack: _ => new byte[] { 0x00, 0x00 });
+
+            Assert.False(readbackFailOk);
+            Assert.False(string.IsNullOrWhiteSpace(readbackErr));
+            Assert.Equal(origBytes, File.ReadAllBytes(origJpg));
+            Assert.False(File.Exists(Path.Combine(dir, BootLogo.GifName)));
+            Assert.False(File.Exists(origJpg + ".bak"));
+            Assert.Empty(Directory.GetFiles(dir, "AcerLogo.*.new"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(0UL, true)]
+    [InlineData(0x0100UL, true)]
+    [InlineData(8UL, true)]
+    [InlineData(0x0108UL, true)]
+    [InlineData(1UL, false)]
+    [InlineData(0xE1UL, false)]
+    [InlineData(null, false)]
+    public void BootLogo_IsSwitchWriteAccepted_AcceptsStatus0AndAnv16Status8Only(ulong? raw, bool expected)
+    {
+        Assert.Equal(expected, BootLogo.IsSwitchWriteAccepted(raw));
+    }
+
+    [Fact]
+    public void BootLogo_RestoreCore_PreservesKbBootLogoSwitchWhenWriteSwitchFailsAndCleansOrphans()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"nhelper-bootlogo-restore-{Guid.NewGuid():N}");
+        var folder = Path.Combine(root, "EFI", "OEM");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(folder, BootLogo.JpegName), new byte[] { 1, 2 });
+            File.WriteAllBytes(Path.Combine(folder, BootLogo.JpegName + ".bak"), new byte[] { 3, 4 });
+            File.WriteAllBytes(Path.Combine(folder, "AcerLogo.orphan.new"), new byte[] { 5, 6 });
+
+            var saved = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["KbBootLogoSwitch"] = 0
+            };
+
+            var failOk = BootLogo.RestoreCore(
+                out var failError,
+                userInitiated: true,
+                findPartition: () => root,
+                readPrevSwitch: () => (int)saved["KbBootLogoSwitch"],
+                writeSwitch: _ => false,
+                saveSetting: (k, v) => saved[k] = v);
+
+            Assert.False(failOk);
+            Assert.False(string.IsNullOrWhiteSpace(failError));
+            Assert.Equal(0, saved["KbBootLogoSwitch"]);
+            Assert.False(saved.ContainsKey("KbBootLogo"));
+            Assert.Empty(Directory.GetFiles(folder));
+
+            var ok = BootLogo.RestoreCore(
+                out var okError,
+                userInitiated: true,
+                findPartition: () => root,
+                readPrevSwitch: () => (int)saved["KbBootLogoSwitch"],
+                writeSwitch: v => v == 0,
+                saveSetting: (k, v) => saved[k] = v);
+
+            Assert.True(ok, okError);
+            Assert.Equal(-1, saved["KbBootLogoSwitch"]);
+            Assert.Equal(0, saved["KbBootLogo"]);
+            Assert.Equal(string.Empty, saved["KbBootLogoFile"]);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void BootLogo_ReadFromDirectory_FallsBackToGifWhenJpegIsUnreadable()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), $"nhelper-bootlogo-read-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var jpgPath = Path.Combine(folder, BootLogo.JpegName);
+            var gifPath = Path.Combine(folder, BootLogo.GifName);
+            var gifBytes = new byte[] { 0x47, 0x49, 0x46, 0x38, 0x39, 0x61 };
+            File.WriteAllBytes(jpgPath, new byte[] { 0xFF, 0xD8 });
+            File.WriteAllBytes(gifPath, gifBytes);
+
+            using var lockStream = new FileStream(jpgPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var read = BootLogo.ReadFromDirectory(folder);
+
+            Assert.NotNull(read);
+            Assert.Equal(BootLogo.GifName, read!.Value.Name);
+            Assert.Equal(gifBytes, read.Value.Data);
+        }
+        finally
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
 }

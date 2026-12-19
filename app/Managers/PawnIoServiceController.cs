@@ -101,13 +101,36 @@ public static class PawnIoServiceController
         }
     });
 
-    public static Task<PawnIoToggleResult> ResumeDriverAsync() => Task.Run(async () =>
+    internal readonly record struct ResumeDriverDependencies(
+        Func<uint?> QueryRawServiceState,
+        Func<(bool Ok, int Error)> StartService,
+        Func<Task> DelayAfterStartAsync,
+        Action ResetSmuCache,
+        Func<bool> VerifyCurrentCpuForResume,
+        Action<bool> SetAntiCheatPaused,
+        Action CloseAllChannels,
+        Action RaiseStateChanged,
+        Func<PawnIoDriverState> GetState);
+
+    public static Task<PawnIoToggleResult> ResumeDriverAsync() =>
+        ResumeDriverCoreAsync(new ResumeDriverDependencies(
+            QueryRawServiceState: QueryRawServiceState,
+            StartService: () => StartService(TimeSpan.FromSeconds(5)),
+            DelayAfterStartAsync: () => Task.Delay(150),
+            ResetSmuCache: AmdRyzenSmuManager.ResetVerificationCache,
+            VerifyCurrentCpuForResume: PawnIo.VerifyCurrentCpuForResume,
+            SetAntiCheatPaused: PawnIo.SetAntiCheatPaused,
+            CloseAllChannels: PawnIo.CloseAllChannels,
+            RaiseStateChanged: AppEvents.RaisePawnIoStateChanged,
+            GetState: GetState));
+
+    internal static Task<PawnIoToggleResult> ResumeDriverCoreAsync(ResumeDriverDependencies deps) => Task.Run(async () =>
     {
         try
         {
             Logger.Info("PawnIO: resuming PawnIO driver.");
 
-            var raw = QueryRawServiceState();
+            var raw = deps.QueryRawServiceState();
             if (raw is null)
             {
                 return new PawnIoToggleResult(false, PawnIoDriverState.NotInstalled,
@@ -116,31 +139,47 @@ public static class PawnIoServiceController
 
             if (raw != ServiceRunning)
             {
-                var (started, error) = StartService(TimeSpan.FromSeconds(5));
+                var (started, error) = deps.StartService();
                 if (!started)
                 {
                     Logger.Warn($"PawnIO: could not start driver (Win32 error {error}).");
-                    return new PawnIoToggleResult(false, GetState(),
+                    return new PawnIoToggleResult(false, deps.GetState(),
                         $"Failed to start PawnIO driver (error {error}).");
                 }
             }
 
-            PawnIo.SetAntiCheatPaused(false);
-            AppEvents.RaisePawnIoStateChanged();
-            await Task.Delay(150).ConfigureAwait(false);
+            await deps.DelayAfterStartAsync().ConfigureAwait(false);
+            deps.ResetSmuCache();
 
-            var live = PawnIo.AnswersCurrentCpu;
-            var actualState = GetState();
+            var live = deps.VerifyCurrentCpuForResume();
+            var postProbeRaw = deps.QueryRawServiceState();
+            var serviceRunning = postProbeRaw == ServiceRunning;
+
+            if (!serviceRunning || !live)
+            {
+                deps.CloseAllChannels();
+                var failedState = deps.GetState();
+                Logger.Warn($"PawnIO: driver resume probe failed (serviceRunning={serviceRunning}, answers={live}, state={failedState}); keeping Anti-Cheat Mode paused.");
+                return new PawnIoToggleResult(false, failedState,
+                    serviceRunning
+                        ? "PawnIO service is running, but the driver did not respond to CPU probe."
+                        : $"PawnIO service did not stay running (state: {failedState}).");
+            }
+
+            deps.SetAntiCheatPaused(false);
+            deps.RaiseStateChanged();
+
+            var actualState = deps.GetState();
             Logger.Info($"PawnIO: driver resume completed (state={actualState}, answers={live}).");
             return new PawnIoToggleResult(actualState == PawnIoDriverState.Running, actualState,
                 actualState == PawnIoDriverState.Running
-                    ? (live ? "PawnIO active (direct Ryzen SMU telemetry enabled)." : "PawnIO service running.")
+                    ? "PawnIO active (direct Ryzen SMU telemetry enabled)."
                     : $"PawnIO service did not stay running (state: {actualState}).");
         }
         catch (Exception ex)
         {
             Logger.Warn("PawnIO: ResumeDriverAsync failed.", ex);
-            return new PawnIoToggleResult(false, GetState(), ex.Message);
+            return new PawnIoToggleResult(false, deps.GetState(), ex.Message);
         }
     });
 

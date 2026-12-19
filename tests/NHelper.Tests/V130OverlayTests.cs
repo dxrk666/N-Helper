@@ -53,7 +53,8 @@ public class V130OverlayTests
         int? igpuLoadPct = 14,
         int cpuFanRpm = 3200,
         int gpuFanRpm = 3400,
-        int? cpuLoadPct = 42) =>
+        int? cpuLoadPct = 42,
+        int? dgpuClockMhz = null) =>
         new(
             CpuTempC: cpuTempC,
             CpuWatts: cpuWatts,
@@ -67,7 +68,8 @@ public class V130OverlayTests
             IgpuLoadPct: igpuLoadPct,
             CpuFanRpm: cpuFanRpm,
             GpuFanRpm: gpuFanRpm,
-            CpuLoadPct: cpuLoadPct);
+            CpuLoadPct: cpuLoadPct,
+            DgpuClockMhz: dgpuClockMhz);
 
     private static bool ContainsColorNear(
         Bitmap bmp,
@@ -765,24 +767,44 @@ public class V130OverlayTests
             IgpuName: "AMD Radeon 780M Graphics",
             IgpuLoadPct: 14,
             CpuFanRpm: 3200,
-            GpuFanRpm: 3400);
+            GpuFanRpm: 3400,
+            DgpuClockMhz: 1845);
 
         // 1. Defaults (anti-cheat off): GPU | CPU | FAN order
         var fullLine = TelemetryOverlayForm.FormatTelemetryLine(
             awakeInput, TelemetryOverlayForm.OverlaySettings.Default, isAntiCheatPaused: false);
-        Assert.Equal("GPU 61°C · 75W · 88%   |   CPU 68°C · 35W · 4.2GHz   |   FAN 3200/3400", fullLine);
+        Assert.Equal("GPU 61°C · 75W · 1845MHz · 88%   |   CPU 68°C · 35W · 4.2GHz   |   FAN 3200/3400", fullLine);
 
         // 2. Anti-cheat paused suppresses PawnIO CPU watts while keeping temp, clock, and NVML GPU
         var acLine = TelemetryOverlayForm.FormatTelemetryLine(
             awakeInput, TelemetryOverlayForm.OverlaySettings.Default, isAntiCheatPaused: true);
-        Assert.Equal("GPU 61°C · 75W · 88%   |   CPU 68°C · 4.2GHz   |   FAN 3200/3400", acLine);
+        Assert.Equal("GPU 61°C · 75W · 1845MHz · 88%   |   CPU 68°C · 4.2GHz   |   FAN 3200/3400", acLine);
 
-        // 3. ShowPowerClock = false strips W & GHz from both GPU and CPU
+        // 3. ShowPowerClock = false strips W, MHz & GHz from both GPU and CPU
         var noPowerClock = TelemetryOverlayForm.FormatTelemetryLine(
             awakeInput,
             TelemetryOverlayForm.OverlaySettings.Default with { ShowPowerClock = false },
             isAntiCheatPaused: false);
         Assert.Equal("GPU 61°C · 88%   |   CPU 68°C   |   FAN 3200/3400", noPowerClock);
+
+        // 3b. Non-positive or null DgpuClockMhz hides clock without dangling separators
+        foreach (int? invalidClock in new int?[] { 0, -100, null })
+        {
+            var noClockLine = TelemetryOverlayForm.FormatTelemetryLine(
+                awakeInput with { DgpuClockMhz = invalidClock },
+                TelemetryOverlayForm.OverlaySettings.Default,
+                isAntiCheatPaused: false);
+            Assert.Equal("GPU 61°C · 75W · 88%   |   CPU 68°C · 35W · 4.2GHz   |   FAN 3200/3400", noClockLine);
+            Assert.DoesNotContain(" ·  · ", noClockLine);
+        }
+
+        // 3c. DgpuSleepingD3 = true hides DgpuClockMhz even if a stale clock value is present
+        Assert.Equal(
+            "Radeon 780M 14% · dGPU D3   |   CPU 68°C · 35W · 4.2GHz   |   FAN 3200/3400",
+            TelemetryOverlayForm.FormatTelemetryLine(
+                awakeInput with { DgpuSleepingD3 = true, DgpuWatts = null, DgpuLoadPct = null, DgpuClockMhz = 1845 },
+                TelemetryOverlayForm.OverlaySettings.Default,
+                isAntiCheatPaused: false));
 
         // 4. Awake dGPU with ShowGpu=false, ShowIgpu=true displays iGPU load before CPU
         var igpuFallbackWhenGpuHidden = TelemetryOverlayForm.FormatTelemetryLine(
@@ -887,15 +909,15 @@ public class V130OverlayTests
         float[] cpuHist = { 32f, 38f, 44f, 41f };
         float[] gpuHist = { 70f, 82f, 95f, 99f };
 
-        // 1. Fixed width stability: 99W / 950 RPM vs 100W / 1050 RPM produce IDENTICAL bitmap Width in BOTH Compact and Card
+        // 1. Fixed width stability: 99W / 950 RPM / 950MHz vs 100W / 1050 RPM / 2550MHz produce IDENTICAL bitmap Width in BOTH Compact and Card
         var sampleLowDigits = CreateAwakeSample(
             cpuTempC: 68, cpuWatts: 99, cpuClockMhz: 4200,
             dgpuTempC: 61, dgpuWatts: 99, dgpuLoadPct: 9,
-            cpuFanRpm: 950, gpuFanRpm: 950, cpuLoadPct: 9);
+            cpuFanRpm: 950, gpuFanRpm: 950, cpuLoadPct: 9, dgpuClockMhz: 950);
         var sampleHighDigits = CreateAwakeSample(
             cpuTempC: 99, cpuWatts: 100, cpuClockMhz: 5200,
             dgpuTempC: 99, dgpuWatts: 100, dgpuLoadPct: 100,
-            cpuFanRpm: 1050, gpuFanRpm: 1050, cpuLoadPct: 100);
+            cpuFanRpm: 1050, gpuFanRpm: 1050, cpuLoadPct: 100, dgpuClockMhz: 2550);
 
         foreach (var style in new[] { OverlayStyle.Compact, OverlayStyle.Card })
         {
@@ -1004,6 +1026,65 @@ public class V130OverlayTests
                 CountPixelsWithMinAlpha(bmp, minAlpha: 180) > 20,
                 $"Frameless {style} (0% opacity) must still render opaque text/shadow pixels.");
         }
+    }
+
+    [Fact]
+    public void RenderPreviewBitmap_CardStyle_DisplaysAndHidesDgpuClockCorrectly()
+    {
+        float[] cpuHist = { 32f, 38f, 44f, 41f };
+        float[] gpuHist = { 70f, 82f, 95f, 99f };
+        var cardSettings = TelemetryOverlayForm.OverlaySettings.Default with
+        {
+            Style = OverlayStyle.Card,
+            ShowGraph = true,
+            ShowPowerClock = true,
+            ShowLoadBars = true
+        };
+
+        var withClock = CreateAwakeSample(dgpuClockMhz: 2430);
+        var withNullClock = withClock with { DgpuClockMhz = null };
+        var withZeroClock = withClock with { DgpuClockMhz = 0 };
+        var withNegClock = withClock with { DgpuClockMhz = -100 };
+        var d3WithStaleClock = withClock with
+        {
+            DgpuSleepingD3 = true,
+            DgpuTempC = 0,
+            DgpuWatts = null,
+            DgpuLoadPct = null,
+            GpuFanRpm = 0,
+            DgpuClockMhz = 2430
+        };
+
+        using var bmpWithClock = TelemetryOverlayForm.RenderPreviewBitmap(cardSettings, withClock, cpuHist, gpuHist);
+        using var bmpNullClock = TelemetryOverlayForm.RenderPreviewBitmap(cardSettings, withNullClock, cpuHist, gpuHist);
+        using var bmpZeroClock = TelemetryOverlayForm.RenderPreviewBitmap(cardSettings, withZeroClock, cpuHist, gpuHist);
+        using var bmpNegClock = TelemetryOverlayForm.RenderPreviewBitmap(cardSettings, withNegClock, cpuHist, gpuHist);
+        using var bmpNoPowerClock = TelemetryOverlayForm.RenderPreviewBitmap(
+            cardSettings with { ShowPowerClock = false }, withClock, cpuHist, gpuHist);
+        using var bmpD3StaleClock = TelemetryOverlayForm.RenderPreviewBitmap(
+            cardSettings, d3WithStaleClock, cpuHist, ReadOnlySpan<float>.Empty);
+        using var bmpD3NullClock = TelemetryOverlayForm.RenderPreviewBitmap(
+            cardSettings, d3WithStaleClock with { DgpuClockMhz = null }, cpuHist, ReadOnlySpan<float>.Empty);
+        using var bmpAcAwake = TelemetryOverlayForm.RenderPreviewBitmap(
+            cardSettings, withClock, cpuHist, gpuHist, isAntiCheatPaused: true);
+        using var bmpAcD3 = TelemetryOverlayForm.RenderPreviewBitmap(
+            cardSettings, d3WithStaleClock, cpuHist, ReadOnlySpan<float>.Empty, isAntiCheatPaused: true);
+
+        Assert.True(
+            bmpWithClock.Width > bmpNullClock.Width,
+            $"Card with DgpuClockMhz=2430 ({bmpWithClock.Width}) should be wider than DgpuClockMhz=null ({bmpNullClock.Width}).");
+        Assert.Equal(bmpNullClock.Width, bmpZeroClock.Width);
+        Assert.Equal(bmpNullClock.Width, bmpNegClock.Width);
+        Assert.True(
+            bmpWithClock.Width > bmpNoPowerClock.Width,
+            $"Card with ShowPowerClock=true ({bmpWithClock.Width}) should be wider than ShowPowerClock=false ({bmpNoPowerClock.Width}).");
+        Assert.True(
+            bmpWithClock.Width > bmpD3StaleClock.Width,
+            $"Card awake with clock ({bmpWithClock.Width}) should be wider than D3 ({bmpD3StaleClock.Width}).");
+        Assert.Equal(bmpD3NullClock.Width, bmpD3StaleClock.Width);
+        Assert.True(
+            bmpAcD3.Width < bmpAcAwake.Width,
+            $"Expected AC+D3 width ({bmpAcD3.Width}) < AC+awake width ({bmpAcAwake.Width}).");
     }
 
     [Fact]
@@ -1611,7 +1692,25 @@ public class V130OverlayTests
         {
             File.WriteAllText(tempPath, backupJson);
             var importRes = SettingsBackupManager.ImportFromFile(tempPath);
-            Assert.True(importRes.Ok);
+            if (registryWritable)
+            {
+                Assert.True(importRes.Ok);
+            }
+            else
+            {
+                Assert.False(importRes.Ok);
+                Assert.Equal(0, refreshEvents);
+                Assert.Empty(toggleEvents);
+
+                var store = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                var memRes = SettingsBackupManager.ImportFromFile(
+                    tempPath,
+                    () => new Dictionary<string, object?>(store, StringComparer.OrdinalIgnoreCase),
+                    (k, v) => { store[k] = v; return true; },
+                    k => store.Remove(k),
+                    AppEvents.RaiseSettingsImported);
+                Assert.True(memRes.Ok);
+            }
         }
         finally
         {

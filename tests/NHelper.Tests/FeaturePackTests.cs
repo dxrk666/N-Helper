@@ -1,6 +1,8 @@
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Windows.Forms;
 using NHelper.Enums;
 using NHelper.Helpers;
@@ -87,13 +89,13 @@ public class FeaturePackTests
         {
             // Swedish/Finnish cultures use Unicode minus (U+2212) rather than ASCII '-'.
             CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("fi-FI");
-            var input = new Dictionary<string, object?> { ["AmdCoOffset"] = -20, ["GpuCore_Turbo"] = -150 };
+            var input = new Dictionary<string, object?> { ["GpuMemory_Turbo"] = -20, ["GpuCore_Turbo"] = -150 };
             var json = SettingsBackupManager.SerializeBackup(input);
             Assert.Contains("\"-20\"", json);
             Assert.Contains("\"-150\"", json);
 
             var restored = SettingsBackupManager.DeserializeBackup(json);
-            Assert.Equal(-20, restored["AmdCoOffset"]);
+            Assert.Equal(-20, restored["GpuMemory_Turbo"]);
             Assert.Equal(-150, restored["GpuCore_Turbo"]);
         }
         finally
@@ -143,9 +145,26 @@ public class FeaturePackTests
         var input = new Dictionary<string, object?>
         {
             ["UiLanguage"] = "ru",
+            ["AutoAntiCheatEnabled"] = 1,
+            ["CpuCurve_Balanced"] = "40:25,60:50,80:90",
+            ["GpuCore_Turbo"] = 120,
+            ["TelemetryOverlayEnabled"] = 1,
+            ["BiosAccessEnabled"] = 1,
+            ["BiosDangerousEnabled"] = 1,
+            ["ManageGpuClocks"] = 1,
             ["ManageAmdSmu"] = 1,
             ["AmdCoOffset"] = -15,
-            ["AutoAntiCheatEnabled"] = 1,
+            ["AutoAntiCheatProcesses"] = "custom.exe",
+            ["KbBootLogo"] = 1,
+            ["KbBootLogoFile"] = "AcerLogo.jpg",
+            ["KbBootLogoSwitch"] = 0,
+            ["CpuPowerCapConfigured"] = 1,
+            ["CpuPowerCapWatts"] = 35,
+            ["CpuPowerCapBurstWatts"] = 45,
+            ["CpuPowerCapCeiling"] = 55,
+            ["CpuPowerCapBurstCeiling"] = 65,
+            ["CpuPowerCap_Turbo"] = "35,45",
+            ["CpuPowerCapMax_Balanced_AC"] = "45,65",
             ["CrashGuard_ActiveDirty"] = 3,
             ["CrashGuard_Dirty_GpuOc"] = 1,
             ["CrashGuard_BootUtc"] = "2026-12-12T06:00:00Z",
@@ -162,20 +181,194 @@ public class FeaturePackTests
         var restored = SettingsBackupManager.DeserializeBackup(json);
 
         Assert.Equal("ru", restored["UiLanguage"]);
-        Assert.Equal(1, restored["ManageAmdSmu"]);
-        Assert.Equal(-15, restored["AmdCoOffset"]);
         Assert.Equal(1, restored["AutoAntiCheatEnabled"]);
+        Assert.Equal("40:25,60:50,80:90", restored["CpuCurve_Balanced"]);
+        Assert.Equal(120, restored["GpuCore_Turbo"]);
+        Assert.Equal(1, restored["TelemetryOverlayEnabled"]);
 
-        Assert.False(restored.ContainsKey("CrashGuard_ActiveDirty"));
-        Assert.False(restored.ContainsKey("CrashGuard_Dirty_GpuOc"));
-        Assert.False(restored.ContainsKey("CrashGuard_BootUtc"));
-        Assert.False(restored.ContainsKey("SceneRequest"));
-        Assert.False(restored.ContainsKey("ActiveScene"));
-        Assert.False(restored.ContainsKey("PawnIoAntiCheatPaused"));
-        Assert.False(restored.ContainsKey("AutoAntiCheatPausedByAuto"));
-        Assert.False(restored.ContainsKey("CpuPowerBackup_AC"));
-        Assert.False(restored.ContainsKey("AppProfileActive"));
-        Assert.False(restored.ContainsKey("DesktopLeft"));
+        string[] excludedKeys =
+        {
+            "BiosAccessEnabled",
+            "BiosDangerousEnabled",
+            "ManageGpuClocks",
+            "ManageAmdSmu",
+            "AmdCoOffset",
+            "AutoAntiCheatProcesses",
+            "KbBootLogo",
+            "KbBootLogoFile",
+            "KbBootLogoSwitch",
+            "CpuPowerCapConfigured",
+            "CpuPowerCapWatts",
+            "CpuPowerCapBurstWatts",
+            "CpuPowerCapCeiling",
+            "CpuPowerCapBurstCeiling",
+            "CpuPowerCap_Turbo",
+            "CpuPowerCapMax_Balanced_AC",
+            "CrashGuard_ActiveDirty",
+            "CrashGuard_Dirty_GpuOc",
+            "CrashGuard_BootUtc",
+            "SceneRequest",
+            "ActiveScene",
+            "PawnIoAntiCheatPaused",
+            "AutoAntiCheatPausedByAuto",
+            "CpuPowerBackup_AC",
+            "AppProfileActive",
+            "DesktopLeft"
+        };
+
+        foreach (var key in excludedKeys)
+        {
+            Assert.True(SettingsBackupManager.IsExcludedKey(key), $"Expected '{key}' to be excluded.");
+            Assert.False(restored.ContainsKey(key), $"Expected '{key}' to be excluded from round-trip.");
+        }
+
+        // Also verify import directly rejects dangerous/opt-in/ESP/anti-cheat keys from hand-edited JSON.
+        const string craftedImportJson = """
+            {
+              "Product": "N-Helper",
+              "SchemaVersion": 1,
+              "Settings": {
+                "UiLanguage": { "Type": "string", "Value": "en" },
+                "BiosAccessEnabled": { "Type": "int", "Value": "1" },
+                "BiosDangerousEnabled": { "Type": "int", "Value": "1" },
+                "ManageGpuClocks": { "Type": "int", "Value": "1" },
+                "ManageAmdSmu": { "Type": "int", "Value": "1" },
+                "AmdCoOffset": { "Type": "int", "Value": "-20" },
+                "CpuPowerCap_Turbo": { "Type": "string", "Value": "30,45" },
+                "CpuPowerCapConfigured": { "Type": "int", "Value": "1" },
+                "KbBootLogo": { "Type": "int", "Value": "1" },
+                "KbBootLogoFile": { "Type": "string", "Value": "AcerLogo.jpg" },
+                "KbBootLogoSwitch": { "Type": "int", "Value": "0" },
+                "AutoAntiCheatProcesses": { "Type": "string", "Value": "evil.exe" }
+              }
+            }
+            """;
+
+        var imported = SettingsBackupManager.DeserializeBackup(craftedImportJson);
+        Assert.Single(imported);
+        Assert.Equal("en", imported["UiLanguage"]);
+    }
+
+    [Theory]
+    [InlineData("""{"SchemaVersion":1,"Settings":{"UiLanguage":{"Type":"string","Value":"en"}}}""")]
+    [InlineData("""{"Product":"OtherApp","SchemaVersion":1,"Settings":{"UiLanguage":{"Type":"string","Value":"en"}}}""")]
+    public void SettingsBackup_DeserializeBackup_RejectsMissingOrMismatchedProduct(string json)
+    {
+        Assert.Throws<InvalidDataException>(() => SettingsBackupManager.DeserializeBackup(json));
+    }
+
+    [Theory]
+    [InlineData("""{"Product":"N-Helper","SchemaVersion":1,"Settings":{"GpuCore_Turbo":{"Type":"int","Value":"9999999999"}}}""")]
+    [InlineData("""{"Product":"N-Helper","SchemaVersion":1,"Settings":{"GpuCore_Turbo":{"Type":"int","Value":"abc"}}}""")]
+    [InlineData("""{"Product":"N-Helper","SchemaVersion":1,"Settings":{"GpuCore_Turbo":{"Type":"bool","Value":"true"}}}""")]
+    public void SettingsBackup_DeserializeBackup_RejectsInvalidIntOrUnsupportedType(string json)
+    {
+        Assert.Throws<InvalidDataException>(() => SettingsBackupManager.DeserializeBackup(json));
+    }
+
+    [Fact]
+    public void SettingsBackup_ExportToFile_CountsOnlyNonExcludedNonNullKeys()
+    {
+        var tempPath = Path.Combine(Path.GetTempPath(), $"nhelper-export-count-{Guid.NewGuid():N}.json");
+        try
+        {
+            var fakeValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["UiLanguage"] = "en",
+                ["AutoAntiCheatEnabled"] = 1,
+                ["NullSetting"] = null,
+                ["BiosAccessEnabled"] = 1,
+                ["CpuPowerCap_Turbo"] = "35,45"
+            };
+
+            var res = SettingsBackupManager.ExportToFile(tempPath, () => fakeValues);
+            Assert.True(res.Ok);
+            Assert.Equal(2, res.Count);
+
+            var restored = SettingsBackupManager.DeserializeBackup(File.ReadAllText(tempPath));
+            Assert.Equal(2, restored.Count);
+            Assert.Equal("en", restored["UiLanguage"]);
+            Assert.Equal(1, restored["AutoAntiCheatEnabled"]);
+        }
+        finally
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
+    }
+
+    [Fact]
+    public void SettingsBackup_ImportFromFile_RollsBackAndSkipsEventsOnPartialTrySaveFailure()
+    {
+        var store = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["UiLanguage"] = "en",
+            ["AutoAntiCheatEnabled"] = 0
+        };
+
+        var backupJson = SettingsBackupManager.SerializeBackup(new Dictionary<string, object?>
+        {
+            ["AutoAntiCheatEnabled"] = 1,
+            ["NewSettingKey"] = "custom",
+            ["UiLanguage"] = "ru"
+        });
+
+        var tempPath = Path.Combine(Path.GetTempPath(), $"nhelper-import-rollback-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(tempPath, backupJson);
+            var eventsRaised = false;
+
+            var result = SettingsBackupManager.ImportFromFile(
+                tempPath,
+                readAll: () => new Dictionary<string, object?>(store, StringComparer.OrdinalIgnoreCase),
+                trySave: (key, value) =>
+                {
+                    if (string.Equals(key, "UiLanguage", StringComparison.OrdinalIgnoreCase))
+                        return false;
+
+                    store[key] = value;
+                    return true;
+                },
+                deleteKey: key => store.Remove(key),
+                raiseEvents: () => eventsRaised = true);
+
+            Assert.False(result.Ok);
+            Assert.Equal(0, result.Count);
+            Assert.False(eventsRaised);
+
+            // Prior key restored with exact int type; newly added key deleted.
+            Assert.Equal(0, Assert.IsType<int>(store["AutoAntiCheatEnabled"]));
+            Assert.Equal("en", Assert.IsType<string>(store["UiLanguage"]));
+            Assert.False(store.ContainsKey("NewSettingKey"));
+        }
+        finally
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
+    }
+
+    [Fact]
+    public void SettingsManager_GetDouble_ParsesInvariantDotDecimalUnderCommaDecimalCulture()
+    {
+        var prevCulture = CultureInfo.CurrentCulture;
+        var tempKey = $"_TestInvariantDouble_{Guid.NewGuid():N}";
+        var savedToRegistry = false;
+
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("ru-RU");
+
+            Assert.Equal(3.14, SettingsManager.ConvertFromRegistryValue("3.14", -1.0), precision: 5);
+
+            savedToRegistry = SettingsManager.TrySave(tempKey, "3.14");
+            if (savedToRegistry)
+                Assert.Equal(3.14, SettingsManager.Get(tempKey, -1.0), precision: 5);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = prevCulture;
+            if (savedToRegistry) SettingsManager.Delete(tempKey);
+        }
     }
 
     [Fact]

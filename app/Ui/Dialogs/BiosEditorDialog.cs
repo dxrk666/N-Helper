@@ -181,44 +181,47 @@ public sealed class BiosEditorDialog : NForm
 
     private async void OnApplyClick(object? sender, EventArgs e)
     {
-        int idx = _list.SelectedIndex;
-        if (idx < 0 || idx >= _settings.Count || _cmbValue.SelectedItem is not string val) return;
-
-        var s = _settings[idx];
-        if (s.Risk == BiosRisk.Dangerous)
-        {
-            var confirm = MessageBox.Show(
-                this,
-                AcerBiosManager.FormatDangerousSettingWarning(s.Name, val),
-                AcerBiosManager.GetDangerousSettingWarningTitle(),
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button2);
-            if (confirm != DialogResult.Yes) return;
-        }
-
-        _btnApply.Enabled = false;
         try
         {
-            var outcome = await AcerBiosManager.SetSettingAsync(s.Name, val, _txtPassword.Text);
-            if (IsDisposed) return;
-            _lblStatus.Text = outcome.Message;
-            _lblStatus.ForeColor = outcome.Succeeded ? NTheme.Current.Success : NTheme.Current.Warning;
-            if (outcome.Succeeded)
+            int idx = _list.SelectedIndex;
+            if (idx < 0 || idx >= _settings.Count || _cmbValue.SelectedItem is not string val) return;
+
+            var s = _settings[idx];
+            if (s.Risk == BiosRisk.Dangerous)
             {
-                _settings[idx] = s with { Current = val };
-                string tag = s.Risk == BiosRisk.Dangerous ? " [!]" : "";
-                _list.Items[idx] = $"{s.Name}{tag}  =  {val}";
+                var confirm = MessageBox.Show(
+                    this,
+                    AcerBiosManager.FormatDangerousSettingWarning(s.Name, val),
+                    AcerBiosManager.GetDangerousSettingWarningTitle(),
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (confirm != DialogResult.Yes) return;
+            }
+
+            _btnApply.Enabled = false;
+            try
+            {
+                var outcome = await AcerBiosManager.SetSettingAsync(s.Name, val, _txtPassword.Text);
+                if (IsDisposed) return;
+                _lblStatus.Text = outcome.Message;
+                _lblStatus.ForeColor = outcome.Succeeded ? NTheme.Current.Success : NTheme.Current.Warning;
+                if (outcome.Succeeded)
+                {
+                    _settings[idx] = s with { Current = val };
+                    string tag = s.Risk == BiosRisk.Dangerous ? " [!]" : "";
+                    _list.Items[idx] = $"{s.Name}{tag}  =  {val}";
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                    _btnApply.Enabled = true;
             }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: BiosEditorDialog OnApplyClick failed.", ex);
-        }
-        finally
-        {
-            if (!IsDisposed)
-                _btnApply.Enabled = true;
         }
     }
 

@@ -65,6 +65,20 @@ public static class FanCurveHelper
         return FanSafety.Clamp(sorted[^1].SpeedPct);
     }
 
+    /// <summary>
+    /// Applies the non-disableable hardware thermal floor (<see cref="FanSafety.ApplyThermalFloor"/>)
+    /// to a target fan percentage at the given temperature.
+    /// </summary>
+    public static int ApplyThermalFloor(int targetPercent, int tempC) =>
+        FanSafety.ApplyThermalFloor(targetPercent, tempC);
+
+    /// <summary>
+    /// Evaluates <see cref="InterpolateSpeed"/> and clamps the result up to the hardware thermal
+    /// floor for temperatures at or above 95 °C / 98 °C.
+    /// </summary>
+    public static int InterpolateSpeedWithThermalFloor(IReadOnlyList<FanPoint>? curve, int currentTemp) =>
+        FanSafety.ApplyThermalFloor(InterpolateSpeed(curve, currentTemp), currentTemp);
+
     public static string SerializeCurve(IEnumerable<FanPoint> points)
     {
         return string.Join(";", points

@@ -8,6 +8,7 @@ using NvAPIWrapper.Native.GPU.Structures;
 using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
+using NHelper.Localization;
 
 namespace NHelper.Managers;
 
@@ -30,12 +31,16 @@ internal static class GpuThermalTarget
 
     public readonly record struct Result(bool Ok, string Message);
 
-    /// <summary>
-    /// Whether the user has opted in to GPU writes at all. The same switch that governs clock offsets
-    /// governs this: one "Manage GPU tuning" gate rather than two, so a machine cannot end up with
-    /// offsets allowed and thermal writes not, or the reverse.
-    /// </summary>
-    public static bool Managing => SettingsManager.Get("ManageGpuClocks", 0) == 1;
+    private static volatile bool _hasOwnedTarget;
+
+    internal static bool HasOwnedTarget
+    {
+        get => _hasOwnedTarget;
+        set => _hasOwnedTarget = value;
+    }
+
+    internal static bool ShouldReassert(int savedCelsius, bool hasOwnedTarget) =>
+        savedCelsius > 0 || hasOwnedTarget;
 
     /// <summary>The target chosen for a profile, or zero when that profile follows the driver default.</summary>
     public static int SavedFor(PowerProfile profile) =>
@@ -92,14 +97,22 @@ internal static class GpuThermalTarget
         lock (NvidiaGpuManager.NvHardwareGate)
         {
             if (GpuPowerState.IsAsleep)
-                return new Result(false, "The dGPU is asleep (D3); wake it before changing the thermal target.");
+                return new Result(false, Loc.Get("NH_GpuThermalSleeping"));
 
             if (Read() is not { } limits)
-                return new Result(false, "This GPU does not expose a thermal policy.");
+                return new Result(false, Loc.Get("NH_GpuThermalUnsupported"));
 
             var target = celsius is { } chosen
                 ? Math.Clamp(chosen, limits.Min, limits.Default)
                 : limits.Default;
+
+            if (limits.Current == target)
+            {
+                _hasOwnedTarget = target != limits.Default;
+                return new Result(true, target == limits.Default
+                    ? Loc.Format("NH_GpuThermalDefaultOk", limits.Default)
+                    : Loc.Format("NH_GpuThermalSetOk", target));
+            }
 
             try
             {
@@ -108,20 +121,21 @@ internal static class GpuThermalTarget
             catch (Exception ex)
             {
                 Logger.Warn($"GPU thermal: the write failed: {ex.Message}");
-                return new Result(false, "The driver refused the change (administrator rights are required).");
+                return new Result(false, Loc.Get("NH_GpuThermalRefused"));
             }
 
             if (Read() is not { } after || after.Current != target)
             {
                 try { Write(limits.Current); } catch { }
-                return new Result(false, "The target did not stick; the previous value is back.");
+                return new Result(false, Loc.Get("NH_GpuThermalNotSticky"));
             }
 
-            Logger.Info($"GPU thermal: target {target} C (range {limits.Min}-{limits.Default} C).");
+            _hasOwnedTarget = after.Current != limits.Default;
+            Logger.Info($"GPU thermal: target {after.Current} C (range {limits.Min}-{limits.Default} C).");
 
-            return new Result(true, target == limits.Default
-                ? $"Following the driver default ({limits.Default} C)."
-                : $"Target set to {target} C.");
+            return new Result(true, after.Current == limits.Default
+                ? Loc.Format("NH_GpuThermalDefaultOk", limits.Default)
+                : Loc.Format("NH_GpuThermalSetOk", after.Current));
         }
     }
 
@@ -130,15 +144,19 @@ internal static class GpuThermalTarget
     /// </summary>
     public static void Reassert(PowerProfile profile)
     {
-        if (!Managing) return;
+        var saved = SavedFor(profile);
+        if (!ShouldReassert(saved, _hasOwnedTarget)) return;
 
         lock (NvidiaGpuManager.NvHardwareGate)
         {
-            var saved = SavedFor(profile);
             if (Read() is not { } limits) return;
 
             var target = saved == 0 ? limits.Default : Math.Clamp(saved, limits.Min, limits.Default);
-            if (limits.Current == target) return;
+            if (limits.Current == target)
+            {
+                _hasOwnedTarget = target != limits.Default;
+                return;
+            }
 
             Apply(saved == 0 ? null : target);
         }

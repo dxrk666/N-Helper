@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -26,6 +27,7 @@ internal static class BootLogo
     private const long SpaceMargin = 1024 * 1024;
     private const long MaxBytes = 8 * 1024 * 1024;
 
+    private static readonly object LogoLock = new();
     private static readonly Lazy<bool> Probe = new(ReadSupport);
 
     /// <summary>SMBIOS record 0x0D, or the BIOS switch answering 0/1.</summary>
@@ -35,10 +37,14 @@ internal static class BootLogo
     public static (string Name, byte[]? Data)? Read()
     {
         if (FindPartition() is not { } root) return null;
+        return ReadFromDirectory(Path.Combine(root, "EFI", "OEM"));
+    }
 
+    internal static (string Name, byte[]? Data)? ReadFromDirectory(string folder)
+    {
         foreach (var name in new[] { JpegName, GifName })
         {
-            var path = Path.Combine(root, "EFI", "OEM", name);
+            var path = Path.Combine(folder, name);
             try
             {
                 if (!File.Exists(path)) continue;
@@ -52,7 +58,7 @@ internal static class BootLogo
                 // Dashboard opened without elevation, or the volume is locked: no preview is a
                 // better outcome than a crash, and nothing here is required for the other cards.
                 Logger.Warn($"Boot logo: could not read {name}.", ex);
-                return null;
+                continue;
             }
         }
 
@@ -99,24 +105,73 @@ internal static class BootLogo
             return false;
         }
 
-        if (FindPartition() is not { } root)
+        lock (LogoLock)
         {
-            error = "No EFI system partition was found, so the firmware has nowhere to read it from.";
-            return false;
-        }
+            if (FindPartition() is not { } root)
+            {
+                error = "No EFI system partition was found, so the firmware has nowhere to read it from.";
+                return false;
+            }
 
-        var folder = Path.Combine(root, "EFI", "OEM");
-        if (FreeSpace(root) is { } free && free < data.Length + SpaceMargin)
-        {
-            error = "The EFI system partition does not have enough free space.";
-            return false;
-        }
+            var folder = Path.Combine(root, "EFI", "OEM");
+            if (FreeSpace(root) is { } free && free < data.Length + SpaceMargin)
+            {
+                error = "The EFI system partition does not have enough free space.";
+                return false;
+            }
 
-        var temp = Path.Combine(folder, "AcerLogo.new");
+            int? previous = null;
+            var switchFailed = false;
+            if (!ReplaceLogoFileWithRollback(
+                    folder,
+                    name,
+                    data,
+                    () =>
+                    {
+                        previous = ReadSwitch();
+                        if (previous is not null && !WriteSwitch(1))
+                        {
+                            switchFailed = true;
+                            return false;
+                        }
+
+                        return true;
+                    },
+                    out error))
+            {
+                if (switchFailed)
+                    error = "The firmware refused to switch the boot logo on; the previous boot logo was restored.";
+                return false;
+            }
+
+            SettingsManager.Save("KbBootLogoFile", name);
+            if (SettingsManager.Get("KbBootLogoSwitch", -1) < 0)
+                SettingsManager.Save("KbBootLogoSwitch", previous ?? -1);
+            SettingsManager.Save("KbBootLogo", 1);
+
+            Logger.Info($"Boot logo: {name} written ({data.Length} bytes); switch was {previous?.ToString() ?? "absent"}.");
+            return true;
+        }
+    }
+
+    internal static bool ReplaceLogoFileWithRollback(
+        string folder,
+        string targetName,
+        byte[] data,
+        Func<bool> onAfterVerified,
+        out string error,
+        Func<string, byte[]>? readBack = null)
+    {
+        error = string.Empty;
+        var temp = Path.Combine(folder, $"AcerLogo.{Path.GetRandomFileName()}.new");
+        var target = Path.Combine(folder, targetName);
+        var movedBackups = new List<(string OriginalPath, string BackupPath)>();
+        var targetCreated = false;
+
         try
         {
             Directory.CreateDirectory(folder);
-            if (File.Exists(temp)) File.Delete(temp);
+            CleanupStaleArtifacts(folder);
 
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write,
                        FileShare.None, 81920, FileOptions.WriteThrough))
@@ -125,49 +180,129 @@ internal static class BootLogo
                 stream.Flush(flushToDisk: true);
             }
 
-            // The firmware takes whichever picture it finds, so only one may exist.
-            foreach (var other in new[] { JpegName, GifName })
+            // Same-directory FAT32 rename uses zero extra clusters while preserving rollback.
+            foreach (var existingName in new[] { JpegName, GifName })
             {
-                var path = Path.Combine(folder, other);
-                if (File.Exists(path)) File.Delete(path);
+                var existingPath = Path.Combine(folder, existingName);
+                if (!File.Exists(existingPath)) continue;
+
+                var bakPath = existingPath + ".bak";
+                File.Move(existingPath, bakPath);
+                movedBackups.Add((existingPath, bakPath));
             }
 
-            var target = Path.Combine(folder, name);
             File.Move(temp, target);
+            targetCreated = true;
 
-            if (!File.ReadAllBytes(target).AsSpan().SequenceEqual(data))
+            var actual = (readBack ?? File.ReadAllBytes)(target);
+            if (!actual.AsSpan().SequenceEqual(data))
             {
                 error = "The picture read back differs from what was written; Acer's logo was left out.";
-                File.Delete(target);
+                RollbackFiles(temp, target, movedBackups);
                 return false;
             }
+
+            if (!onAfterVerified())
+            {
+                error = "The firmware refused to switch the boot logo on; the previous boot logo was restored.";
+                RollbackFiles(temp, target, movedBackups);
+                return false;
+            }
+
+            foreach (var (_, bakPath) in movedBackups)
+            {
+                try
+                {
+                    if (File.Exists(bakPath)) File.Delete(bakPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Logger.Warn($"Boot logo: could not delete backup '{Path.GetFileName(bakPath)}'.", ex);
+                }
+            }
+
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            try { if (File.Exists(temp)) File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            RollbackFiles(temp, targetCreated ? target : null, movedBackups);
             error = "The picture could not be written to the EFI system partition.";
             Logger.Warn("Boot logo: the write failed.", ex);
             return false;
         }
+    }
 
-        var previous = ReadSwitch();
-        SettingsManager.Save("KbBootLogoFile", name);
-        if (SettingsManager.Get("KbBootLogoSwitch", -1) < 0)
-            SettingsManager.Save("KbBootLogoSwitch", previous ?? -1);
-        SettingsManager.Save("KbBootLogo", 1);
+    private static void CleanupStaleArtifacts(string folder)
+    {
+        if (!Directory.Exists(folder)) return;
 
-        if (previous is not null && !WriteSwitch(1))
+        foreach (var name in new[] { JpegName + ".bak", GifName + ".bak", "AcerLogo.new" })
         {
-            error = "The picture is in place, but the firmware refused to switch it on.";
-            return false;
+            var path = Path.Combine(folder, name);
+            if (File.Exists(path)) File.Delete(path);
         }
 
-        Logger.Info($"Boot logo: {name} written ({data.Length} bytes); switch was {previous?.ToString() ?? "absent"}.");
-        return true;
+        foreach (var orphan in Directory.EnumerateFiles(folder, "AcerLogo.*.new"))
+            File.Delete(orphan);
+    }
+
+    private static void RollbackFiles(
+        string tempPath,
+        string? targetPath,
+        List<(string OriginalPath, string BackupPath)> movedBackups)
+    {
+        try
+        {
+            if (File.Exists(tempPath)) File.Delete(tempPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warn("Boot logo: rollback could not remove temp file.", ex);
+        }
+
+        if (targetPath is not null)
+        {
+            try
+            {
+                if (File.Exists(targetPath)) File.Delete(targetPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.Warn("Boot logo: rollback could not remove target file.", ex);
+            }
+        }
+
+        foreach (var (origPath, bakPath) in movedBackups)
+        {
+            try
+            {
+                if (File.Exists(bakPath) && !File.Exists(origPath))
+                    File.Move(bakPath, origPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.Warn($"Boot logo: rollback could not restore '{Path.GetFileName(origPath)}'.", ex);
+            }
+        }
     }
 
     /// <summary>Deletes the picture and puts the firmware switch back the way it was found.</summary>
-    public static bool Restore(out string error, bool userInitiated = false)
+    public static bool Restore(out string error, bool userInitiated = false) =>
+        RestoreCore(
+            out error,
+            userInitiated,
+            FindPartition,
+            () => SettingsManager.Get("KbBootLogoSwitch", -1),
+            WriteSwitch,
+            SettingsManager.Save);
+
+    internal static bool RestoreCore(
+        out string error,
+        bool userInitiated,
+        Func<string?> findPartition,
+        Func<int> readPrevSwitch,
+        Func<int, bool> writeSwitch,
+        Action<string, object> saveSetting)
     {
         error = string.Empty;
         if (!userInitiated)
@@ -175,39 +310,61 @@ internal static class BootLogo
             error = Loc.Get("NH_BootLogoUserActionRequired");
             return false;
         }
-        if (FindPartition() is not { } root)
-        {
-            error = "No EFI system partition was found.";
-            return false;
-        }
 
-        var folder = Path.Combine(root, "EFI", "OEM");
-        var removed = false;
-        try
+        lock (LogoLock)
         {
-            foreach (var name in new[] { JpegName, GifName, "AcerLogo.new" })
+            if (findPartition() is not { } root)
             {
-                var path = Path.Combine(folder, name);
-                if (!File.Exists(path)) continue;
-                File.Delete(path);
-                removed = true;
+                error = "No EFI system partition was found.";
+                return false;
             }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            error = "Acer's logo is back, but a file could not be removed.";
-            Logger.Warn("Boot logo: restore could not delete the picture.", ex);
-            return false;
-        }
 
-        var previous = SettingsManager.Get("KbBootLogoSwitch", -1);
-        if (previous >= 0) WriteSwitch(previous);
+            var folder = Path.Combine(root, "EFI", "OEM");
+            var removed = false;
+            try
+            {
+                foreach (var name in new[] { JpegName, GifName, JpegName + ".bak", GifName + ".bak", "AcerLogo.new" })
+                {
+                    var path = Path.Combine(folder, name);
+                    if (!File.Exists(path)) continue;
+                    File.Delete(path);
+                    removed = true;
+                }
 
-        SettingsManager.Save("KbBootLogo", 0);
-        SettingsManager.Save("KbBootLogoFile", string.Empty);
-        SettingsManager.Save("KbBootLogoSwitch", -1);
-        Logger.Info($"Boot logo: {(removed ? "the custom picture was removed" : "there was no custom picture")}.");
-        return true;
+                if (Directory.Exists(folder))
+                {
+                    foreach (var orphan in Directory.EnumerateFiles(folder, "AcerLogo.*.new"))
+                    {
+                        File.Delete(orphan);
+                        removed = true;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                error = "Acer's logo is back, but a file could not be removed.";
+                Logger.Warn("Boot logo: restore could not delete the picture.", ex);
+                return false;
+            }
+
+            var previous = readPrevSwitch();
+            if (previous >= 0)
+            {
+                bool switchOk = writeSwitch(previous);
+                if (!switchOk)
+                {
+                    error = "The custom picture was removed, but the firmware refused to restore the POST boot logo switch.";
+                    Logger.Warn($"Boot logo: failed to restore firmware switch to {previous}; preserving KbBootLogoSwitch={previous}.");
+                    return false;
+                }
+            }
+
+            saveSetting("KbBootLogo", 0);
+            saveSetting("KbBootLogoFile", string.Empty);
+            saveSetting("KbBootLogoSwitch", -1);
+            Logger.Info($"Boot logo: {(removed ? "the custom picture was removed" : "there was no custom picture")}.");
+            return true;
+        }
     }
 
     /// <summary>What the firmware advertises, for the diagnostics bundle.</summary>
@@ -236,60 +393,35 @@ internal static class BootLogo
     /// <summary>Misc 8's value (bits 8-15); null when the firmware has no such setting.</summary>
     private static int? ReadSwitch()
     {
-        try
-        {
-            using var searcher = new ManagementObjectSearcher(
-                new ManagementScope(@"\\.\root\wmi"),
-                new ObjectQuery("SELECT * FROM AcerGamingFunction"));
-            using var results = searcher.Get();
-            foreach (ManagementObject instance in results)
-            {
-                using (instance)
-                {
-                    using var inParams = instance.GetMethodParameters("GetGamingMiscSetting");
-                    inParams["gmInput"] = SwitchSetting;
-                    using var outParams = instance.InvokeMethod("GetGamingMiscSetting", inParams, null);
-                    if (outParams?["gmOutput"] is not { } raw) return null;
+        if (!AcerWmiManager.TryReadGamingMiscRaw(SwitchSetting, out var raw))
+            return null;
 
-                    var value = (int)((Convert.ToUInt64(raw) >> 8) & 0xFF);
-                    return value is 0 or 1 ? value : null;
-                }
-            }
-        }
-        catch (Exception ex) when (ex is ManagementException or COMException or UnauthorizedAccessException)
-        {
-            Logger.Warn("Boot logo: the firmware switch could not be read.", ex);
-        }
+        return ParseSwitchReadOutput(raw);
+    }
 
-        return null;
+    internal static int? ParseSwitchReadOutput(ulong? raw)
+    {
+        if (raw is not { } v || (v & 0xFF) != 0)
+            return null;
+
+        var value = (int)((v >> 8) & 0xFF);
+        return value is 0 or 1 ? value : null;
     }
 
     private static bool WriteSwitch(int value)
     {
-        try
-        {
-            using var searcher = new ManagementObjectSearcher(
-                new ManagementScope(@"\\.\root\wmi"),
-                new ObjectQuery("SELECT * FROM AcerGamingFunction"));
-            using var results = searcher.Get();
-            foreach (ManagementObject instance in results)
-            {
-                using (instance)
-                {
-                    using var inParams = instance.GetMethodParameters("SetGamingMiscSetting");
-                    inParams["gmInput"] = ((ulong)(value & 0xFF) << 8) | SwitchSetting;
-                    using var outParams = instance.InvokeMethod("SetGamingMiscSetting", inParams, null);
-                    return outParams is not null;
-                }
-            }
-        }
-        catch (Exception ex) when (ex is ManagementException or COMException or UnauthorizedAccessException)
-        {
-            Logger.Warn("Boot logo: the firmware switch could not be written.", ex);
-        }
+        var payload = ((ulong)(value & 0xFF) << 8) | SwitchSetting;
+        if (!AcerWmiManager.TryWriteGamingMiscRaw(payload, out var raw))
+            return false;
 
-        return false;
+        return IsSwitchWriteAccepted(raw);
     }
+
+    /// <summary>
+    /// Status 0 and 8 both mean accepted (the ANV16 BIOSes answer 8 for "stored, applies at the next start").
+    /// </summary>
+    internal static bool IsSwitchWriteAccepted(ulong? raw) =>
+        raw is { } v && (byte)(v & 0xFF) is 0 or 8;
 
     /// <summary>The EFI system partition as a volume path, never a drive letter.</summary>
     private static string? FindPartition()

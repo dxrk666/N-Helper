@@ -2,6 +2,31 @@
 
 All notable changes to **N-Helper** are documented in this file.
 
+## [1.3.1] - 2026-12-19
+
+- **Added / UI:**
+  - Optional smooth Fade In animation for `MainPopupForm` (~165 ms ease-out `PopupFadeIn`, off by default, bypassed in `--capture` / preview modes, toggleable in **Extra → Look & Backup**, Issue #2).
+  - Multi-line wrapping and tooltips on CPU/GPU feedback labels in `FansPowerForm`, plus full EN/RU localization for AMD SMU status messages (with distinct partial-apply display).
+  - **OSD 2.0:** display live dGPU core clock (`DgpuClockMhz` from NVML in MHz) in both **Compact** and **Card** styles when `ShowPowerClock` is enabled, automatically hidden during `dGPU D3` sleep or `<= 0` MHz, with a dedicated `"3000MHz"` fixed-width slot to prevent horizontal jitter (and refreshed `docs/screenshots/telemetry-osd.png`).
+- **Hardware & Engine Safety:**
+  - Custom-mode CPU sensor failsafe: holds on 1–2 missing ticks and latches hardware fans to Auto after 3 consecutive `CpuTempC <= 0` ticks even when Anti-Throttle is off, while respecting `GpuSleepingD3`.
+  - Non-disableable hardware thermal floor (`CPU >= 95 °C → >= 85%`, `>= 98 °C → 100%`) with curve chart guide, plus `SaveAndApplyCurvesAsync` TOCTOU guard inside `_powerGate`.
+  - Serialized `AcerWmiTransport.TryGetClassMethods` locking and deduplicated COM `Dispose` warnings; `SetFansAsync` / `SetCustomFansAsync` short-circuit on failed `behavior` and return `false` on `OperationCanceledException`.
+  - Ordered `NHelperEngine` startup pipeline preserving saved `LastPowerProfile`.
+  - **GPU Tuning, `CrashGuard` & Localization:** decouple `GpuThermalTarget` and `GpuClockLimit` from `ManageGpuClocks` so `0/0` offset profiles apply and reassert thermal target / clock cap across startup, mode switches, scenes, and resume without false errors or waking D3 GPUs; defer disabling `ManageGpuClocks` until after `TryClearAppliedOffsets` succeeds; keep `CrashGuard` `GpuOc` armed strictly for non-zero P0 clock deltas; remove the obsolete `'N-Helper manages GPU clocks'` message and dead `Loc_ManageGpuTuning` key; localize all user-facing messages across `NvidiaGpuManager`, `GpuThermalTarget`, `GpuClockLimit`, and GPU tab feedback in EN/RU.
+- **PawnIO, SMU, Anti-Cheat & Power:**
+  - Added 45s per-channel `LoadModule` failure backoff in `PawnIo`, and driver responsiveness verification in `ResumeDriverAsync` before clearing `AntiCheatPaused = 0`.
+  - Wired `AmdRyzenSmuManager.ResetVerificationCache()` on pause/close and added explicit `PartialSuccess` metadata keeping `CrashGuard` armed on partial writes.
+  - Subscribed `AntiCheatCoordinator` to `PawnIoStateChanged` for immediate re-pause in WMI push mode, and added pre-mutex stale-version check in `CpuPowerManager`.
+  - **AMD SMU (Ryzen 4000/5000 — `AN515-45`):** route `Mp1AddrRsp` to `0x03B10564` for Renoir (`1`), Lucienne (`22`), and Cezanne (`13`) while preserving `0x03B10578` for Rembrandt / Phoenix / Hawk Point and newer (plus `null` fallback); dispatch All-Core Curve Optimizer via MP1 `0x55` on Cezanne, reject unsupported Zen 2 (`1`/`22`) cleanly before MP1 writes, key MP1 mailbox verification by response register address, and localize CO feedback in EN/RU.
+- **Backup, BootLogo, CrashGuard & Diagnostics:**
+  - Hardened `SettingsBackupManager` to exclude dangerous opt-in/ESP/anti-cheat keys (`BiosAccessEnabled`, `BiosDangerousEnabled`, `ManageGpuClocks`, `ManageAmdSmu`, `AmdCoOffset`, `AutoAntiCheatProcesses`, `KbBootLogo*`, `CpuPowerCap*`), enforce `Product == "N-Helper"` and strict `int` validation, fix `ExportToFile` count, and add transactional rollback on failed `TrySave` without firing `AppEvents`; updated `SettingsManager.Get<T>` to use `CultureInfo.InvariantCulture`.
+  - Hardened `BootLogo` with `LogoLock`, atomic FAT32 `.bak` swap + rollback, ANV16 status `0`/`8` check via `AcerWmiTransport`, `Restore` switch-check guard, and `Read()` `.jpg → .gif` fallback.
+  - Fixed `CrashGuard` `MarkCleanOnManualTrayExit` ordering and `HasUnexpectedShutdownAfter` `TimeCreated == null` scan budget; hooked `TaskScheduler.UnobservedTaskException` and logged startup/IPC warnings in `Program.cs`; protected all UI `async void` pre-`try` lines.
+  - **Settings & Backup (`GpuMemory_{profile}`):** unify `GpuMem_{profile}` and `GpuMemory_{profile}` on canonical `GpuMemory_{profile}` across `FansPowerForm`, `NHelperEngine`, `NvidiaGpuManager`, and `SettingsBackupManager` with coexistence-safe fallback reads, idempotent startup migration, and legacy-key normalization + shadow-key cleanup on backup export/import.
+- **Release Hygiene & CI:**
+  - Bundled LGPL-2.1 `assets/pawnio/COPYING` in the release ZIP with archive verification, enabled GitHub Build Provenance (`actions/attest-build-provenance`), added MSBuild `NuGetAudit` + JSON vulnerable-package gate in CI, pinned PawnIO `.bin` SHA-256 hashes in READMEs and unit tests, and backfilled `1.1.0`–`1.2.1` changelog history.
+
 ## [1.3.0] - 2026-12-18
 
 - **OSD 2.0 (Telemetry Overlay):**
@@ -14,6 +39,40 @@ All notable changes to **N-Helper** are documented in this file.
   - 4-Zone RGB Static lighting controls (preserving simple single-color mode and keeping single-color laptop models isolated) plus unified 30-second backlight auto-off timeout (`EC HID` / `APGeAction`) with `KbTimeoutRefused` safety guard.
 - **UI & Stability:**
   - Coalesced Acer background service checks with cancellation on `Dispose`, WCAG `>= 4.5` contrast for warning text across Dark/Light themes, state-aware accent inversion on Acer service Stop/Restore buttons (Issue #1 feedback), and migration to `NativeMemory` in `CpuPowerManager`.
+
+## [1.2.1] - 2026-12-18
+
+- **Hardware & Logging Fixes:**
+  - Fixed WMI keyboard backlight restore and Quiet fan reset behavior on Acer Nitro `AN515-45`.
+  - Deduplicated repeated PawnIO log entries and improved diagnostics/power reporting.
+- **UX & Visual Polish:**
+  - Refined layouts, labels, and state synchronization across `MainPopupForm`, `FansPowerForm`, `ExtraForm`, and `SceneEditorDialog`, and refreshed README screenshots for `v1.2.1`.
+
+## [1.2.0] - 2026-12-17
+
+- **Native Fn OSD:**
+  - Added event-driven Fn toggle OSD notifications for microphone mute (`MicrophoneWatcher` via Core Audio) and touchpad lock (`TouchpadWatcher` via `APGeEvent` and Precision TouchPad state), backed by debounced `FnToggleStateTracker`.
+- **CPU Power & Boost:**
+  - Applied Windows Energy Performance Preference (`PERFEPP` / `PERFEPP1`) and CPU Turbo Boost (`PERFBOOSTMODE` / `PERFBOOSTMODE1`) via `powrprof.dll` / `powercfg` and synced UI controls.
+- **Autostart, Focus & Mode LED Colors (`v1.1.1`):**
+  - Passed `--minimized` in Task Scheduler autostart XML with automatic migration of existing tasks for silent tray startup.
+  - Added lock-free `KeyEventDebouncer` for Nitro/Mode hardware keys and replaced `TopMost` toggles with `WindowActivationHelper` (`AttachThreadInput` + anti-cheat-gated `SendInput`).
+  - Updated active performance mode LED colors (`Quiet`, `Balanced`, `Performance`, `Turbo`, `Eco`) across tiles, OSD, and `ModeLetter` tray icons with WCAG contrast adaptation.
+- **Support:**
+  - Added GitHub Sponsors funding configuration, README links, and UI button.
+
+## [1.1.0] - 2026-12-14
+
+- **WMI MTA Transport & Caching:**
+  - Extracted `IAcerWmiTransport` / `AcerWmiTransport` to isolate `root\WMI` calls off the UI STA thread, split WMI services (power mode, fan telemetry, battery, keyboard backlight, display MUX), cached `APGeAction`, and coalesced USB charging writes to eliminate UI stalls.
+- **Engine & Lighting Architecture:**
+  - Extracted `AntiCheatCoordinator`, `AppProfileCoordinator`, `TelemetryPoller`, `InputEventsCoordinator`, and `PreviewStateFactory` from `NHelperEngine`.
+  - Decomposed `LightingSync` into `ScreenColorCapture`, `SpectrumAnalyzer`, `SoundEnvelope`, `WasapiAudioCapture`, and `LightingPresetRestorer`.
+- **UI, Safety & Privacy Hardening:**
+  - Eliminated GDI font/control leaks, stopped inactive timers, and prevented window flicker on state changes.
+  - Hardened `EcProbe`, BIOS BitLocker/password guards, and `BootLogo` opt-in checks, and closed diagnostics redaction bypasses across JSON objects, EC probe output, logs, and ZIP exports.
+- **Tests:**
+  - Added xUnit suites for Acer WMI services, engine coordinators, lighting DSP/color math, and pre-release regressions, and suppressed live file logging during test runs.
 
 ## [1.0.0] — 2026-12-12
 

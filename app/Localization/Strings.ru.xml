@@ -118,7 +118,6 @@
     <sys:String x:Key="Loc_GpuMemClock">ЧАСТОТА ПАМЯТИ</sys:String>
     <sys:String x:Key="Loc_GpuPowerDraw">Потребление GPU</sys:String>
     <sys:String x:Key="Loc_GpuTuning">ТЮНИНГ ВИДЕОКАРТЫ</sys:String>
-    <sys:String x:Key="Loc_ManageGpuTuning">УПРАВЛЯТЬ ЧАСТОТАМИ GPU</sys:String>
     <sys:String x:Key="Loc_GpuCoreOffset">Смещение ядра (Core)</sys:String>
     <sys:String x:Key="Loc_GpuMemOffset">Смещение памяти (Mem)</sys:String>
     <sys:String x:Key="Loc_GpuTempLimit">Лимит температуры</sys:String>
@@ -835,4 +834,67 @@
     <sys:String x:Key="NH_TipRgbZone">Выбрать цвет для зоны RGB {0}</sys:String>
     <sys:String x:Key="NH_BacklightAutoOffLabel">Таймаут</sys:String>
     <sys:String x:Key="NH_BacklightAutoOffLong">Автоотключение подсветки (30 сек)</sys:String>
+
+    <!-- Плавное появление окна и статусы AMD SMU -->
+    <sys:String x:Key="NH_PopupFadeInLabel">Плавное появление главного окна (Fade In)</sys:String>
+    <sys:String x:Key="NH_PopupFadeInTip">Плавно проявляет всплывающее окно из трея от 0% до 100% при открытии (по умолчанию выкл.)</sys:String>
+    <sys:String x:Key="NH_SmuMgmtOff">Управление AMD SMU отключено.</sys:String>
+    <sys:String x:Key="NH_SmuNoCustomSaved">Для этого профиля нет сохранённых лимитов AMD.</sys:String>
+    <sys:String x:Key="NH_SmuAmdCpuRequired">Требуется процессор AMD Ryzen.</sys:String>
+    <sys:String x:Key="NH_SmuPawnIoPaused">PawnIO на паузе (Режим античита).</sys:String>
+    <sys:String x:Key="NH_SmuPawnIoMissing">Драйвер PawnIO не установлен или не запущен.</sys:String>
+    <sys:String x:Key="NH_SmuUnsupportedFamily">Неподдерживаемое семейство CPU AMD (код {0}).</sys:String>
+    <sys:String x:Key="NH_SmuMailboxNoAnswer">Почтовый ящик MP1 SMU не ответил на GetSmuVersion (0x02); запись отменена.</sys:String>
+    <sys:String x:Key="NH_SmuAppliedLimits">Применено: {0} Вт / {1} Вт / {2} Вт · {3} °C</sys:String>
+    <sys:String x:Key="NH_SmuPartiallyApplied">Частично применено ({0}/{1}): STAPM={2}, Slow={3}, Fast={4}, Temp={5}.</sys:String>
+    <sys:String x:Key="NH_SmuRejectedAll">Прошивка SMU отклонила запись всех лимитов.</sys:String>
+    <sys:String x:Key="NH_SmuStatusOk">SMU OK</sys:String>
+    <sys:String x:Key="NH_SmuStatusPrefix">SMU</sys:String>
+    <sys:String x:Key="NH_SmuCoUnsupportedFamily">Curve Optimizer не поддерживается этим семейством CPU AMD (код {0}).</sys:String>
+    <sys:String x:Key="NH_SmuCoRejected">BIOS отклонил команду Curve Optimizer ({0}) — функция заблокирована прошивкой.</sys:String>
+    <sys:String x:Key="NH_SmuCoResetStock">Curve Optimizer сброшен в сток (0).</sys:String>
+    <sys:String x:Key="NH_SmuCoApplied">Применено: All-Core CO {0} (защищено CrashGuard).</sys:String>
+    <sys:String x:Key="NH_IntelCapStatusOk">PL1/PL2 OK</sys:String>
+    <sys:String x:Key="NH_CpuBoostStatus">Буст {0}</sys:String>
+
+    <!-- Локализация тюнинга GPU -->
+    <sys:String x:Key="NH_GpuErrClockMgmtOff">Управление частотами GPU отключено. Примените ненулевое смещение на вкладке GPU, чтобы включить его.</sys:String>
+    <sys:String x:Key="NH_GpuErrDisposed">Менеджер GPU был освобождён.</sys:String>
+    <sys:String x:Key="NH_GpuErrSleeping">Видеокарта спит (D3). N-Helper пропустил операцию с частотами, чтобы не будить её.</sys:String>
+    <sys:String x:Key="NH_GpuErrNvapiUnavailable">NVAPI не инициализирован (GPU спит или драйвер недоступен).</sys:String>
+    <sys:String x:Key="NH_GpuErrP0Unavailable">Состояние производительности P0 недоступно.</sys:String>
+    <sys:String x:Key="NH_GpuErrEntriesUnavailable">Редактируемые записи частот ядра и памяти недоступны.</sys:String>
+    <sys:String x:Key="NH_GpuErrCoreRange">Смещение ядра {0} МГц вне допустимого диапазона {1}..{2} МГц.</sys:String>
+    <sys:String x:Key="NH_GpuErrMemRange">Смещение памяти {0} МГц вне допустимого диапазона {1}..{2} МГц.</sys:String>
+    <sys:String x:Key="NH_GpuErrPStatesReadOnly">Драйвер сообщает, что состояния производительности недоступны для редактирования.</sys:String>
+    <sys:String x:Key="NH_GpuErrCoreDriverRange">Смещение ядра {0} МГц вне диапазона драйвера {1}..{2} МГц.</sys:String>
+    <sys:String x:Key="NH_GpuErrMemDriverRange">Смещение памяти {0} МГц вне диапазона драйвера {1}..{2} МГц.</sys:String>
+    <sys:String x:Key="NH_GpuErrNotRetained">Драйвер не сохранил смещения (ожидалось {0}/{1}, считано {2}/{3}).</sys:String>
+    <sys:String x:Key="NH_GpuErrNotRetainedDetail">Драйвер не сохранил смещения (ожидалось {0}/{1}, считано {2}/{3}): {4}</sys:String>
+    <sys:String x:Key="NH_GpuClearNoRecord">У N-Helper нет записи о применённом ненулевом смещении GPU.</sys:String>
+    <sys:String x:Key="NH_GpuClearReadFailed">Не удалось прочитать текущие смещения GPU: {0}</sys:String>
+    <sys:String x:Key="NH_GpuClearModifiedExternally">Текущие смещения GPU — {0}/{1} МГц, а не {2}/{3} МГц, заданные N-Helper. Оставлено без изменений.</sys:String>
+    <sys:String x:Key="NH_GpuClearFailed">Не удалось сбросить смещения GPU: {0}</sys:String>
+    <sys:String x:Key="NH_GpuClearedOk">Смещения N-Helper сброшены в 0/0.</sys:String>
+    <sys:String x:Key="NH_GpuThermalSleeping">Дискретный GPU спит (D3); пробудите его перед изменением лимита температуры.</sys:String>
+    <sys:String x:Key="NH_GpuThermalUnsupported">Этот GPU не предоставляет политику лимита температуры.</sys:String>
+    <sys:String x:Key="NH_GpuThermalRefused">Драйвер отклонил изменение (требуются права администратора).</sys:String>
+    <sys:String x:Key="NH_GpuThermalNotSticky">Целевая температура не закрепилась; возвращено предыдущее значение.</sys:String>
+    <sys:String x:Key="NH_GpuThermalDefaultOk">Используется значение драйвера по умолчанию ({0} °C).</sys:String>
+    <sys:String x:Key="NH_GpuThermalSetOk">Целевая температура задана: {0} °C.</sys:String>
+    <sys:String x:Key="NH_GpuCapSleeping">Видеокарта спит (D3).</sys:String>
+    <sys:String x:Key="NH_GpuCapNvmlInitFailed">Не удалось инициализировать NVML.</sys:String>
+    <sys:String x:Key="NH_GpuCapNvmlNoDevice">NVML не обнаружил устройство GPU.</sys:String>
+    <sys:String x:Key="NH_GpuCapNoMaxClock">NVML не сообщил максимальную частоту буста GPU.</sys:String>
+    <sys:String x:Key="NH_GpuCapRefusedAdmin">Драйвер отклонил изменение (требуются права администратора).</sys:String>
+    <sys:String x:Key="NH_GpuCapNvmlStatus">NVML отклонил изменение (код {0}).</sys:String>
+    <sys:String x:Key="NH_GpuCapNoReadback">Потолок частоты отправлен, но драйвер не вернул подтверждение.</sys:String>
+    <sys:String x:Key="NH_GpuCapMismatch">Драйвер оставил значение: {0}.</sys:String>
+    <sys:String x:Key="NH_GpuCapValueMhz">{0} МГц</sys:String>
+    <sys:String x:Key="NH_GpuCapNoCapValue">без лимита</sys:String>
+    <sys:String x:Key="NH_GpuCapSetOk">Ограничение частоты: {0} МГц.</sys:String>
+    <sys:String x:Key="NH_GpuCapClearedOk">Ограничение снято; GPU работает без лимита частоты.</sys:String>
+    <sys:String x:Key="NH_GpuOffsetsApplied">Смещения {0}/{1} МГц.</sys:String>
+    <sys:String x:Key="NH_GpuStockSaved">Заводские настройки GPU сохранены.</sys:String>
+    <sys:String x:Key="NH_GpuResetOk">Настройки GPU сброшены к заводским.</sys:String>
 </ResourceDictionary>

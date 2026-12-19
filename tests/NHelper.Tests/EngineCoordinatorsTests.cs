@@ -959,6 +959,411 @@ public class EngineCoordinatorsTests
         Assert.Empty(host.SetPowerModeCalls);
     }
 
+    [Fact]
+    public async Task AntiCheat_PawnIoStateChanged_RePausesImmediatelyWhenActiveAndDoesNotLoopWhenAlreadyPaused()
+    {
+        bool isPawnPaused = false;
+        int pauseCalls = 0;
+        TaskCompletionSource? pauseSignal = null;
+        var watcher = new FakeAntiCheatProcessWatcher(startResult: true);
+        watcher.SetRunningNames("vgc");
+
+        using var cts = new CancellationTokenSource();
+        var coordinator = new AntiCheatCoordinator(
+            cts.Token,
+            isEnabled: () => true,
+            getProcessList: () => "vgc",
+            isPawnPaused: () => isPawnPaused,
+            pausePawnAsync: () =>
+            {
+                Interlocked.Increment(ref pauseCalls);
+                isPawnPaused = true;
+                AppEvents.RaisePawnIoStateChanged();
+                pauseSignal?.TrySetResult();
+                return Task.CompletedTask;
+            },
+            resumePawnAsync: () =>
+            {
+                isPawnPaused = false;
+                return Task.CompletedTask;
+            },
+            watcherFactory: () => watcher,
+            snapshotProcesses: Array.Empty<string>,
+            fallbackInitialDelayMs: 60_000,
+            fallbackIntervalMs: 60_000);
+
+        try
+        {
+            pauseSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            coordinator.Start();
+            await pauseSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, Volatile.Read(ref pauseCalls));
+            Assert.True(coordinator.PausedByUs);
+
+            // Raising PawnIoStateChanged while already paused must be a no-op (no loop).
+            AppEvents.RaisePawnIoStateChanged();
+            await Task.Delay(50);
+            Assert.Equal(1, Volatile.Read(ref pauseCalls));
+
+            // Simulate user manually resuming PawnIO while anti-cheat is still active.
+            isPawnPaused = false;
+            pauseSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            AppEvents.RaisePawnIoStateChanged();
+            await pauseSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(2, Volatile.Read(ref pauseCalls));
+            Assert.True(isPawnPaused);
+            Assert.True(coordinator.PausedByUs);
+        }
+        finally
+        {
+            coordinator.Dispose();
+        }
+
+        // Verify Dispose unsubscribed from PawnIoStateChanged.
+        isPawnPaused = false;
+        AppEvents.RaisePawnIoStateChanged();
+        await Task.Delay(50);
+        Assert.Equal(2, Volatile.Read(ref pauseCalls));
+    }
+
+    // -------------------------------------------------------------------------
+    // NHelperEngine: Curve TOCTOU, Custom Sensor Failsafe, Thermal Floor, Startup
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Engine_SaveAndApplyCurvesAsync_ToctouWhenModeOrProfileChangesWhileWaiting_SkipsHardwareApply(
+        bool switchFanModeToAuto)
+    {
+        int customWrites = 0;
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            SetPowerModeOverrideForTest = _ => Task.CompletedTask,
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true),
+            SetCustomFansWithSettleOverrideForTest = (_, _, _, _) =>
+            {
+                customWrites++;
+                return Task.FromResult(true);
+            }
+        };
+
+        await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "test");
+        Assert.Equal(1, customWrites);
+
+        string prevCpuCurve = SettingsManager.Get("CpuCurve_Balanced", "");
+        string prevGpuCurve = SettingsManager.Get("GpuCurve_Balanced", "");
+        try
+        {
+            var curve = new List<FanPoint> { new(30, 30), new(100, 100) };
+            await engine.PowerGateForTest.WaitAsync();
+            Task saveTask;
+            try
+            {
+                saveTask = engine.SaveAndApplyCurvesAsync(PowerProfile.Balanced, curve, curve, activateCustom: false);
+                await Task.Delay(30);
+
+                if (switchFanModeToAuto)
+                {
+                    // Simulate concurrent mode change while SaveAndApplyCurvesAsync was queued on _powerGate.
+                    typeof(NHelperEngine)
+                        .GetProperty(nameof(NHelperEngine.CurrentFanMode))!
+                        .SetValue(engine, AppFanMode.Auto);
+                }
+                else
+                {
+                    typeof(NHelperEngine)
+                        .GetProperty(nameof(NHelperEngine.CurrentProfile))!
+                        .SetValue(engine, PowerProfile.Quiet);
+                }
+            }
+            finally
+            {
+                engine.PowerGateForTest.Release();
+            }
+
+            await saveTask;
+            Assert.Equal(1, customWrites);
+        }
+        finally
+        {
+            if (string.IsNullOrEmpty(prevCpuCurve)) SettingsManager.Delete("CpuCurve_Balanced");
+            else SettingsManager.TrySave("CpuCurve_Balanced", prevCpuCurve);
+            if (string.IsNullOrEmpty(prevGpuCurve)) SettingsManager.Delete("GpuCurve_Balanced");
+            else SettingsManager.TrySave("GpuCurve_Balanced", prevGpuCurve);
+        }
+    }
+
+    [Fact]
+    public async Task Engine_CustomMode_AntiThrottleDisabled_MissingCpuTicksHoldThenLatchAutoFailsafeAndRecover()
+    {
+        var customCalls = new List<(int Cpu, int Gpu)>();
+        var fanCalls = new List<FanProfile>();
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            SetPowerModeOverrideForTest = _ => Task.CompletedTask,
+            SetFansWithSettleOverrideForTest = (fan, _, _) =>
+            {
+                fanCalls.Add(fan);
+                return Task.FromResult(true);
+            },
+            SetCustomFansWithSettleOverrideForTest = (cpu, gpu, _, _) =>
+            {
+                customCalls.Add((cpu, gpu));
+                return Task.FromResult(true);
+            }
+        };
+
+        engine.SetAntiThrottle(false, 90);
+        await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "test");
+        Assert.Single(customCalls);
+        Assert.Empty(fanCalls);
+
+        // Tick 1 & Tick 2: invalid CPU temp holds previous fan speed (no lowered speed, no Auto switch).
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 0, GpuTempC = 50 });
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = -5, GpuTempC = 50 });
+        Assert.Single(customCalls);
+        Assert.Empty(fanCalls);
+        Assert.Equal(AppFanMode.Custom, engine.CurrentFanMode);
+        Assert.False(engine.IsCustomSensorFaultAutoOverride);
+        Assert.Equal(2, engine.CustomMissingCpuTicksForTest);
+
+        // Tick 3: switches hardware fans to Auto failsafe while keeping CurrentFanMode == Custom.
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 0, GpuTempC = 50 });
+        Assert.Single(customCalls);
+        Assert.Equal(new[] { FanProfile.Auto }, fanCalls);
+        Assert.Equal(AppFanMode.Custom, engine.CurrentFanMode);
+        Assert.True(engine.IsCustomSensorFaultAutoOverride);
+
+        // Tick 4: remains latched in Auto failsafe while CPU sensor stays invalid (no Custom re-entry or spam).
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 0, GpuTempC = 50 });
+        Assert.Single(customCalls);
+        Assert.Single(fanCalls);
+        Assert.True(engine.IsCustomSensorFaultAutoOverride);
+
+        // Tick 5: valid CPU temp restores Custom curve cleanly.
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 72, GpuTempC = 50 });
+        Assert.Equal(2, customCalls.Count);
+        Assert.Single(fanCalls);
+        Assert.False(engine.IsCustomSensorFaultAutoOverride);
+        Assert.Equal(0, engine.CustomMissingCpuTicksForTest);
+    }
+
+    [Fact]
+    public async Task Engine_CustomMode_AntiThrottleEnabled_HoldPreviousPreservesBoostAcrossTransientDropouts()
+    {
+        var customCalls = new List<(int Cpu, int Gpu)>();
+        var fanCalls = new List<FanProfile>();
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            SetPowerModeOverrideForTest = _ => Task.CompletedTask,
+            SetFansWithSettleOverrideForTest = (fan, _, _) =>
+            {
+                fanCalls.Add(fan);
+                return Task.FromResult(true);
+            },
+            SetCustomFansWithSettleOverrideForTest = (cpu, gpu, _, _) =>
+            {
+                customCalls.Add((cpu, gpu));
+                return Task.FromResult(true);
+            }
+        };
+
+        engine.SetAntiThrottle(true, 95);
+        await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "test");
+
+        // Hot tick boosts to 100% CPU fan.
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 89, GpuTempC = 50, GpuSleepingD3 = true });
+        Assert.Equal(100, customCalls[^1].Cpu);
+        int countAfterHot = customCalls.Count;
+
+        // Ticks 1-2 missing CPU temp hold previous boost (do not drop speed or switch to Auto).
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 0, GpuTempC = 50 });
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 0, GpuTempC = 50 });
+        Assert.Equal(countAfterHot, customCalls.Count);
+        Assert.Empty(fanCalls);
+
+        // Tick 3 triggers Auto failsafe.
+        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 0, GpuTempC = 50 });
+        Assert.Equal(new[] { FanProfile.Auto }, fanCalls);
+        Assert.Equal(AppFanMode.Custom, engine.CurrentFanMode);
+    }
+
+    [Fact]
+    public async Task Engine_CustomMode_ThermalFloor_Enforces85At95And100At98EvenWithAntiThrottleOff()
+    {
+        var customCalls = new List<(int Cpu, int Gpu)>();
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            SetPowerModeOverrideForTest = _ => Task.CompletedTask,
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true),
+            SetCustomFansWithSettleOverrideForTest = (cpu, gpu, _, _) =>
+            {
+                customCalls.Add((cpu, gpu));
+                return Task.FromResult(true);
+            }
+        };
+
+        string prevCpuCurve = SettingsManager.Get("CpuCurve_Balanced", "");
+        string prevGpuCurve = SettingsManager.Get("GpuCurve_Balanced", "");
+        try
+        {
+            engine.SetAntiThrottle(false, 90);
+            await engine.SetPowerModeAsync(PowerProfile.Balanced, showOsd: false, trigger: "test");
+            var lowCurve = new List<FanPoint> { new(30, 30), new(100, 40) };
+            await engine.SaveAndApplyCurvesAsync(PowerProfile.Balanced, lowCurve, lowCurve, activateCustom: true);
+
+            // 90 C (e.g. Ryzen spike): untouched by thermal floor -> stays at curve's <= 40%
+            await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 90, GpuTempC = 50, GpuSleepingD3 = true });
+            Assert.True(customCalls[^1].Cpu <= 40);
+
+            // 95 C -> enforced >= 85%
+            await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 95, GpuTempC = 50, GpuSleepingD3 = true });
+            Assert.Equal(85, customCalls[^1].Cpu);
+
+            // 98 C -> enforced 100%
+            await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 98, GpuTempC = 50, GpuSleepingD3 = true });
+            Assert.Equal(100, customCalls[^1].Cpu);
+        }
+        finally
+        {
+            if (string.IsNullOrEmpty(prevCpuCurve)) SettingsManager.Delete("CpuCurve_Balanced");
+            else SettingsManager.TrySave("CpuCurve_Balanced", prevCpuCurve);
+            if (string.IsNullOrEmpty(prevGpuCurve)) SettingsManager.Delete("GpuCurve_Balanced");
+            else SettingsManager.TrySave("GpuCurve_Balanced", prevGpuCurve);
+        }
+    }
+
+    [Fact]
+    public async Task Engine_CustomMode_GpuSleepingD3WithZeroTemp_DoesNotTriggerSensorFault()
+    {
+        var customCalls = new List<(int Cpu, int Gpu)>();
+        var fanCalls = new List<FanProfile>();
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            SetPowerModeOverrideForTest = _ => Task.CompletedTask,
+            SetFansWithSettleOverrideForTest = (fan, _, _) =>
+            {
+                fanCalls.Add(fan);
+                return Task.FromResult(true);
+            },
+            SetCustomFansWithSettleOverrideForTest = (cpu, gpu, _, _) =>
+            {
+                customCalls.Add((cpu, gpu));
+                return Task.FromResult(true);
+            }
+        };
+
+        await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "test");
+        customCalls.Clear();
+
+        for (int i = 0; i < 5; i++)
+        {
+            await engine.HandleTelemetrySnapshotForTestAsync(
+                engine.Telemetry with { CpuTempC = 65, GpuTempC = 0, GpuSleepingD3 = true });
+        }
+
+        Assert.Equal(5, customCalls.Count);
+        Assert.Empty(fanCalls);
+        Assert.False(engine.IsCustomSensorFaultAutoOverride);
+    }
+
+    [Fact]
+    public async Task Engine_StartupPipeline_PreservesSavedLastPowerProfileOverEcMode()
+    {
+        var appliedModes = new List<PowerProfile>();
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            HasSavedPowerProfileForTest = true,
+            GetEcPowerModeOverrideForTest = () => PowerProfile.Balanced,
+            ClampModeOverrideForTest = (p, _) => p,
+            SetPowerModeOverrideForTest = p =>
+            {
+                appliedModes.Add(p);
+                return Task.CompletedTask;
+            },
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true)
+        };
+
+        typeof(NHelperEngine)
+            .GetProperty(nameof(NHelperEngine.CurrentProfile))!
+            .SetValue(engine, PowerProfile.Performance);
+
+        await engine.RunStartupPipelineForTestAsync();
+
+        Assert.Equal(PowerProfile.Performance, engine.CurrentProfile);
+        Assert.Equal(new[] { PowerProfile.Performance }, appliedModes);
+    }
+
+    [Theory]
+    [InlineData(true, PowerProfile.Performance, false, PowerProfile.Performance)]
+    [InlineData(false, PowerProfile.Balanced, false, PowerProfile.Balanced)]
+    [InlineData(false, PowerProfile.Balanced, true, PowerProfile.Balanced)]
+    public async Task Engine_StartupPipeline_UsesEcPowerModeWhenLastPowerProfileAbsent_AndHandlesEcReadFailure(
+        bool hasEcMode,
+        PowerProfile ecModeValue,
+        bool ecThrows,
+        PowerProfile expectedApplied)
+    {
+        var appliedModes = new List<PowerProfile>();
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            HasSavedPowerProfileForTest = false,
+            GetEcPowerModeOverrideForTest = () =>
+            {
+                if (ecThrows) throw new InvalidOperationException("EC read error");
+                return hasEcMode ? ecModeValue : null;
+            },
+            ClampModeOverrideForTest = (p, _) => p,
+            SetPowerModeOverrideForTest = p =>
+            {
+                appliedModes.Add(p);
+                return Task.CompletedTask;
+            },
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true)
+        };
+
+        // Balanced is the default when LastPowerProfile is absent.
+        typeof(NHelperEngine)
+            .GetProperty(nameof(NHelperEngine.CurrentProfile))!
+            .SetValue(engine, PowerProfile.Balanced);
+
+        await engine.RunStartupPipelineForTestAsync();
+
+        Assert.Equal(expectedApplied, engine.CurrentProfile);
+        Assert.Equal(new[] { expectedApplied }, appliedModes);
+    }
+
+    [Fact]
+    public async Task Engine_StartupPipeline_StateChangedSubscriberException_IsCaughtSafely()
+    {
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            HasSavedPowerProfileForTest = true,
+            SetPowerModeOverrideForTest = _ => Task.CompletedTask,
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true)
+        };
+
+        int calls = 0;
+        engine.StateChanged += () =>
+        {
+            calls++;
+            throw new InvalidOperationException("subscriber failed");
+        };
+
+        await engine.RunStartupPipelineForTestAsync();
+        Assert.Equal(1, calls);
+    }
+
     // -------------------------------------------------------------------------
     // Test Doubles
     // -------------------------------------------------------------------------

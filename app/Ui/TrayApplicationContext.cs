@@ -132,6 +132,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         if (_mainPopup is { IsDisposed: false, Visible: true })
         {
+            _mainPopup.CancelFadeInAndResetOpacity();
             _mainPopup.Hide();
             return;
         }
@@ -156,6 +157,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _mainPopup.RefreshFromEngine(refreshStartup: true);
         _mainPopup.PositionNearTray();
         _mainPopup.HoldOpenBriefly(400);
+        _mainPopup.PrepareForFadeInIfEnabled();
 
         WindowActivationHelper.BringToForeground(_mainPopup);
     }

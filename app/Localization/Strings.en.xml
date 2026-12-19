@@ -118,7 +118,6 @@
     <sys:String x:Key="Loc_GpuMemClock">MEMORY CLOCK</sys:String>
     <sys:String x:Key="Loc_GpuPowerDraw">Power draw</sys:String>
     <sys:String x:Key="Loc_GpuTuning">GPU TUNING</sys:String>
-    <sys:String x:Key="Loc_ManageGpuTuning">MANAGE GPU TUNING</sys:String>
     <sys:String x:Key="Loc_GpuCoreOffset">Core clock offset</sys:String>
     <sys:String x:Key="Loc_GpuMemOffset">Memory clock offset</sys:String>
     <sys:String x:Key="Loc_GpuTempLimit">Temperature limit</sys:String>
@@ -835,4 +834,67 @@
     <sys:String x:Key="NH_TipRgbZone">Pick color for RGB zone {0}</sys:String>
     <sys:String x:Key="NH_BacklightAutoOffLabel">Auto-off</sys:String>
     <sys:String x:Key="NH_BacklightAutoOffLong">Auto-off backlight (30s)</sys:String>
+
+    <!-- Popup Fade In & AMD SMU Status Localization -->
+    <sys:String x:Key="NH_PopupFadeInLabel">Smooth fade-in when opening popup</sys:String>
+    <sys:String x:Key="NH_PopupFadeInTip">Smoothly fades the tray popup from 0% to 100% opacity when opened (off by default)</sys:String>
+    <sys:String x:Key="NH_SmuMgmtOff">AMD SMU management is off.</sys:String>
+    <sys:String x:Key="NH_SmuNoCustomSaved">No custom AMD limits saved for this profile.</sys:String>
+    <sys:String x:Key="NH_SmuAmdCpuRequired">AMD Ryzen CPU required.</sys:String>
+    <sys:String x:Key="NH_SmuPawnIoPaused">PawnIO is paused (Anti-Cheat Mode).</sys:String>
+    <sys:String x:Key="NH_SmuPawnIoMissing">PawnIO driver is not installed or not running.</sys:String>
+    <sys:String x:Key="NH_SmuUnsupportedFamily">Unsupported AMD CPU family (code {0}).</sys:String>
+    <sys:String x:Key="NH_SmuMailboxNoAnswer">Ryzen MP1 SMU mailbox did not answer GetSmuVersion (0x02); aborted before writing.</sys:String>
+    <sys:String x:Key="NH_SmuAppliedLimits">Applied: {0}W / {1}W / {2}W · {3} °C</sys:String>
+    <sys:String x:Key="NH_SmuPartiallyApplied">Partially applied ({0}/{1}): STAPM={2}, Slow={3}, Fast={4}, Temp={5}.</sys:String>
+    <sys:String x:Key="NH_SmuRejectedAll">SMU firmware rejected all limit writes.</sys:String>
+    <sys:String x:Key="NH_SmuStatusOk">SMU OK</sys:String>
+    <sys:String x:Key="NH_SmuStatusPrefix">SMU</sys:String>
+    <sys:String x:Key="NH_SmuCoUnsupportedFamily">Curve Optimizer is not supported on this AMD CPU family (code {0}).</sys:String>
+    <sys:String x:Key="NH_SmuCoRejected">BIOS rejected Curve Optimizer command ({0}) — locked by firmware.</sys:String>
+    <sys:String x:Key="NH_SmuCoResetStock">Curve Optimizer reset to stock (0).</sys:String>
+    <sys:String x:Key="NH_SmuCoApplied">Applied: All-Core CO {0} (CrashGuard armed).</sys:String>
+    <sys:String x:Key="NH_IntelCapStatusOk">PL1/PL2 OK</sys:String>
+    <sys:String x:Key="NH_CpuBoostStatus">Boost {0}</sys:String>
+
+    <!-- GPU Tuning Localization -->
+    <sys:String x:Key="NH_GpuErrClockMgmtOff">GPU clock management is off. Apply non-zero offsets on the GPU tab to enable it.</sys:String>
+    <sys:String x:Key="NH_GpuErrDisposed">The GPU manager has been disposed.</sys:String>
+    <sys:String x:Key="NH_GpuErrSleeping">The GPU is asleep. N-Helper skipped this clock operation to avoid waking it.</sys:String>
+    <sys:String x:Key="NH_GpuErrNvapiUnavailable">NVAPI is not initialized (GPU asleep or driver unavailable).</sys:String>
+    <sys:String x:Key="NH_GpuErrP0Unavailable">P0 performance state is unavailable.</sys:String>
+    <sys:String x:Key="NH_GpuErrEntriesUnavailable">Editable graphics/memory clock entries are unavailable.</sys:String>
+    <sys:String x:Key="NH_GpuErrCoreRange">Core offset {0} MHz is outside {1}..{2} MHz.</sys:String>
+    <sys:String x:Key="NH_GpuErrMemRange">Memory offset {0} MHz is outside {1}..{2} MHz.</sys:String>
+    <sys:String x:Key="NH_GpuErrPStatesReadOnly">The driver reports that performance states are not editable.</sys:String>
+    <sys:String x:Key="NH_GpuErrCoreDriverRange">Core offset {0} MHz is outside the driver range {1}..{2} MHz.</sys:String>
+    <sys:String x:Key="NH_GpuErrMemDriverRange">Memory offset {0} MHz is outside the driver range {1}..{2} MHz.</sys:String>
+    <sys:String x:Key="NH_GpuErrNotRetained">Driver did not retain the offsets (wanted {0}/{1}, read {2}/{3}).</sys:String>
+    <sys:String x:Key="NH_GpuErrNotRetainedDetail">Driver did not retain the offsets (wanted {0}/{1}, read {2}/{3}): {4}</sys:String>
+    <sys:String x:Key="NH_GpuClearNoRecord">N-Helper has no record of applying a non-zero GPU offset.</sys:String>
+    <sys:String x:Key="NH_GpuClearReadFailed">Could not read the current GPU offsets: {0}</sys:String>
+    <sys:String x:Key="NH_GpuClearModifiedExternally">The GPU is at {0}/{1} MHz, not the {2}/{3} MHz N-Helper applied. Leaving them untouched.</sys:String>
+    <sys:String x:Key="NH_GpuClearFailed">Could not clear the GPU offsets: {0}</sys:String>
+    <sys:String x:Key="NH_GpuClearedOk">N-Helper offsets cleared to 0/0.</sys:String>
+    <sys:String x:Key="NH_GpuThermalSleeping">The dGPU is asleep (D3); wake it before changing the thermal target.</sys:String>
+    <sys:String x:Key="NH_GpuThermalUnsupported">This GPU does not expose a thermal policy.</sys:String>
+    <sys:String x:Key="NH_GpuThermalRefused">The driver refused the change (administrator rights are required).</sys:String>
+    <sys:String x:Key="NH_GpuThermalNotSticky">The target did not stick; the previous value is back.</sys:String>
+    <sys:String x:Key="NH_GpuThermalDefaultOk">Following the driver default ({0} °C).</sys:String>
+    <sys:String x:Key="NH_GpuThermalSetOk">Target set to {0} °C.</sys:String>
+    <sys:String x:Key="NH_GpuCapSleeping">The GPU is asleep.</sys:String>
+    <sys:String x:Key="NH_GpuCapNvmlInitFailed">NVML would not initialise.</sys:String>
+    <sys:String x:Key="NH_GpuCapNvmlNoDevice">NVML reports no device.</sys:String>
+    <sys:String x:Key="NH_GpuCapNoMaxClock">NVML did not report the GPU's maximum boost clock.</sys:String>
+    <sys:String x:Key="NH_GpuCapRefusedAdmin">The driver refused the change (administrator rights are required).</sys:String>
+    <sys:String x:Key="NH_GpuCapNvmlStatus">NVML refused the change ({0}).</sys:String>
+    <sys:String x:Key="NH_GpuCapNoReadback">The cap was sent but the driver would not report it back.</sys:String>
+    <sys:String x:Key="NH_GpuCapMismatch">The driver kept {0} instead.</sys:String>
+    <sys:String x:Key="NH_GpuCapValueMhz">{0} MHz</sys:String>
+    <sys:String x:Key="NH_GpuCapNoCapValue">no cap</sys:String>
+    <sys:String x:Key="NH_GpuCapSetOk">Capped at {0} MHz.</sys:String>
+    <sys:String x:Key="NH_GpuCapClearedOk">No cap; the GPU boosts freely.</sys:String>
+    <sys:String x:Key="NH_GpuOffsetsApplied">Offsets {0}/{1} MHz.</sys:String>
+    <sys:String x:Key="NH_GpuStockSaved">Stock GPU settings saved.</sys:String>
+    <sys:String x:Key="NH_GpuResetOk">GPU settings reset to stock.</sys:String>
 </ResourceDictionary>

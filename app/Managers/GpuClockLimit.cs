@@ -8,6 +8,7 @@ using NvAPIWrapper.Native.GPU;
 using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
+using NHelper.Localization;
 
 namespace NHelper.Managers;
 
@@ -45,8 +46,16 @@ internal static class GpuClockLimit
 
     public readonly record struct Result(bool Ok, string Message);
 
-    /// <summary>Whether N-Helper may write GPU settings at all - the one gate the GPU page exposes.</summary>
-    public static bool Managing => SettingsManager.Get("ManageGpuClocks", 0) == 1;
+    private static volatile bool _hasOwnedCap;
+
+    internal static bool HasOwnedCap
+    {
+        get => _hasOwnedCap;
+        set => _hasOwnedCap = value;
+    }
+
+    internal static bool ShouldReassert(int savedMhz, bool hasOwnedCap) =>
+        savedMhz > 0 || hasOwnedCap;
 
     /// <summary>The cap chosen for a profile, or zero for none.</summary>
     public static int SavedFor(PowerProfile profile) =>
@@ -131,7 +140,7 @@ internal static class GpuClockLimit
         lock (NvidiaGpuManager.NvHardwareGate)
         {
             if (GpuPowerState.IsAsleep)
-                return new Result(false, "The GPU is asleep.");
+                return new Result(false, Loc.Get("NH_GpuCapSleeping"));
 
             int target;
             int status;
@@ -139,16 +148,16 @@ internal static class GpuClockLimit
             try
             {
                 if (NvmlInit() != 0)
-                    return new Result(false, "NVML would not initialise.");
+                    return new Result(false, Loc.Get("NH_GpuCapNvmlInitFailed"));
                 nvmlInited = true;
 
                 if (NvmlDevice(0, out var device) is not { } handle)
-                    return new Result(false, "NVML reports no device.");
+                    return new Result(false, Loc.Get("NH_GpuCapNvmlNoDevice"));
 
                 var stock = NvmlGetMaxClock(handle, ClockGraphics, out var max) == 0 ? (int)max : 0;
                 var ceiling = stock > 0 ? CeilingFor(stock, coreOffset) : 0;
                 if (mhz.HasValue && ceiling <= 0)
-                    return new Result(false, "NVML did not report the GPU's maximum boost clock.");
+                    return new Result(false, Loc.Get("NH_GpuCapNoMaxClock"));
 
                 target = mhz is { } wanted ? Math.Clamp(wanted, FloorMhz, Math.Max(ceiling, FloorMhz)) : 0;
 
@@ -161,7 +170,7 @@ internal static class GpuClockLimit
             catch (Exception ex)
             {
                 Logger.Warn($"GPU clock limit: the write failed: {ex.Message}");
-                return new Result(false, "The driver refused the change (administrator rights are required).");
+                return new Result(false, Loc.Get("NH_GpuCapRefusedAdmin"));
             }
             finally
             {
@@ -174,7 +183,7 @@ internal static class GpuClockLimit
             if (status != 0)
             {
                 Logger.Warn($"GPU clock limit: NVML returned {status} for {(target > 0 ? target.ToString() : "reset")}.");
-                return new Result(false, $"NVML refused the change ({status}).");
+                return new Result(false, Loc.Format("NH_GpuCapNvmlStatus", status));
             }
 
             var actual = CurrentCapMhz();
@@ -183,14 +192,20 @@ internal static class GpuClockLimit
                         $"driver reports {(actual is { } held ? (held > 0 ? $"{held} MHz" : "no cap") : "nothing")}.");
 
             if (actual is not { } current)
-                return new Result(false, "The cap was sent but the driver would not report it back.");
+                return new Result(false, Loc.Get("NH_GpuCapNoReadback"));
 
             if (current != target)
-                return new Result(false, $"The driver kept {(current > 0 ? $"{current} MHz" : "no cap")} instead.");
+            {
+                var kept = current > 0
+                    ? Loc.Format("NH_GpuCapValueMhz", current)
+                    : Loc.Get("NH_GpuCapNoCapValue");
+                return new Result(false, Loc.Format("NH_GpuCapMismatch", kept));
+            }
 
+            _hasOwnedCap = target > 0;
             return new Result(true, target > 0
-                ? $"Capped at {target} MHz."
-                : "No cap; the GPU boosts freely.");
+                ? Loc.Format("NH_GpuCapSetOk", target)
+                : Loc.Get("NH_GpuCapClearedOk"));
         }
     }
 
@@ -201,13 +216,17 @@ internal static class GpuClockLimit
     /// </summary>
     public static void Reassert(PowerProfile profile)
     {
-        if (!Managing) return;
+        var saved = SavedFor(profile);
+        if (!ShouldReassert(saved, _hasOwnedCap)) return;
 
         lock (NvidiaGpuManager.NvHardwareGate)
         {
-            var saved = SavedFor(profile);
             if (CurrentCapMhz() is not { } current) return;
-            if (saved == 0 && current == 0) return;
+            if (saved == 0 && current == 0)
+            {
+                _hasOwnedCap = false;
+                return;
+            }
 
             var core = NvidiaGpuManager.SavedCoreOffset(profile);
             var effective = saved;
@@ -222,7 +241,11 @@ internal static class GpuClockLimit
                 }
             }
 
-            if (current == effective) return;
+            if (current == effective)
+            {
+                _hasOwnedCap = effective > 0;
+                return;
+            }
 
             Apply(effective == 0 ? null : effective, core);
         }

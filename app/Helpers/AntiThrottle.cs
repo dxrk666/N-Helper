@@ -11,11 +11,12 @@ public readonly record struct AntiThrottleDecision(
     bool HoldPrevious = false);
 
 /// <summary>
-/// Auto-mode thermal protection (ported from OpenSense's Anti-throttle design):
-/// When fan mode is Auto and chips approach throttling limits, linearly ramps fan boost
-/// from a protective floor (65%) up to 100% (CPU: limit-12..limit-6 -> 83..89 C on Ryzen 7 8845HS;
-/// GPU: limit-6..limit -> 81..87 C). Automatically holds on transient 1-2 tick sensor glitches and
-/// yields back to firmware Auto if sensors cool down or drop out for 3 consecutive ticks.
+/// Thermal protection controller (ported from OpenSense's Anti-throttle design) used in both
+/// Auto and Custom fan modes:
+/// When chips approach throttling limits, linearly ramps protective fan boost from a 65% floor
+/// up to 100% (CPU: limit-12..limit-6 -> 83..89 C on Ryzen 7 8845HS; GPU: limit-6..limit -> 81..87 C).
+/// Holds on transient 1-2 tick sensor glitches and signals a sensor fault after 3 consecutive
+/// invalid CPU readings so Auto mode yields back to firmware Auto and Custom mode enters Auto failsafe.
 /// </summary>
 public sealed class AntiThrottleController
 {
@@ -66,8 +67,8 @@ public sealed class AntiThrottleController
     }
 
     /// <summary>
-    /// Evaluates current CPU and GPU temperatures in Auto mode with 3 C release hysteresis
-    /// so hovering near 83 C CPU / 81 C GPU does not cause rapid Auto <-> 65% fan surging.
+    /// Evaluates current CPU and GPU temperatures in Auto or Custom mode with 3 C release hysteresis
+    /// so hovering near 83 C CPU / 81 C GPU does not cause rapid fan surging.
     /// Pass gpuTempC &lt;= 0 when the dGPU is sleeping in D3 so it never triggers false fan overrides.
     /// </summary>
     public AntiThrottleDecision Evaluate(

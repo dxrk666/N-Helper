@@ -523,7 +523,7 @@ public sealed class FansPowerForm : NForm
 
         _cmbBoost = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
         _pnlCpu.Controls.Add(_cmbBoost);
-        y += S(38);
+        y += S(36);
 
         if (_engine.IsAmdCpu)
         {
@@ -534,7 +534,7 @@ public sealed class FansPowerForm : NForm
                 SettingsManager.Save("ManageAmdSmu", _chkSmuAuto.Checked ? 1 : 0);
             };
             _pnlCpu.Controls.Add(_chkSmuAuto);
-            y += S(28);
+            y += S(26);
         }
 
         if (_engine.IsAmdCpu || _engine.IsIntelCpu)
@@ -575,9 +575,11 @@ public sealed class FansPowerForm : NForm
 
         _btnApplyCpu.Click += OnApplyCpuClick;
         _pnlCpu.Controls.Add(_btnApplyCpu);
-        y += S(38);
+        y += S(36);
 
-        _lblCpuFeedback = MakeLabel(0, y, w, S(46));
+        _lblCpuFeedback = MakeLabel(0, y, w, S(68));
+        _lblCpuFeedback.AutoEllipsis = true;
+        _lblCpuFeedback.UseMnemonic = false;
         _pnlCpu.Controls.Add(_lblCpuFeedback);
     }
 
@@ -655,9 +657,11 @@ public sealed class FansPowerForm : NForm
 
         _pnlGpu.Controls.Add(_btnResetGpu);
         _pnlGpu.Controls.Add(_btnApplyGpu);
-        y += S(40);
+        y += S(38);
 
-        _lblGpuFeedback = MakeLabel(0, y, w, S(42));
+        _lblGpuFeedback = MakeLabel(0, y, w, S(72));
+        _lblGpuFeedback.AutoEllipsis = true;
+        _lblGpuFeedback.UseMnemonic = false;
         _pnlGpu.Controls.Add(_lblGpuFeedback);
     }
 
@@ -683,27 +687,30 @@ public sealed class FansPowerForm : NForm
         };
         _btnPawnStart.Click += async (_, _) =>
         {
-            if (_engine.IsPreviewMode) return;
-            _btnPawnStart.Enabled = false;
             try
             {
-                var res = await PawnIoServiceController.ResumeDriverAsync();
-                if (IsDisposed) return;
-                _lblPawnStatus.Text = res.Detail;
-                _btnPawnDownload.Visible = res.State == PawnIoDriverState.NotInstalled;
-                if (_engine.IsIntelCpu)
+                if (_engine.IsPreviewMode) return;
+                _btnPawnStart.Enabled = false;
+                try
                 {
-                    _lastIntelLoadedProfile = _engine.CurrentProfile;
-                    LoadIntelCapState(_engine.CurrentProfile);
+                    var res = await PawnIoServiceController.ResumeDriverAsync();
+                    if (IsDisposed) return;
+                    _lblPawnStatus.Text = res.Detail;
+                    _btnPawnDownload.Visible = res.State == PawnIoDriverState.NotInstalled;
+                    if (_engine.IsIntelCpu)
+                    {
+                        _lastIntelLoadedProfile = _engine.CurrentProfile;
+                        LoadIntelCapState(_engine.CurrentProfile);
+                    }
+                }
+                finally
+                {
+                    if (!IsDisposed) _btnPawnStart.Enabled = true;
                 }
             }
             catch (Exception ex)
             {
                 Logger.Warn("UI: PawnStart failed.", ex);
-            }
-            finally
-            {
-                if (!IsDisposed) _btnPawnStart.Enabled = true;
             }
         };
 
@@ -717,27 +724,30 @@ public sealed class FansPowerForm : NForm
         };
         _btnPawnStop.Click += async (_, _) =>
         {
-            if (_engine.IsPreviewMode) return;
-            _btnPawnStop.Enabled = false;
             try
             {
-                var res = await PawnIoServiceController.PauseForAntiCheatAsync();
-                if (IsDisposed) return;
-                _lblPawnStatus.Text = res.Detail;
-                _btnPawnDownload.Visible = res.State == PawnIoDriverState.NotInstalled;
-                if (_engine.IsIntelCpu)
+                if (_engine.IsPreviewMode) return;
+                _btnPawnStop.Enabled = false;
+                try
                 {
-                    _lastIntelLoadedProfile = _engine.CurrentProfile;
-                    LoadIntelCapState(_engine.CurrentProfile);
+                    var res = await PawnIoServiceController.PauseForAntiCheatAsync();
+                    if (IsDisposed) return;
+                    _lblPawnStatus.Text = res.Detail;
+                    _btnPawnDownload.Visible = res.State == PawnIoDriverState.NotInstalled;
+                    if (_engine.IsIntelCpu)
+                    {
+                        _lastIntelLoadedProfile = _engine.CurrentProfile;
+                        LoadIntelCapState(_engine.CurrentProfile);
+                    }
+                }
+                finally
+                {
+                    if (!IsDisposed) _btnPawnStop.Enabled = true;
                 }
             }
             catch (Exception ex)
             {
                 Logger.Warn("UI: PawnStop failed.", ex);
-            }
-            finally
-            {
-                if (!IsDisposed) _btnPawnStop.Enabled = true;
             }
         };
 
@@ -1074,6 +1084,14 @@ public sealed class FansPowerForm : NForm
         _lblCpuTempVal!.Text = $"{_sldCpuTemp.Value} °C";
     }
 
+    private void SetStatusFeedback(Label? label, string text, Color foreColor)
+    {
+        if (label == null || IsDisposed) return;
+        label.Text = text;
+        label.ForeColor = foreColor;
+        _toolTip.SetToolTip(label, text);
+    }
+
     private async void OnResetCpuClick(object? sender, EventArgs e)
     {
         try
@@ -1083,8 +1101,7 @@ public sealed class FansPowerForm : NForm
                 var def = AmdRyzenSmuManager.GetDefaultLimits(_engine.CurrentProfile, !_engine.IsAcPower);
                 SetSmuSliders(def);
                 AmdRyzenSmuManager.ClearSavedFor(_engine.CurrentProfile, !_engine.IsAcPower);
-                _lblCpuFeedback.Text = Loc.Get("NH_CpuResetDone");
-                _lblCpuFeedback.ForeColor = NTheme.Current.TextSecondary;
+                SetStatusFeedback(_lblCpuFeedback, Loc.Get("NH_CpuResetDone"), NTheme.Current.TextSecondary);
                 return;
             }
 
@@ -1096,8 +1113,7 @@ public sealed class FansPowerForm : NForm
                 {
                     var res = await _engine.ResetIntelPowerCapAsync(_engine.CurrentProfile);
                     if (IsDisposed) return;
-                    _lblCpuFeedback.Text = res.Message;
-                    _lblCpuFeedback.ForeColor = res.Ok ? NTheme.Current.Success : NTheme.Current.Warning;
+                    SetStatusFeedback(_lblCpuFeedback, res.Message, res.Ok ? NTheme.Current.Success : NTheme.Current.Warning);
                     _lastIntelLoadedProfile = _engine.CurrentProfile;
                     LoadIntelCapState(_engine.CurrentProfile);
                 }
@@ -1161,12 +1177,12 @@ public sealed class FansPowerForm : NForm
             if (selectedEpp.HasValue)
                 previewParts.Add($"EPP {selectedEpp.Value}%");
             if (selectedBoost.HasValue)
-                previewParts.Add($"Boost {FormatBoostOptionLabel(selectedBoost.Value)}");
+                previewParts.Add(Loc.Format("NH_CpuBoostStatus", FormatBoostOptionLabel(selectedBoost.Value)));
 
-            _lblCpuFeedback.Text = previewParts.Count > 0
-                ? $"Preview: {string.Join(" · ", previewParts)}"
-                : "Preview: no settings selected.";
-            _lblCpuFeedback.ForeColor = NTheme.Current.Success;
+            SetStatusFeedback(
+                _lblCpuFeedback,
+                previewParts.Count > 0 ? $"Preview: {string.Join(" · ", previewParts)}" : Loc.Get("NH_CpuNoSelection"),
+                NTheme.Current.Success);
             return;
         }
 
@@ -1176,6 +1192,7 @@ public sealed class FansPowerForm : NForm
         {
             var feedbackParts = new List<string>();
             bool allOk = true;
+            bool smuPartial = false;
 
             if (_engine.IsAmdCpu && _sldStapm != null && _sldSlow != null && _sldFast != null && _sldCpuTemp != null)
             {
@@ -1192,13 +1209,16 @@ public sealed class FansPowerForm : NForm
                 {
                     var smuRes = await _powerActions.ApplyAmdSmuAsync(_engine.CurrentProfile, !_engine.IsAcPower, limits, "ui");
                     if (!smuRes.Ok) allOk = false;
-                    feedbackParts.Add(smuRes.Ok ? "SMU OK" : $"SMU: {smuRes.Message}");
+                    if (smuRes.PartialSuccess) smuPartial = true;
+                    feedbackParts.Add(!smuRes.Ok || smuRes.PartialSuccess
+                        ? $"{Loc.Get("NH_SmuStatusPrefix")}: {smuRes.Message}"
+                        : Loc.Get("NH_SmuStatusOk"));
                 }
                 catch (Exception ex)
                 {
                     allOk = false;
                     Logger.Warn("UI: AMD SMU apply failed during OnApplyCpuClick.", ex);
-                    feedbackParts.Add($"SMU: {ex.Message}");
+                    feedbackParts.Add($"{Loc.Get("NH_SmuStatusPrefix")}: {ex.Message}");
                 }
             }
             else if (_engine.IsIntelCpu && _intelCapWritable && _sldPl1 != null && _sldPl2 != null)
@@ -1207,7 +1227,7 @@ public sealed class FansPowerForm : NForm
                 {
                     var intelRes = await _powerActions.ApplyIntelCapAsync(_engine.CurrentProfile, _sldPl1.Value, _sldPl2.Value);
                     if (!intelRes.Ok) allOk = false;
-                    feedbackParts.Add(intelRes.Ok ? "PL1/PL2 OK" : $"PL1/PL2: {intelRes.Message}");
+                    feedbackParts.Add(intelRes.Ok ? Loc.Get("NH_IntelCapStatusOk") : $"PL1/PL2: {intelRes.Message}");
                 }
                 catch (Exception ex)
                 {
@@ -1240,7 +1260,7 @@ public sealed class FansPowerForm : NForm
                     var boostRes = await _powerActions.ApplyBoostModeAsync(selectedBoost.Value);
                     if (!boostRes.Success) allOk = false;
                     feedbackParts.Add(boostRes.Success
-                        ? $"Boost {FormatBoostOptionLabel(boostRes.Value)}"
+                        ? Loc.Format("NH_CpuBoostStatus", FormatBoostOptionLabel(boostRes.Value))
                         : $"Boost: {boostRes.Message}");
                 }
                 catch (Exception ex)
@@ -1269,10 +1289,16 @@ public sealed class FansPowerForm : NForm
                     ApplyWindowsPowerSnapshots(eppSnap, boostSnap, isAcPower);
                 }
 
-                _lblCpuFeedback.Text = feedbackParts.Count > 0
+                var palette = NTheme.Current;
+                var feedbackColor = !allOk
+                    ? palette.Warning
+                    : smuPartial
+                        ? NTheme.EnsureContrast(palette.Accent, palette.Surface, 4.5)
+                        : palette.Success;
+                var feedbackText = feedbackParts.Count > 0
                     ? string.Join(" · ", feedbackParts)
                     : Loc.Get("NH_CpuNoSelection");
-                _lblCpuFeedback.ForeColor = allOk ? NTheme.Current.Success : NTheme.Current.Warning;
+                SetStatusFeedback(_lblCpuFeedback, feedbackText, feedbackColor);
             }
 
             if (InvokeRequired)
@@ -1301,97 +1327,342 @@ public sealed class FansPowerForm : NForm
         }
     }
 
-    private async void OnApplyGpuClick(object? sender, EventArgs e)
+    internal readonly record struct GpuActionOutcome(bool AllOk, string Message);
+
+    internal static bool ComputeDesiredClockManagementEnabled(
+        int core,
+        int mem,
+        bool wasClockManagementEnabled,
+        bool hasAnySavedOffsets) =>
+        (core != 0 || mem != 0) || (wasClockManagementEnabled && hasAnySavedOffsets);
+
+    internal static GpuActionOutcome ExecuteGpuApply(
+        int core,
+        int mem,
+        int savedTemp,
+        int cap,
+        bool hadOwnedOffsets,
+        bool hadPrevThermal,
+        bool hadPrevCap,
+        bool wantClockMgmtEnabled,
+        Action<bool> saveClockManagement,
+        Func<int, int, (bool Ok, string? Error)> trySetClocks,
+        Func<(bool Ok, string Message)> tryClearAppliedOffsets,
+        Func<int?, GpuThermalTarget.Result> applyThermal,
+        Func<int?, int, GpuClockLimit.Result> applyCap)
     {
-        if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
-        int core = _sldCoreOc.Value;
-        int mem = _sldMemOc.Value;
-        int temp = _sldGpuTemp.Value;
-        int cap = _sldGpuCap.Value < 1000 ? 0 : _sldGpuCap.Value;
-        var profile = _engine.CurrentProfile;
+        if (wantClockMgmtEnabled)
+            saveClockManagement(true);
 
-        SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, (core != 0 || mem != 0) ? 1 : 0);
-        SettingsManager.Save($"GpuCore_{profile}", core);
-        SettingsManager.Save($"GpuMem_{profile}", mem);
-        GpuThermalTarget.SaveFor(profile, temp);
-        GpuClockLimit.SaveFor(profile, cap);
+        var okParts = new List<string>();
+        var errParts = new List<string>();
+        bool hasFailure = false;
+        bool clearOk = true;
 
-        if (_engine.IsPreviewMode)
+        if (core != 0 || mem != 0)
         {
-            _lblGpuFeedback!.Text = $"{_engine.GpuName} Preview: Core {core:+#;-#;0} / Mem {mem:+#;-#;0} · {temp}°C";
+            var (ok, err) = trySetClocks(core, mem);
+            if (ok)
+            {
+                okParts.Add(Loc.Format(
+                    "NH_GpuOffsetsApplied",
+                    NvidiaGpuManager.FormatOffset(core),
+                    NvidiaGpuManager.FormatOffset(mem)));
+            }
+            else
+            {
+                hasFailure = true;
+                if (!string.IsNullOrWhiteSpace(err))
+                    errParts.Add(err);
+            }
+        }
+        else if (hadOwnedOffsets)
+        {
+            var clearRes = tryClearAppliedOffsets();
+            clearOk = clearRes.Ok;
+            if (clearRes.Ok)
+            {
+                if (!string.IsNullOrWhiteSpace(clearRes.Message))
+                    okParts.Add(clearRes.Message);
+            }
+            else
+            {
+                hasFailure = true;
+                if (!string.IsNullOrWhiteSpace(clearRes.Message))
+                    errParts.Add(clearRes.Message);
+            }
+        }
+
+        // Only disable ManageGpuClocks AFTER TryClearAppliedOffsets succeeds (or when nothing was owned).
+        if (!wantClockMgmtEnabled && (!hadOwnedOffsets || clearOk))
+            saveClockManagement(false);
+
+        if (savedTemp > 0)
+        {
+            var tRes = applyThermal(savedTemp);
+            RecordResult(tRes.Ok, tRes.Message, okParts, errParts, ref hasFailure);
+        }
+        else if (hadPrevThermal)
+        {
+            var tRes = applyThermal(null);
+            RecordResult(tRes.Ok, tRes.Message, okParts, errParts, ref hasFailure);
+        }
+
+        if (cap > 0)
+        {
+            var cRes = applyCap(cap, core);
+            RecordResult(cRes.Ok, cRes.Message, okParts, errParts, ref hasFailure);
+        }
+        else if (hadPrevCap)
+        {
+            var cRes = applyCap(null, core);
+            RecordResult(cRes.Ok, cRes.Message, okParts, errParts, ref hasFailure);
+        }
+
+        if (!hasFailure && errParts.Count == 0)
+        {
+            return new GpuActionOutcome(
+                true,
+                okParts.Count > 0 ? string.Join(" ", okParts) : Loc.Get("NH_GpuStockSaved"));
+        }
+
+        return new GpuActionOutcome(false, string.Join(" ", okParts.Concat(errParts)));
+    }
+
+    internal static GpuActionOutcome ExecuteGpuReset(
+        bool hadOwnedOffsets,
+        bool hadPrevThermal,
+        bool hadPrevCap,
+        bool keepClockMgmtEnabled,
+        Action<bool> saveClockManagement,
+        Func<(bool Ok, string Message)> tryClearAppliedOffsets,
+        Func<int?, GpuThermalTarget.Result> applyThermal,
+        Func<int?, int, GpuClockLimit.Result> applyCap)
+    {
+        var okParts = new List<string>();
+        var errParts = new List<string>();
+        bool hasFailure = false;
+        bool clearOk = true;
+
+        if (hadOwnedOffsets)
+        {
+            var clearRes = tryClearAppliedOffsets();
+            clearOk = clearRes.Ok;
+            RecordResult(clearRes.Ok, clearRes.Message, okParts, errParts, ref hasFailure);
+        }
+
+        // Only disable ManageGpuClocks AFTER TryClearAppliedOffsets succeeds (or when nothing was owned).
+        if (!keepClockMgmtEnabled && (!hadOwnedOffsets || clearOk))
+            saveClockManagement(false);
+
+        if (hadPrevThermal)
+        {
+            var tRes = applyThermal(null);
+            RecordResult(tRes.Ok, tRes.Message, okParts, errParts, ref hasFailure);
+        }
+
+        if (hadPrevCap)
+        {
+            var cRes = applyCap(null, 0);
+            RecordResult(cRes.Ok, cRes.Message, okParts, errParts, ref hasFailure);
+        }
+
+        if (!hasFailure && errParts.Count == 0)
+        {
+            return new GpuActionOutcome(
+                true,
+                okParts.Count > 0 ? string.Join(" ", okParts) : Loc.Get("NH_GpuResetOk"));
+        }
+
+        return new GpuActionOutcome(false, string.Join(" ", okParts.Concat(errParts)));
+    }
+
+    private static void RecordResult(
+        bool ok,
+        string? message,
+        List<string> okParts,
+        List<string> errParts,
+        ref bool hasFailure)
+    {
+        if (ok)
+        {
+            if (!string.IsNullOrWhiteSpace(message))
+                okParts.Add(message);
             return;
         }
 
-        if (_btnApplyGpu != null) _btnApplyGpu.Enabled = false;
-        if (_btnResetGpu != null) _btnResetGpu.Enabled = false;
+        hasFailure = true;
+        if (!string.IsNullOrWhiteSpace(message))
+            errParts.Add(message);
+    }
+
+    private async void OnApplyGpuClick(object? sender, EventArgs e)
+    {
         try
         {
-            var result = await Task.Run(() =>
-            {
-                string? err = null;
-                bool ok = _engine.GpuManager?.TrySetClocks(core, mem, out err, "ui") ?? false;
-                var tRes = GpuThermalTarget.Apply(temp);
-                var cRes = GpuClockLimit.Apply(cap > 0 ? cap : null, core);
-                return (ok, err, tRes, cRes);
-            });
-            if (IsDisposed) return;
+            if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
+            int core = _sldCoreOc.Value;
+            int mem = _sldMemOc.Value;
+            int temp = _sldGpuTemp.Value;
+            int savedTemp = temp >= 87 ? 0 : temp;
+            int cap = _sldGpuCap.Value < 1000 ? 0 : _sldGpuCap.Value;
+            var profile = _engine.CurrentProfile;
 
-            _lblGpuFeedback!.Text = result.ok ? $"{result.tRes.Message}" : (result.err ?? result.cRes.Message);
-            _lblGpuFeedback.ForeColor = result.ok ? NTheme.Current.Success : NTheme.Current.Warning;
+            bool hadOwnedOffsets = _engine.GpuManager?.HasOwnedOffsets() ?? false;
+            bool hadPrevThermal = GpuThermalTarget.SavedFor(profile) > 0 || GpuThermalTarget.HasOwnedTarget;
+            bool hadPrevCap = GpuClockLimit.SavedFor(profile) > 0 || GpuClockLimit.HasOwnedCap;
+            bool wasClockMgmtEnabled = NvidiaGpuManager.IsClockManagementEnabled();
+
+            NvidiaGpuManager.SaveCoreOffset(profile, core);
+            NvidiaGpuManager.SaveMemoryOffset(profile, mem);
+            GpuThermalTarget.SaveFor(profile, savedTemp);
+            GpuClockLimit.SaveFor(profile, cap);
+
+            bool wantClockMgmtEnabled = ComputeDesiredClockManagementEnabled(
+                core,
+                mem,
+                wasClockMgmtEnabled,
+                NvidiaGpuManager.HasAnySavedOffsets());
+
+            if (_engine.IsPreviewMode)
+            {
+                SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, wantClockMgmtEnabled ? 1 : 0);
+                SetStatusFeedback(
+                    _lblGpuFeedback,
+                    $"{_engine.GpuName} Preview: Core {core:+#;-#;0} / Mem {mem:+#;-#;0} · {temp}°C",
+                    NTheme.Current.Success);
+                return;
+            }
+
+            if (_btnApplyGpu != null) _btnApplyGpu.Enabled = false;
+            if (_btnResetGpu != null) _btnResetGpu.Enabled = false;
+            try
+            {
+                var gpuManager = _engine.GpuManager;
+                var outcome = await Task.Run(() => ExecuteGpuApply(
+                    core,
+                    mem,
+                    savedTemp,
+                    cap,
+                    hadOwnedOffsets,
+                    hadPrevThermal,
+                    hadPrevCap,
+                    wantClockMgmtEnabled,
+                    enabled => SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, enabled ? 1 : 0),
+                    (c, m) =>
+                    {
+                        if (gpuManager == null)
+                            return (false, Loc.Get("NH_GpuNotDetected"));
+                        bool ok = gpuManager.TrySetClocks(c, m, out var err, "ui");
+                        return (ok, err);
+                    },
+                    () =>
+                    {
+                        if (gpuManager == null)
+                            return (false, Loc.Get("NH_GpuNotDetected"));
+                        bool ok = gpuManager.TryClearAppliedOffsets(out var msg);
+                        return (ok, msg);
+                    },
+                    t => GpuThermalTarget.Apply(t),
+                    (c, coreMhz) => GpuClockLimit.Apply(c, coreMhz)));
+                if (IsDisposed) return;
+
+                SetStatusFeedback(
+                    _lblGpuFeedback,
+                    outcome.Message,
+                    outcome.AllOk ? NTheme.Current.Success : NTheme.Current.Warning);
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    if (_btnApplyGpu != null) _btnApplyGpu.Enabled = true;
+                    if (_btnResetGpu != null) _btnResetGpu.Enabled = true;
+                }
+            }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: OnApplyGpuClick failed.", ex);
         }
-        finally
-        {
-            if (!IsDisposed)
-            {
-                if (_btnApplyGpu != null) _btnApplyGpu.Enabled = true;
-                if (_btnResetGpu != null) _btnResetGpu.Enabled = true;
-            }
-        }
     }
 
     private async void OnResetGpuClick(object? sender, EventArgs e)
     {
-        if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
-        _sldCoreOc.Value = 0;
-        _sldMemOc.Value = 0;
-        _sldGpuTemp.Value = 87;
-        _sldGpuCap.Value = 0;
-        UpdateGpuSliderLabels();
-
-        SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, 0);
-        if (_engine.IsPreviewMode) return;
-
-        if (_btnApplyGpu != null) _btnApplyGpu.Enabled = false;
-        if (_btnResetGpu != null) _btnResetGpu.Enabled = false;
         try
         {
-            string? msg = await Task.Run(() =>
-            {
-                string? clearedMsg = null;
-                _engine.GpuManager?.TryClearAppliedOffsets(out clearedMsg);
-                GpuThermalTarget.Apply(null);
-                GpuClockLimit.Apply(null, 0);
-                return clearedMsg;
-            });
-            if (IsDisposed) return;
+            if (_sldCoreOc == null || _sldMemOc == null || _sldGpuTemp == null || _sldGpuCap == null) return;
+            var profile = _engine.CurrentProfile;
 
-            if (_lblGpuFeedback != null) _lblGpuFeedback.Text = msg ?? Loc.Get("NH_Reset");
+            bool hadOwnedOffsets = _engine.GpuManager?.HasOwnedOffsets() ?? false;
+            bool hadPrevThermal = GpuThermalTarget.SavedFor(profile) > 0 || GpuThermalTarget.HasOwnedTarget;
+            bool hadPrevCap = GpuClockLimit.SavedFor(profile) > 0 || GpuClockLimit.HasOwnedCap;
+            bool wasClockMgmtEnabled = NvidiaGpuManager.IsClockManagementEnabled();
+
+            _sldCoreOc.Value = 0;
+            _sldMemOc.Value = 0;
+            _sldGpuTemp.Value = 87;
+            _sldGpuCap.Value = 0;
+            UpdateGpuSliderLabels();
+
+            NvidiaGpuManager.SaveCoreOffset(profile, 0);
+            NvidiaGpuManager.SaveMemoryOffset(profile, 0);
+            GpuThermalTarget.SaveFor(profile, 0);
+            GpuClockLimit.SaveFor(profile, 0);
+
+            bool keepClockMgmtEnabled = ComputeDesiredClockManagementEnabled(
+                0,
+                0,
+                wasClockMgmtEnabled,
+                NvidiaGpuManager.HasAnySavedOffsets());
+
+            if (_engine.IsPreviewMode)
+            {
+                if (!keepClockMgmtEnabled)
+                    SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, 0);
+                SetStatusFeedback(_lblGpuFeedback, Loc.Get("NH_GpuResetOk"), NTheme.Current.Success);
+                return;
+            }
+
+            if (_btnApplyGpu != null) _btnApplyGpu.Enabled = false;
+            if (_btnResetGpu != null) _btnResetGpu.Enabled = false;
+            try
+            {
+                var gpuManager = _engine.GpuManager;
+                var outcome = await Task.Run(() => ExecuteGpuReset(
+                    hadOwnedOffsets,
+                    hadPrevThermal,
+                    hadPrevCap,
+                    keepClockMgmtEnabled,
+                    enabled => SettingsManager.Save(NvidiaGpuManager.ManageGpuClocksKey, enabled ? 1 : 0),
+                    () =>
+                    {
+                        if (gpuManager == null)
+                            return (false, Loc.Get("NH_GpuNotDetected"));
+                        bool ok = gpuManager.TryClearAppliedOffsets(out var msg);
+                        return (ok, msg);
+                    },
+                    t => GpuThermalTarget.Apply(t),
+                    (c, coreMhz) => GpuClockLimit.Apply(c, coreMhz)));
+                if (IsDisposed) return;
+
+                SetStatusFeedback(
+                    _lblGpuFeedback,
+                    outcome.Message,
+                    outcome.AllOk ? NTheme.Current.Success : NTheme.Current.Warning);
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    if (_btnApplyGpu != null) _btnApplyGpu.Enabled = true;
+                    if (_btnResetGpu != null) _btnResetGpu.Enabled = true;
+                }
+            }
         }
         catch (Exception ex)
         {
             Logger.Warn("UI: OnResetGpuClick failed.", ex);
-        }
-        finally
-        {
-            if (!IsDisposed)
-            {
-                if (_btnApplyGpu != null) _btnApplyGpu.Enabled = true;
-                if (_btnResetGpu != null) _btnResetGpu.Enabled = true;
-            }
         }
     }
 
@@ -1669,8 +1940,8 @@ public sealed class FansPowerForm : NForm
 
             if (_engine.HasNvidiaGpu && _sldCoreOc != null && _sldMemOc != null && _sldGpuTemp != null && _sldGpuCap != null)
             {
-                _sldCoreOc.Value = Math.Clamp(SettingsManager.Get($"GpuCore_{profile}", 0), -250, 250);
-                _sldMemOc.Value = Math.Clamp(SettingsManager.Get($"GpuMem_{profile}", 0), -500, 1000);
+                _sldCoreOc.Value = Math.Clamp(NvidiaGpuManager.SavedCoreOffset(profile), -250, 250);
+                _sldMemOc.Value = Math.Clamp(NvidiaGpuManager.SavedMemoryOffset(profile), -500, 1000);
                 var savedT = GpuThermalTarget.SavedFor(profile);
                 _sldGpuTemp.Value = Math.Clamp(savedT > 0 ? savedT : 87, 70, 87);
                 var savedCap = GpuClockLimit.SavedFor(profile);
