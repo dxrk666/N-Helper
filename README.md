@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Lightweight, open-source hardware control utility for Acer Nitro &amp; Predator laptops.</b><br/>
-  Single ~2.2 MB executable · ~25 MB idle RAM · Zero telemetry · MIT License
+  Single ~2.5 MB executable · ~25 MB idle RAM · Zero telemetry · MIT License
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@ Official Acer NitroSense and PredatorSense rely on heavy Electron/UWP stacks and
 
 | Metric | NitroSense / PredatorSense | N-Helper |
 |---|---|---|
-| **Footprint / Size** | ~300–500 MB installer + UWP/Electron stack | ~2.2 MB single executable |
+| **Footprint / Size** | ~300–500 MB installer + UWP/Electron stack | ~2.5 MB single executable |
 | **Idle RAM** | 300–600+ MB | ~25 MB |
 | **Background Services** | Multiple persistent Acer & telemetry services | None (single tray process) |
 | **Telemetry** | OEM analytics & background update daemons | Zero network calls (manual update check only) |
@@ -106,7 +106,7 @@ N-Helper works generically across Acer gaming laptops without per-model hardcodi
 
 ## Installation
 
-1. **Download the latest release:** Grab `NHelper-v1.3.0-win-x64.zip` (~2.2 MB) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`).
+1. **Download the latest release:** Grab `NHelper-v1.3.0-win-x64.zip` (~2.5 MB) from [GitHub Releases](https://github.com/dxrk666/N-Helper/releases/latest) and extract `NHelper.exe` to a permanent folder (e.g. `C:\NHelper\NHelper.exe`).
 2. **Install .NET 10 Desktop Runtime (x64):** Required once on Windows — [Download from Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (*".NET Desktop Runtime 10.x — Windows x64"*).
 3. *(Optional)* **Install PawnIO Driver:** Needed only for direct CPU wattage/Vcore telemetry, AMD Ryzen SMU limits, or Intel PL1/PL2 caps — [Download signed driver from pawnio.eu](https://pawnio.eu/). N-Helper runs cleanly without it using Acer EC/WMI alone.
 4. **Run `NHelper.exe`:** Grant UAC administrator elevation (needed for Acer WMI/EC control and scheduled startup), enable **Run on Startup**, and optionally click **Extra → System → Stop & Disable** to stop stock Acer background services from conflicting with N-Helper.
@@ -135,7 +135,7 @@ cd N-Helper
 # Run full unit test suite (574 tests)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
-# Build lightweight single-file executable (~2.2 MB)
+# Build lightweight single-file executable (~2.5 MB)
 dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o dist
 ```
 
