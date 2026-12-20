@@ -116,6 +116,7 @@ public static class UiCapture
             {
                 "main" => new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false),
                 "fans-cpu" => CreateFans(engine, 0),
+                "fans-cpu-warn" => CreateFans(engine, 0, overlayWarning: true),
                 "fans-gpu" => CreateFans(engine, 1),
                 "fans-pawn" => CreateFans(engine, 2),
                 "extra" => CreateExtra(engine, 3),
@@ -147,9 +148,11 @@ public static class UiCapture
         }
     }
 
-    private static FansPowerForm CreateFans(NHelperEngine engine, int tab)
+    private static FansPowerForm CreateFans(NHelperEngine engine, int tab, bool overlayWarning = false)
     {
         var f = new FansPowerForm(engine);
+        if (overlayWarning)
+            f.SetOverlayWarningForCapture(true);
         f.SelectTab(tab);
         return f;
     }

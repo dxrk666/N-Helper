@@ -378,7 +378,10 @@ public static class AmdRyzenSmuManager
             return new AmdSmuApplyResult(false, Loc.Get("NH_SmuMgmtOff"), GetDefaultLimits(profile, onBattery));
 
         if (!hasSavedFor(profile, onBattery))
+        {
+            Logger.Info($"AMD SMU [{trigger}] ({profile}/{(onBattery ? "DC" : "AC")}): no custom limits saved; skipping reapply.");
             return new AmdSmuApplyResult(true, Loc.Get("NH_SmuNoCustomSaved"), GetDefaultLimits(profile, onBattery));
+        }
 
         if (ct.IsCancellationRequested)
             return new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery));

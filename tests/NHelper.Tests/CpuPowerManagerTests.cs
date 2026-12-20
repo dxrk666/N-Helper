@@ -252,22 +252,40 @@ public class CpuPowerManagerTests
     }
 
     [Fact]
-    public async Task ApplyEppAsync_BoolOverloadAndSingleArgOverload_BothWriteAcAndDc()
+    public async Task ApplyEppAsync_BoolOverloadWritesActiveSideOnly_AndSingleArgWritesBoth()
     {
-        var backend = new FakePowerSchemeBackend { WriteSecondaryError = 2 };
+        var backend = new FakePowerSchemeBackend { WriteSecondaryError = 0 };
         backend.SetValue(CpuPowerManager.EppSettingGuid, ac: 50, dc: 80);
+        backend.SetValue(CpuPowerManager.Epp1SettingGuid, ac: 50, dc: 80);
 
         using var scope = CpuPowerManager.UseBackendForTests(backend);
 
-        var r1 = await CpuPowerManager.ApplyEppAsync(isOnline: false, percent: 0);
-        Assert.True(r1.Success, r1.Message);
-        Assert.Equal(0u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
+        // DC-only write: AC stays 50, DC becomes 0 (including PERFEPP1).
+        var rDc = await CpuPowerManager.ApplyEppAsync(isOnline: false, percent: 0);
+        Assert.True(rDc.Success, rDc.Message);
+        Assert.Equal(50u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
         Assert.Equal(0u, backend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+        Assert.Equal(50u, backend.Values[(CpuPowerManager.Epp1SettingGuid, true)]);
+        Assert.Equal(0u, backend.Values[(CpuPowerManager.Epp1SettingGuid, false)]);
+        Assert.DoesNotContain(backend.WriteCalls, c => c.IsAc);
 
-        var r2 = await CpuPowerManager.ApplyEppAsync(80);
-        Assert.True(r2.Success, r2.Message);
+        // AC-only write: AC becomes 33, DC stays 0.
+        backend.WriteCalls.Clear();
+        var rAc = await CpuPowerManager.ApplyEppAsync(isOnline: true, percent: 33);
+        Assert.True(rAc.Success, rAc.Message);
+        Assert.Equal(33u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
+        Assert.Equal(0u, backend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+        Assert.Equal(33u, backend.Values[(CpuPowerManager.Epp1SettingGuid, true)]);
+        Assert.Equal(0u, backend.Values[(CpuPowerManager.Epp1SettingGuid, false)]);
+        Assert.DoesNotContain(backend.WriteCalls, c => !c.IsAc);
+
+        // Single-arg legacy overload still writes BOTH AC and DC.
+        var rBoth = await CpuPowerManager.ApplyEppAsync(80);
+        Assert.True(rBoth.Success, rBoth.Message);
         Assert.Equal(80u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
         Assert.Equal(80u, backend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+        Assert.Equal(80u, backend.Values[(CpuPowerManager.Epp1SettingGuid, true)]);
+        Assert.Equal(80u, backend.Values[(CpuPowerManager.Epp1SettingGuid, false)]);
     }
 
     [Fact]
@@ -670,22 +688,157 @@ public class CpuPowerManagerTests
     }
 
     [Fact]
-    public async Task ApplyBoostModeAsync_BoolOverloadAndSingleArgOverload_BothWriteAcAndDc()
+    public async Task ApplyBoostModeAsync_BoolOverloadWritesActiveSideOnly_AndSingleArgWritesBoth()
     {
-        var backend = new FakePowerSchemeBackend { WriteSecondaryError = 2 };
+        var backend = new FakePowerSchemeBackend { WriteSecondaryError = 0 };
         backend.SetValue(CpuPowerManager.BoostSettingGuid, ac: 4, dc: 4);
+        backend.SetValue(CpuPowerManager.Boost1SettingGuid, ac: 4, dc: 4);
 
         using var scope = CpuPowerManager.UseBackendForTests(backend);
 
-        var r1 = await CpuPowerManager.ApplyBoostModeAsync(isOnline: true, value: 2);
-        Assert.True(r1.Success, r1.Message);
+        // AC-only write: AC becomes 2, DC stays 4 (including PERFBOOSTMODE1).
+        var rAc = await CpuPowerManager.ApplyBoostModeAsync(isOnline: true, value: 2);
+        Assert.True(rAc.Success, rAc.Message);
         Assert.Equal(2u, backend.Values[(CpuPowerManager.BoostSettingGuid, true)]);
-        Assert.Equal(2u, backend.Values[(CpuPowerManager.BoostSettingGuid, false)]);
+        Assert.Equal(4u, backend.Values[(CpuPowerManager.BoostSettingGuid, false)]);
+        Assert.Equal(2u, backend.Values[(CpuPowerManager.Boost1SettingGuid, true)]);
+        Assert.Equal(4u, backend.Values[(CpuPowerManager.Boost1SettingGuid, false)]);
+        Assert.DoesNotContain(backend.WriteCalls, c => !c.IsAc);
 
-        var r2 = await CpuPowerManager.ApplyBoostModeAsync(0);
-        Assert.True(r2.Success, r2.Message);
+        // DC-only write: AC stays 2, DC becomes 1.
+        backend.WriteCalls.Clear();
+        var rDc = await CpuPowerManager.ApplyBoostModeAsync(isOnline: false, value: 1);
+        Assert.True(rDc.Success, rDc.Message);
+        Assert.Equal(2u, backend.Values[(CpuPowerManager.BoostSettingGuid, true)]);
+        Assert.Equal(1u, backend.Values[(CpuPowerManager.BoostSettingGuid, false)]);
+        Assert.Equal(2u, backend.Values[(CpuPowerManager.Boost1SettingGuid, true)]);
+        Assert.Equal(1u, backend.Values[(CpuPowerManager.Boost1SettingGuid, false)]);
+        Assert.DoesNotContain(backend.WriteCalls, c => c.IsAc);
+
+        // Single-arg legacy overload still writes BOTH AC and DC.
+        var rBoth = await CpuPowerManager.ApplyBoostModeAsync(0);
+        Assert.True(rBoth.Success, rBoth.Message);
         Assert.Equal(0u, backend.Values[(CpuPowerManager.BoostSettingGuid, true)]);
         Assert.Equal(0u, backend.Values[(CpuPowerManager.BoostSettingGuid, false)]);
+        Assert.Equal(0u, backend.Values[(CpuPowerManager.Boost1SettingGuid, true)]);
+        Assert.Equal(0u, backend.Values[(CpuPowerManager.Boost1SettingGuid, false)]);
+    }
+
+    [Fact]
+    public void IsBestPerformanceAcOverlayActive_EvaluatesAcStateAndGuidSafely()
+    {
+        const string bestPerf = "ded574b5-45a0-4f42-8737-46345c09c238";
+        const string betterPerf = "3af9b8d9-7c97-431d-ad78-34a8bfea439f";
+
+        Assert.True(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: true, () => bestPerf));
+        Assert.True(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: true, () => $"  {{{bestPerf.ToUpperInvariant()}}}  "));
+        Assert.False(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: false, () => bestPerf));
+        Assert.False(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: true, () => betterPerf));
+        Assert.False(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: true, () => null));
+        Assert.False(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: true, () => "not-a-guid"));
+        Assert.False(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: true, () => throw new InvalidOperationException("boom")));
+
+        var prevReader = CpuPowerManager.ActiveAcOverlayReaderForTest;
+        try
+        {
+            CpuPowerManager.ActiveAcOverlayReaderForTest = () => bestPerf;
+            Assert.True(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: true));
+            Assert.False(CpuPowerManager.IsBestPerformanceAcOverlayActive(isAcPower: false));
+        }
+        finally
+        {
+            CpuPowerManager.ActiveAcOverlayReaderForTest = prevReader;
+        }
+    }
+
+    [Theory]
+    [InlineData(ThemePreference.Dark, Loc.English)]
+    [InlineData(ThemePreference.Light, Loc.English)]
+    [InlineData(ThemePreference.Dark, Loc.Russian)]
+    [InlineData(ThemePreference.Light, Loc.Russian)]
+    public void FansPowerForm_OverlayWarningBanner_ShowsWithWcagContrastAndNoClipping_AndSourceScopedApply(
+        ThemePreference theme,
+        string lang)
+    {
+        NTheme.SetCaptureOverride(theme);
+        Loc.SetCaptureOverride(lang);
+        try
+        {
+            RunOnStaAsync(async () =>
+            {
+                var backend = new FakePowerSchemeBackend { WriteSecondaryError = 2 };
+                backend.SetValue(CpuPowerManager.EppSettingGuid, ac: 50, dc: 80);
+                backend.SetValue(CpuPowerManager.BoostSettingGuid, ac: 4, dc: 1);
+
+                using var scope = CpuPowerManager.UseBackendForTests(backend);
+                using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+                var actions = new FansPowerForm.CpuPowerActions(
+                    GetEppSnapshot: CpuPowerManager.GetEppSnapshot,
+                    GetBoostModeSnapshot: CpuPowerManager.GetBoostModeSnapshot,
+                    ApplyEppAsync: CpuPowerManager.ApplyEppAsync,
+                    ApplyBoostModeAsync: CpuPowerManager.ApplyBoostModeAsync,
+                    ApplyAmdSmuAsync: (_, _, l, _) => Task.FromResult(new AmdSmuApplyResult(true, "SMU OK", l)),
+                    ApplyIntelCapAsync: (_, _, _) => Task.FromResult(new CpuPowerCap.Result(true, "PL OK")),
+                    SkipPreviewPowerShortCircuit: true,
+                    ApplyEppForSourceAsync: CpuPowerManager.ApplyEppAsync,
+                    ApplyBoostModeForSourceAsync: CpuPowerManager.ApplyBoostModeAsync,
+                    IsBestPerformanceAcOverlayActive: isAc => isAc);
+
+                using var form = new FansPowerForm(engine, actions);
+                _ = form.Handle;
+                await form.RefreshWindowsPowerStateAsync();
+
+                // Warning banner visible on AC, meets WCAG AA >= 4.5 contrast even after ApplyTheme, and does not overlap or clip.
+                Assert.True(form.IsWindowsOverlayWarningVisibleForTest);
+                Assert.Equal(Loc.Get("NH_WinOverlayBestPerfWarn"), form.WindowsOverlayWarningTextForTest);
+
+                var pnlCpu = GetPrivateField<Panel>(form, "_pnlCpu");
+                var cmbBoost = GetPrivateField<NComboBox>(form, "_cmbBoost");
+                var lblWarn = GetPrivateField<Label>(form, "_lblWinOverlayWarn");
+                var chkSmuAuto = GetPrivateField<CheckBox>(form, "_chkSmuAuto");
+                var btnApply = GetPrivateField<NTileButton>(form, "_btnApplyCpu");
+                var lblFeedback = GetPrivateField<Label>(form, "_lblCpuFeedback");
+                var sldAtTemp = GetPrivateField<NSlider>(form, "_sldAtTemp");
+
+                Assert.Equal(100, sldAtTemp.Maximum);
+
+                form.ApplyTheme();
+                Assert.Equal(NTheme.WarningOnSurface(NTheme.Current), lblWarn.ForeColor);
+                Assert.True(NTheme.GetContrastRatio(lblWarn.ForeColor, NTheme.Current.Surface) >= 4.5);
+
+                Assert.True(lblWarn.Top >= cmbBoost.Bottom);
+                Assert.True(chkSmuAuto.Top >= lblWarn.Bottom);
+                Assert.True(btnApply.Top >= chkSmuAuto.Bottom);
+                Assert.True(lblFeedback.Top >= btnApply.Bottom);
+                Assert.True(lblFeedback.Bottom <= pnlCpu.Height);
+
+                var measuredWarn = TextRenderer.MeasureText(
+                    lblWarn.Text,
+                    lblWarn.Font,
+                    new System.Drawing.Size(lblWarn.Width, int.MaxValue),
+                    TextFormatFlags.WordBreak);
+                Assert.True(
+                    lblWarn.Height >= measuredWarn.Height,
+                    $"Expected overlay warning height ({lblWarn.Height}) >= measured wrapped height ({measuredWarn.Height}).");
+
+                // Changing EPP on AC updates AC only and leaves DC untouched.
+                var cmbEpp = GetPrivateField<NComboBox>(form, "_cmbEpp");
+                cmbEpp.SelectedIndex = 0; // 0%
+                await form.ApplyCpuSettingsAsync();
+                Assert.Equal(0u, backend.Values[(CpuPowerManager.EppSettingGuid, true)]);
+                Assert.Equal(80u, backend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+
+                // Switching to DC hides the AC overlay warning banner.
+                SetPrivateProperty(engine, nameof(NHelperEngine.IsAcPower), false);
+                await form.RefreshWindowsPowerStateAsync();
+                Assert.False(form.IsWindowsOverlayWarningVisibleForTest);
+            });
+        }
+        finally
+        {
+            NTheme.SetCaptureOverride(null);
+            Loc.SetCaptureOverride(null);
+        }
     }
 
     [Fact]

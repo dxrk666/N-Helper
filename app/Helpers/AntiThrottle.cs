@@ -13,8 +13,9 @@ public readonly record struct AntiThrottleDecision(
 /// <summary>
 /// Thermal protection controller (ported from OpenSense's Anti-throttle design) used in both
 /// Auto and Custom fan modes:
-/// When chips approach throttling limits, linearly ramps protective fan boost from a 65% floor
-/// up to 100% (CPU: limit-12..limit-6 -> 83..89 C on Ryzen 7 8845HS; GPU: limit-6..limit -> 81..87 C).
+/// When chips sustain temperatures approaching throttling limits for <see cref="RequiredEngageTicks"/>
+/// consecutive ticks, linearly ramps protective fan boost from a 65% floor up to 100%
+/// (CPU: limit-12..limit-6 -> 83..89 C on Ryzen 7 8845HS; GPU: limit-6..limit -> 81..87 C).
 /// Holds on transient 1-2 tick sensor glitches and signals a sensor fault after 3 consecutive
 /// invalid CPU readings so Auto mode yields back to firmware Auto and Custom mode enters Auto failsafe.
 /// </summary>
@@ -25,10 +26,12 @@ public sealed class AntiThrottleController
     public const int IntelCpuThermalLimitC = 100;
     public const int DefaultGpuThermalLimitC = 87;
     public const int MaxMissingSensorTicks = 3;
+    public const int RequiredEngageTicks = 3;
     public const int MinOverridePercent = 65;
     public const double ReleaseHysteresisC = 3.0;
 
     private int _missingCpuTicks;
+    private int _engageTicks;
     private bool _overrideActive;
     private int _lastCpuBoost;
     private int _lastGpuBoost;
@@ -45,6 +48,7 @@ public sealed class AntiThrottleController
     public void Reset()
     {
         _missingCpuTicks = 0;
+        _engageTicks = 0;
         _overrideActive = false;
         _lastCpuBoost = 0;
         _lastGpuBoost = 0;
@@ -83,6 +87,7 @@ public sealed class AntiThrottleController
             if (_missingCpuTicks >= MaxMissingSensorTicks)
             {
                 _overrideActive = false;
+                _engageTicks = 0;
                 _lastCpuBoost = 0;
                 _lastGpuBoost = 0;
                 return new AntiThrottleDecision(false, 0, 0, SensorFault: true, HoldPrevious: false);
@@ -102,6 +107,8 @@ public sealed class AntiThrottleController
 
         if (cpuBoost == 0 && gpuBoost == 0)
         {
+            _engageTicks = 0;
+
             // Release hysteresis: hold at protective floor until both chips cool by ReleaseHysteresisC.
             var cpuStillWarm = _overrideActive && cpuTempC >= cpuStart - ReleaseHysteresisC;
             var gpuStillWarm = _overrideActive && gpuValid && gpuTempC >= gpuStart - ReleaseHysteresisC;
@@ -118,12 +125,21 @@ public sealed class AntiThrottleController
             }
 
             _overrideActive = false;
+            _engageTicks = 0;
             _lastCpuBoost = 0;
             _lastGpuBoost = 0;
             return new AntiThrottleDecision(false, 0, 0, SensorFault: false, HoldPrevious: false);
         }
 
+        if (!_overrideActive)
+        {
+            _engageTicks++;
+            if (_engageTicks < RequiredEngageTicks)
+                return new AntiThrottleDecision(false, 0, 0, SensorFault: false, HoldPrevious: false);
+        }
+
         _overrideActive = true;
+        _engageTicks = RequiredEngageTicks;
         var finalCpu = cpuBoost > 0 ? FanSafety.Clamp(cpuBoost) : FanSafety.Clamp(Math.Max(45, gpuBoost * 2 / 3));
         var finalGpu = gpuBoost > 0 ? FanSafety.Clamp(gpuBoost) : FanSafety.Clamp(Math.Max(45, cpuBoost * 2 / 3));
         _lastCpuBoost = finalCpu;

@@ -10,7 +10,7 @@ namespace NHelper.Managers.Acer;
 
 internal sealed class AcerFanTelemetryService
 {
-    internal const int PowerModeFanSettleMs = 28;
+    internal const int PowerModeFanSettleMs = 120;
     internal const int AutoReadbackSettleMs = 28;
     internal const int AutoRetryDelayMs = 30;
 
@@ -20,7 +20,14 @@ internal sealed class AcerFanTelemetryService
     private readonly object _readbackCacheGate = new();
     private bool? _hasGetGamingFanBehavior;
     private bool _unrecognizedAutoReadbackLogged;
+    private bool _cpuOnlyAutoReadbackLogged;
     private bool _telemetryFailureLogged;
+
+    private readonly record struct AutoReadbackOutcome(
+        uint QueryInput,
+        ulong? Raw,
+        bool? Interpreted,
+        bool CpuOnlyVerified);
 
     public AcerFanTelemetryService(
         IAcerWmiTransport transport,
@@ -69,13 +76,16 @@ internal sealed class AcerFanTelemetryService
         try
         {
             await _delayAsync(AutoReadbackSettleMs, ct).ConfigureAwait(false);
-            var (queryInput, raw) = await Task.Run(() =>
+            var readback = await Task.Run(() =>
                 _transport.ExecuteLocked(ReadAutoFanBehaviorLocked)).ConfigureAwait(false);
-            var interpreted = TryInterpretAutoReadback(raw);
-            if (interpreted == true)
+            if (readback.Interpreted == true)
+            {
+                if (readback.CpuOnlyVerified)
+                    LogCpuOnlyAutoReadbackOnce(readback.Raw);
                 return true;
+            }
 
-            if (interpreted == null)
+            if (readback.Interpreted == null)
             {
                 bool shouldLog;
                 lock (_readbackCacheGate)
@@ -87,7 +97,7 @@ internal sealed class AcerFanTelemetryService
                 if (shouldLog)
                 {
                     Logger.Info(
-                        $"WMI: GetGamingFanBehavior(0x{queryInput:X}) returned {(raw is { } r ? $"0x{r:X}" : "null")} " +
+                        $"WMI: GetGamingFanBehavior(0x{readback.QueryInput:X}) returned {(readback.Raw is { } r ? $"0x{r:X}" : "null")} " +
                         "after Auto write; readback format unrecognized/unsupported, skipping retry.");
                 }
 
@@ -95,7 +105,7 @@ internal sealed class AcerFanTelemetryService
             }
 
             Logger.Warn(
-                $"WMI: SetGamingFanBehavior(Auto) readback mismatch (gmInput=0x{queryInput:X}, gmOutput=0x{raw!.Value:X}); retrying Auto once.");
+                $"WMI: SetGamingFanBehavior(Auto) readback mismatch (gmInput=0x{readback.QueryInput:X}, gmOutput=0x{readback.Raw!.Value:X}); retrying Auto once.");
 
             await _delayAsync(AutoRetryDelayMs, ct).ConfigureAwait(false);
             var retryWriteOk = await Task.Run(() =>
@@ -104,12 +114,16 @@ internal sealed class AcerFanTelemetryService
                 return false;
 
             await _delayAsync(AutoReadbackSettleMs, ct).ConfigureAwait(false);
-            var (retryQueryInput, retryRaw) = await Task.Run(() =>
+            var retryReadback = await Task.Run(() =>
                 _transport.ExecuteLocked(ReadAutoFanBehaviorLocked)).ConfigureAwait(false);
-            if (TryInterpretAutoReadback(retryRaw) == false)
+            if (retryReadback.Interpreted == false)
             {
                 Logger.Warn(
-                    $"WMI: SetGamingFanBehavior(Auto) still mismatched after retry (gmInput=0x{retryQueryInput:X}, gmOutput=0x{retryRaw!.Value:X}).");
+                    $"WMI: SetGamingFanBehavior(Auto) still mismatched after retry (gmInput=0x{retryReadback.QueryInput:X}, gmOutput=0x{retryReadback.Raw!.Value:X}).");
+            }
+            else if (retryReadback.Interpreted == true && retryReadback.CpuOnlyVerified)
+            {
+                LogCpuOnlyAutoReadbackOnce(retryReadback.Raw);
             }
 
             return true;
@@ -213,17 +227,87 @@ internal sealed class AcerFanTelemetryService
         return present;
     }
 
-    private (uint QueryInput, ulong? Raw) ReadAutoFanBehaviorLocked()
+    private AutoReadbackOutcome ReadAutoFanBehaviorLocked()
     {
-        var query = AcerWmiProtocol.FanBehaviorQueryAll;
-        var raw = _transport.ReadGamingMethod(AcerWmiProtocol.GetGamingFanBehavior, query, logFailure: false);
-        if (raw is { } value && (value & AcerWmiProtocol.ByteMask) != 0)
+        var allRaw = _transport.ReadGamingMethod(
+            AcerWmiProtocol.GetGamingFanBehavior,
+            AcerWmiProtocol.FanBehaviorQueryAll,
+            logFailure: false);
+        if (!(allRaw is { } allValue && (allValue & AcerWmiProtocol.ByteMask) != 0))
         {
-            query = AcerWmiProtocol.FanBehaviorQueryCpu;
-            raw = _transport.ReadGamingMethod(AcerWmiProtocol.GetGamingFanBehavior, query, logFailure: false);
+            return new AutoReadbackOutcome(
+                AcerWmiProtocol.FanBehaviorQueryAll,
+                allRaw,
+                TryInterpretAutoReadback(allRaw),
+                CpuOnlyVerified: false);
         }
 
-        return (query, raw);
+        // 0x0F rejected with a non-zero status byte: fall back to CPU (0x01), then verify GPU (0x04 / 0x02).
+        var cpuRaw = _transport.ReadGamingMethod(
+            AcerWmiProtocol.GetGamingFanBehavior,
+            AcerWmiProtocol.FanBehaviorQueryCpu,
+            logFailure: false);
+        var cpuInterpreted = TryInterpretAutoReadback(cpuRaw);
+        if (cpuInterpreted != true)
+        {
+            return new AutoReadbackOutcome(
+                AcerWmiProtocol.FanBehaviorQueryCpu,
+                cpuRaw,
+                cpuInterpreted,
+                CpuOnlyVerified: false);
+        }
+
+        var gpuBRaw = _transport.ReadGamingMethod(
+            AcerWmiProtocol.GetGamingFanBehavior,
+            AcerWmiProtocol.FanBehaviorQueryGpuB,
+            logFailure: false);
+        var gpuBInterpreted = TryInterpretAutoReadback(gpuBRaw);
+        if (gpuBInterpreted.HasValue)
+        {
+            return new AutoReadbackOutcome(
+                AcerWmiProtocol.FanBehaviorQueryGpuB,
+                gpuBRaw,
+                gpuBInterpreted,
+                CpuOnlyVerified: false);
+        }
+
+        var gpuARaw = _transport.ReadGamingMethod(
+            AcerWmiProtocol.GetGamingFanBehavior,
+            AcerWmiProtocol.FanBehaviorQueryGpuA,
+            logFailure: false);
+        var gpuAInterpreted = TryInterpretAutoReadback(gpuARaw);
+        if (gpuAInterpreted.HasValue)
+        {
+            return new AutoReadbackOutcome(
+                AcerWmiProtocol.FanBehaviorQueryGpuA,
+                gpuARaw,
+                gpuAInterpreted,
+                CpuOnlyVerified: false);
+        }
+
+        return new AutoReadbackOutcome(
+            AcerWmiProtocol.FanBehaviorQueryCpu,
+            cpuRaw,
+            Interpreted: true,
+            CpuOnlyVerified: true);
+    }
+
+    private void LogCpuOnlyAutoReadbackOnce(ulong? cpuRaw)
+    {
+        bool shouldLog;
+        lock (_readbackCacheGate)
+        {
+            shouldLog = !_cpuOnlyAutoReadbackLogged;
+            _cpuOnlyAutoReadbackLogged = true;
+        }
+
+        if (shouldLog)
+        {
+            Logger.Info(
+                $"WMI: GetGamingFanBehavior(0x{AcerWmiProtocol.FanBehaviorQueryAll:X}) failed and fallback " +
+                $"0x{AcerWmiProtocol.FanBehaviorQueryCpu:X} returned {(cpuRaw is { } r ? $"0x{r:X}" : "null")} " +
+                "(confirmed CPU fan Auto only; GPU fan state unverified via 0x4/0x2).");
+        }
     }
 
     public (int CpuTemp, int CpuRpm, int GpuTemp, int GpuRpm) GetSystemTelemetry()

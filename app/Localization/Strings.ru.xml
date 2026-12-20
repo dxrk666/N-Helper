@@ -900,4 +900,7 @@
     <sys:String x:Key="NH_GpuOffsetsApplied">Смещения {0}/{1} МГц.</sys:String>
     <sys:String x:Key="NH_GpuStockSaved">Заводские настройки GPU сохранены.</sys:String>
     <sys:String x:Key="NH_GpuResetOk">Настройки GPU сброшены к заводским.</sys:String>
+
+    <!-- Предупреждение режима питания Windows -->
+    <sys:String x:Key="NH_WinOverlayBestPerfWarn">В Windows активен режим «Максимальная производительность» — он переопределяет EPP и парковку ядер.</sys:String>
 </ResourceDictionary>

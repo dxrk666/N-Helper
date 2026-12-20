@@ -143,7 +143,7 @@ public class PreReleaseBugFixTests
     [InlineData(RefreshMode.Fixed, 60)]
     public async Task AppPreRuleSnapshot_CaptureAndRestore_RestoresAllSevenEngineFields(RefreshMode preRuleRefreshMode, int preRuleRefreshHz)
     {
-        using var regGuard = new RegistryValueGuard(NHelperEngine.FanModeKey);
+        using var regGuard = new RegistryValueGuard(NHelperEngine.FanModeKey, SceneStore.ActiveKey);
         using var engine = new NHelperEngine(previewMode: true);
 
         await engine.SetPowerModeAsync(PowerProfile.Performance, showOsd: false);

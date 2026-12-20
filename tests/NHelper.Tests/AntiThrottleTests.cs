@@ -39,7 +39,9 @@ public class AntiThrottleTests
     public void Evaluate_RyzenApproachingThrottle_RampsCpuAndSupportGpu()
     {
         var ctl = new AntiThrottleController();
-        // Ryzen limit 95 => ramp window 83..89 C; at 89 C => 100% CPU boost
+        // Ryzen limit 95 => ramp window 83..89 C; requires 3 consecutive hot ticks before engaging at 100% CPU boost
+        Assert.False(ctl.Evaluate(cpuTempC: 89.0, gpuTempC: 0.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        Assert.False(ctl.Evaluate(cpuTempC: 89.0, gpuTempC: 0.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
         var d = ctl.Evaluate(cpuTempC: 89.0, gpuTempC: 0.0, cpuLimitC: 95, gpuLimitC: 87);
         Assert.True(d.ShouldOverrideAuto);
         Assert.Equal(100, d.CpuBoostPercent);
@@ -50,7 +52,9 @@ public class AntiThrottleTests
     public void Evaluate_GpuHotWithCoolCpu_RampsGpuFan()
     {
         var ctl = new AntiThrottleController();
-        // GPU limit 87 => ramp window 81..87 C; at 84 C => 82% protective GPU boost
+        // GPU limit 87 => ramp window 81..87 C; requires 3 consecutive hot ticks before engaging at 82% protective GPU boost
+        Assert.False(ctl.Evaluate(cpuTempC: 70.0, gpuTempC: 84.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        Assert.False(ctl.Evaluate(cpuTempC: 70.0, gpuTempC: 84.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
         var d = ctl.Evaluate(cpuTempC: 70.0, gpuTempC: 84.0, cpuLimitC: 95, gpuLimitC: 87);
         Assert.True(d.ShouldOverrideAuto);
         Assert.Equal(82, d.GpuBoostPercent);
@@ -89,7 +93,9 @@ public class AntiThrottleTests
     {
         var ctl = new AntiThrottleController();
 
-        // Cross start threshold (83 C for Ryzen 95 C limit) -> engages protective override.
+        // Cross start threshold (83 C for Ryzen 95 C limit) for 3 consecutive ticks -> engages protective override.
+        Assert.False(ctl.Evaluate(cpuTempC: 83.5, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        Assert.False(ctl.Evaluate(cpuTempC: 83.5, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
         var engaged = ctl.Evaluate(cpuTempC: 83.5, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87);
         Assert.True(engaged.ShouldOverrideAuto);
         Assert.True(engaged.CpuBoostPercent >= AntiThrottleController.MinOverridePercent);
@@ -133,7 +139,7 @@ public class AntiThrottleTests
         // Unconditional pure/in-memory defaults (must pass even when HKCU is read-only).
         using var engine = new NHelperEngine(previewMode: true);
         Assert.False(engine.AntiThrottleEnabled);
-        Assert.Equal(90, engine.AntiThrottleThresholdC);
+        Assert.Equal(AntiThrottleController.CpuLimitForCurrentHardware, engine.AntiThrottleThresholdC);
 
         using var regGuard = new RegistryValueGuard(
             NHelperEngine.AntiThrottleEnabledKey,

@@ -17,7 +17,8 @@ internal sealed record AppPreRuleSnapshot(
     bool LcdOverdriveEnabled,
     string CurrentDtsPreset,
     RefreshMode RefreshMode,
-    int RefreshHz);
+    int RefreshHz,
+    string? ActiveSceneId = null);
 
 internal interface IAppProfileHost
 {
@@ -33,11 +34,13 @@ internal interface IAppProfileHost
     string CurrentDtsPreset { get; }
     RefreshMode CurrentRefreshMode { get; }
     int CurrentRefreshHz { get; }
+    string? ActiveSceneId { get; }
 
     Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger, bool suppressAmdSmuReapply = false);
     Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger, bool suppressAmdSmuReapply = false);
     Task SetFanModeAsync(AppFanMode mode);
     Task ApplySceneAsync(Scene scene, bool suppressAmdSmuReapply = false);
+    void RestoreActiveSceneId(string? sceneId);
     Task SetDtsPresetAsync(string presetKey);
     void SetLcdOverdrive(bool enable);
     void SetWinKeyLock(bool locked, bool showOsd);
@@ -218,7 +221,8 @@ internal sealed class AppProfileCoordinator : IDisposable
         LcdOverdriveEnabled: _host.LcdOverdriveEnabled,
         CurrentDtsPreset: _host.CurrentDtsPreset,
         RefreshMode: _host.CurrentRefreshMode,
-        RefreshHz: _host.CurrentRefreshHz);
+        RefreshHz: _host.CurrentRefreshHz,
+        ActiveSceneId: string.IsNullOrWhiteSpace(_host.ActiveSceneId) ? null : _host.ActiveSceneId);
 
     public async Task RestorePreRuleSnapshotAsync(AppPreRuleSnapshot snap, bool restoreRefresh, bool restoreSmu)
     {
@@ -243,6 +247,8 @@ internal sealed class AppProfileCoordinator : IDisposable
 
         if (_host.WinKeyLocked != snap.WinKeyLocked)
             _host.SetWinKeyLock(snap.WinKeyLocked, showOsd: false);
+
+        _host.RestoreActiveSceneId(snap.ActiveSceneId);
     }
 
     internal async Task EvaluateRunningProcessesAsync(

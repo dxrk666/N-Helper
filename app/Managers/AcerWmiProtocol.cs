@@ -58,6 +58,8 @@ internal static class AcerWmiProtocol
     // GetGamingFanBehavior query bitmasks (never pass 0u).
     public const uint FanBehaviorQueryAll = 0x0F;
     public const uint FanBehaviorQueryCpu = 0x01;
+    public const uint FanBehaviorQueryGpuA = 0x02;
+    public const uint FanBehaviorQueryGpuB = 0x04;
 
     // SetGamingFanSpeed device masks.
     public const ulong CpuFanDevice = 1;

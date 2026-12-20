@@ -2,6 +2,22 @@
 
 All notable changes to **N-Helper** are documented in this file.
 
+## [1.3.3] - 2026-12-21
+
+- **Anti-Throttle & Post-Game Fan Stability:**
+  - Added a 3-tick engage dwell (`RequiredEngageTicks = 3`, ~4.5 s) to ignore brief single-core Ryzen `Tctl` idle spikes, paired with an 8-second monotonic (`Environment.TickCount64`) post-mode-switch / startup / resume grace window that resets dwell.
+  - Switched the default Anti-Throttle threshold to hardware-aware defaults (`95 °C` AMD / `100 °C` Intel, slider extended to `100 °C`) without overwriting saved preferences, reset dwell/state on transition to `Custom`, and fixed the `_powerGate` race in `SetAntiThrottle(false)`.
+- **CPU Power, AMD SMU & Windows Power Overlay:**
+  - Fixed AMD SMU revert on `app:restore` when `ManageAmdSmu=1` and the restored profile uses default limits (`!HasSavedFor`, e.g. after CPU tab Reset), plus `[INFO]` logging when `ReapplyIfManagedCore` skips a profile without saved custom limits.
+  - Added dirty flags in `FansPowerForm.ApplyCpuSettingsAsync` to prevent unintended `PERFEPP` / `PERFBOOSTMODE` overwrites when applying AMD SMU, and changed `ApplyEppAsync(bool, int)` / `ApplyBoostModeAsync(bool, int)` to per-power-source (AC or DC only) writes.
+  - Added a non-intrusive read-only warning (`NH_WinOverlayBestPerfWarn`, EN/RU 1:1 parity) in the CPU tab when the Windows AC `Best Performance` power overlay (`ded574b5-45a0-4f42-8737-46345c09c238`) is active.
+- **EC Fan Readback & App Profiles:**
+  - Increased `PowerModeFanSettleMs` from `28 ms` to `120 ms`.
+  - Updated fallback `GetGamingFanBehavior(0x01)` to probe GPU fan channels (`0x04` / `0x02`) and log a one-time CPU-only info message when GPU readback is unavailable instead of blindly assuming GPU `Auto`.
+  - Updated `AppProfileCoordinator` to snapshot and restore `ActiveSceneId` via `SceneStore.SetActiveStateOnly` without re-applying the scene or bumping `SceneRequest`.
+- **Tests:**
+  - Added `V133FixesTests` and expanded `CpuPowerManagerTests` / `AcerWmiServicesTests` (**751** tests total, +24 over `v1.3.2`).
+
 ## [1.3.2] - 2026-12-20
 
 - **AMD SMU & ACPI Race Fix (`DRIVER_POWER_STATE_FAILURE 0x9F`):**

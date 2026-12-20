@@ -129,12 +129,15 @@ public class FanTransitionLoggingTests
     public async Task TelemetryTicks_CustomAndAntiThrottle_EmitZeroSteadyStateSpamAndSingleEngageReleaseLines()
     {
         using var log = new IsolatedLogScope();
+        long nowMs = 100_000;
         using var engine = CreateEngine();
+        engine.TickCountMsProviderForTest = () => nowMs;
         engine.SetAntiThrottle(true, 90);
 
         // Enter Custom mode on Balanced -> 1 INFO line
         await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "user");
         Assert.Single(log.ReadFanLines());
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
 
         // 10 consecutive telemetry ticks in Custom emit 0 new lines
         var warmSnapshot = engine.Telemetry with { CpuTempC = 65, GpuTempC = 55, GpuSleepingD3 = true };
@@ -199,13 +202,16 @@ public class FanTransitionLoggingTests
     public async Task TelemetryTickWriteFailures_DeduplicateWarnUntilRecoveryAndDoNotAdvanceLoggedState()
     {
         using var log = new IsolatedLogScope();
+        long nowMs = 100_000;
         bool customWriteSucceeds = true;
         using var engine = CreateEngine(
             setCustom: (_, _, _, _) => Task.FromResult(customWriteSucceeds));
+        engine.TickCountMsProviderForTest = () => nowMs;
 
         // 1. Start in Custom (succeeds -> 1 INFO line)
         await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "user");
         Assert.Single(log.ReadFanLines());
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
 
         // 2. Repeated tick write failures deduplicate WARN to a single line
         customWriteSucceeds = false;
@@ -241,8 +247,11 @@ public class FanTransitionLoggingTests
         var beforeEngageCount = log.ReadFanLines().Length;
         customWriteSucceeds = false;
         var hotSnapshot = engine.Telemetry with { CpuTempC = 92, GpuTempC = 50, GpuSleepingD3 = true };
-        await engine.HandleTelemetrySnapshotForTestAsync(hotSnapshot);
-        await engine.HandleTelemetrySnapshotForTestAsync(hotSnapshot);
+        // Ticks 1-2 satisfy engage dwell; ticks 3-4 fail write and deduplicate to a single WARN.
+        for (int i = 0; i < 4; i++)
+        {
+            await engine.HandleTelemetrySnapshotForTestAsync(hotSnapshot);
+        }
 
         var afterFailedEngage = log.ReadFanLines().Skip(beforeEngageCount).ToArray();
         Assert.Single(afterFailedEngage);

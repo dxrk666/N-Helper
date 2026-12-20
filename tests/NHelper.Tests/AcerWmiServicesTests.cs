@@ -23,6 +23,8 @@ public class AcerWmiServicesTests
         Assert.Equal(0xC3000FUL, AcerWmiProtocol.FanBehaviorCustom);
         Assert.Equal(0x0Fu, AcerWmiProtocol.FanBehaviorQueryAll);
         Assert.Equal(0x01u, AcerWmiProtocol.FanBehaviorQueryCpu);
+        Assert.Equal(0x02u, AcerWmiProtocol.FanBehaviorQueryGpuA);
+        Assert.Equal(0x04u, AcerWmiProtocol.FanBehaviorQueryGpuB);
         Assert.Equal("GetGamingFanBehavior", AcerWmiProtocol.GetGamingFanBehavior);
     }
 
@@ -306,7 +308,7 @@ public class AcerWmiServicesTests
     }
 
     [Fact]
-    public async Task FanTelemetry_SetFansAsync_Auto_QueryAllNonZeroStatus_FallsBackToQueryCpuNeverZero()
+    public async Task FanTelemetry_SetFansAsync_Auto_QueryAllNonZeroStatus_FallsBackToCpuAndGpuNeverZero()
     {
         var transport = new FakeAcerWmiTransport();
         transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
@@ -323,9 +325,61 @@ public class AcerWmiServicesTests
             new[]
             {
                 (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll, false),
-                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryCpu, false)
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryCpu, false),
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpuB, false),
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpuA, false)
             },
             transport.GamingMethodReadCalls);
+        Assert.DoesNotContain(transport.GamingMethodReadCalls, call => call.Input == 0u);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Auto_QueryAllRejected_GpuBConfirmedAuto_SkipsGpuAAndRetry()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll)] = 0x0001UL;
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryCpu)] = 0x0100UL;
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpuB)] = 0x4000UL;
+
+        var service = new AcerFanTelemetryService(transport, delayAsync: (_, _) => Task.CompletedTask);
+
+        var ok = await service.SetFansAsync(FanProfile.Auto);
+
+        Assert.True(ok);
+        Assert.Single(transport.GamingInvocations);
+        Assert.Equal(
+            new[]
+            {
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll, false),
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryCpu, false),
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpuB, false)
+            },
+            transport.GamingMethodReadCalls);
+    }
+
+    [Fact]
+    public async Task FanTelemetry_SetFansAsync_Auto_QueryAllRejected_GpuBUnrecognizedAndGpuAMax_RetriesAndRecovers()
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = [AcerWmiProtocol.GetGamingFanBehavior];
+        int gpuAReads = 0;
+        transport.GamingMethodReader = (_, input, _) => input switch
+        {
+            AcerWmiProtocol.FanBehaviorQueryAll => 0x0001UL,
+            AcerWmiProtocol.FanBehaviorQueryCpu => 0x0100UL,
+            AcerWmiProtocol.FanBehaviorQueryGpuB => 0x0001UL,
+            AcerWmiProtocol.FanBehaviorQueryGpuA => Interlocked.Increment(ref gpuAReads) == 1 ? 0x0200UL : 0x0100UL,
+            _ => null
+        };
+
+        var service = new AcerFanTelemetryService(transport, delayAsync: (_, _) => Task.CompletedTask);
+
+        var ok = await service.SetFansAsync(FanProfile.Auto);
+
+        Assert.True(ok);
+        Assert.Equal(2, transport.GamingInvocations.Count);
+        Assert.Equal(2, gpuAReads);
         Assert.DoesNotContain(transport.GamingMethodReadCalls, call => call.Input == 0u);
     }
 

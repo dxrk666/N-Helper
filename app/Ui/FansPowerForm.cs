@@ -34,11 +34,16 @@ public sealed class FansPowerForm : NForm
     private IReadOnlyList<CpuPowerManager.BoostModeOption>? _lastBoostOptions;
     private bool _intelCapWritable;
     private bool _applyingCpu;
+    private bool _eppDirty;
+    private bool _boostDirty;
+    private bool _winOverlayWarnVisible;
+    private bool? _overlayWarningCaptureOverride;
     private PowerProfile? _lastIntelLoadedProfile;
     private Font? _labelRegularFont;
     private Font? _labelBoldFont;
     private Font? _cpuTelemetryFont;
     private PowerProfile _editingProfile;
+    private int _cpuAfterBoostY;
     private int _rightColX;
     private int _rightColW;
     private int _fanRowY;
@@ -55,7 +60,10 @@ public sealed class FansPowerForm : NForm
         Func<int, Task<CpuPowerManager.BoostApplyResult>> ApplyBoostModeAsync,
         Func<PowerProfile, bool, AmdSmuLimits, string, Task<AmdSmuApplyResult>> ApplyAmdSmuAsync,
         Func<PowerProfile, int, int, Task<CpuPowerCap.Result>> ApplyIntelCapAsync,
-        bool SkipPreviewPowerShortCircuit = false);
+        bool SkipPreviewPowerShortCircuit = false,
+        Func<bool, int, Task<CpuPowerManager.EppApplyResult>>? ApplyEppForSourceAsync = null,
+        Func<bool, int, Task<CpuPowerManager.BoostApplyResult>>? ApplyBoostModeForSourceAsync = null,
+        Func<bool, bool>? IsBestPerformanceAcOverlayActive = null);
 
     private static IReadOnlyList<IntOptionItem> BuildStandardEppOptions() => new IntOptionItem[]
     {
@@ -86,6 +94,7 @@ public sealed class FansPowerForm : NForm
     private NComboBox _cmbEpp = null!;
     private Label _lblBoostTitle = null!;
     private NComboBox _cmbBoost = null!;
+    private Label _lblWinOverlayWarn = null!;
     private NTileButton _btnApplyCpu = null!;
     private NTileButton? _btnResetCpu;
     private Label _lblCpuFeedback = null!;
@@ -236,7 +245,7 @@ public sealed class FansPowerForm : NForm
     private void BuildLayout()
     {
         int w = S(780);
-        int h = S(614);
+        int h = S(670);
         int pad = S(14);
         int leftW = S(316);
         int divX = pad + leftW + S(12);
@@ -360,7 +369,7 @@ public sealed class FansPowerForm : NForm
 
         ry += S(42);
 
-        int canvasH = S(226);
+        int canvasH = S(254);
         _cpuCanvas = new NFanCurveCanvas
         {
             Location = new Point(rightX, ry),
@@ -514,6 +523,7 @@ public sealed class FansPowerForm : NForm
         y += S(20);
 
         _cmbEpp = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
+        _cmbEpp.SelectedIndexChanged += (_, _) => { if (!_suppressUi) _eppDirty = true; };
         _pnlCpu.Controls.Add(_cmbEpp);
         y += S(34);
 
@@ -522,8 +532,17 @@ public sealed class FansPowerForm : NForm
         y += S(20);
 
         _cmbBoost = new NComboBox { Location = new Point(0, y), Size = new Size(w, S(28)) };
+        _cmbBoost.SelectedIndexChanged += (_, _) => { if (!_suppressUi) _boostDirty = true; };
         _pnlCpu.Controls.Add(_cmbBoost);
+        _cpuAfterBoostY = _cmbBoost.Bottom;
         y += S(36);
+
+        _lblWinOverlayWarn = MakeLabel(0, _cpuAfterBoostY + S(4), w, S(36));
+        _lblWinOverlayWarn.Tag = "overlay-warn";
+        _lblWinOverlayWarn.AutoEllipsis = true;
+        _lblWinOverlayWarn.UseMnemonic = false;
+        _lblWinOverlayWarn.Visible = false;
+        _pnlCpu.Controls.Add(_lblWinOverlayWarn);
 
         if (_engine.IsAmdCpu)
         {
@@ -581,6 +600,8 @@ public sealed class FansPowerForm : NForm
         _lblCpuFeedback.AutoEllipsis = true;
         _lblCpuFeedback.UseMnemonic = false;
         _pnlCpu.Controls.Add(_lblCpuFeedback);
+
+        LayoutCpuBottomSection();
     }
 
     private void BuildGpuTab(int w)
@@ -793,7 +814,7 @@ public sealed class FansPowerForm : NForm
         _pnlPawn.Controls.Add(_tglAntiThrottle);
         y += S(44);
 
-        (_lblAtTempTitle, _lblAtTempVal, _sldAtTemp) = AddSliderRow(_pnlPawn, w, ref y, 75, 98, 1, v => $"{v} °C");
+        (_lblAtTempTitle, _lblAtTempVal, _sldAtTemp) = AddSliderRow(_pnlPawn, w, ref y, 75, 100, 1, v => $"{v} °C");
         _sldAtTemp.ValueCommitted += (_, _) =>
         {
             if (!_suppressUi) _engine.SetAntiThrottle(_tglAntiThrottle.Checked, _sldAtTemp.Value);
@@ -871,7 +892,10 @@ public sealed class FansPowerForm : NForm
             AmdRyzenSmuManager.IsManaged = true;
             return AmdRyzenSmuManager.ApplyAsync(profile, onBattery, limits, trigger);
         },
-        ApplyIntelCapAsync: engine.ApplyIntelPowerCapAsync);
+        ApplyIntelCapAsync: engine.ApplyIntelPowerCapAsync,
+        ApplyEppForSourceAsync: CpuPowerManager.ApplyEppAsync,
+        ApplyBoostModeForSourceAsync: CpuPowerManager.ApplyBoostModeAsync,
+        IsBestPerformanceAcOverlayActive: isAc => CpuPowerManager.IsBestPerformanceAcOverlayActive(isAc));
 
     internal static string FormatEppOptionLabel(int percent) => percent switch
     {
@@ -933,6 +957,7 @@ public sealed class FansPowerForm : NForm
             foreach (var item in items)
                 _cmbEpp.Items.Add(item);
             _cmbEpp.SelectedIndex = selectedIndex;
+            _eppDirty = false;
         }
         finally
         {
@@ -974,11 +999,108 @@ public sealed class FansPowerForm : NForm
             foreach (var item in items)
                 _cmbBoost.Items.Add(item);
             _cmbBoost.SelectedIndex = selectedIndex;
+            _boostDirty = false;
         }
         finally
         {
             _suppressUi = prevSuppress;
         }
+    }
+
+    internal bool IsWindowsOverlayWarningVisibleForTest => _winOverlayWarnVisible;
+    internal string WindowsOverlayWarningTextForTest => _lblWinOverlayWarn?.Text ?? "";
+
+    internal void SetOverlayWarningForCapture(bool? visible)
+    {
+        _overlayWarningCaptureOverride = visible;
+        UpdateWindowsOverlayWarning(_engine.IsAcPower);
+    }
+
+    private bool CheckBestPerformanceAcOverlay(bool isAcPower)
+    {
+        if (_overlayWarningCaptureOverride.HasValue)
+            return _overlayWarningCaptureOverride.Value;
+        if (UsePreviewWindowsPowerDefaults)
+            return false;
+
+        try
+        {
+            var checker = _powerActions.IsBestPerformanceAcOverlayActive
+                          ?? (static ac => CpuPowerManager.IsBestPerformanceAcOverlayActive(ac));
+            return checker(isAcPower);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("UI: failed to check Windows Best Performance AC overlay state.", ex);
+            return false;
+        }
+    }
+
+    internal void UpdateWindowsOverlayWarning(bool isAcPower) =>
+        ApplyOverlayWarningVisibility(CheckBestPerformanceAcOverlay(isAcPower));
+
+    private void ApplyOverlayWarningVisibility(bool show)
+    {
+        if (_lblWinOverlayWarn == null || IsDisposed)
+            return;
+
+        string text = Loc.Get("NH_WinOverlayBestPerfWarn");
+        _lblWinOverlayWarn.Text = text;
+        _lblWinOverlayWarn.ForeColor = NTheme.WarningOnSurface(NTheme.Current);
+        _toolTip.SetToolTip(_lblWinOverlayWarn, text);
+
+        _winOverlayWarnVisible = show;
+        _lblWinOverlayWarn.Visible = show;
+
+        LayoutCpuBottomSection();
+    }
+
+    private void LayoutCpuBottomSection()
+    {
+        if (_pnlCpu == null || _btnApplyCpu == null || _lblCpuFeedback == null)
+            return;
+
+        int y = _cpuAfterBoostY;
+        if (_lblWinOverlayWarn != null && _winOverlayWarnVisible)
+        {
+            int warnTop = y + S(4);
+            int reservedBelow = (_chkSmuAuto != null ? S(26) : 0) + S(36) + S(68) + S(4);
+            int maxWarnH = Math.Max(S(36), _pnlCpu.Height - warnTop - reservedBelow);
+            int measuredH = S(36);
+            if (!string.IsNullOrEmpty(_lblWinOverlayWarn.Text))
+            {
+                var measured = TextRenderer.MeasureText(
+                    _lblWinOverlayWarn.Text,
+                    _lblWinOverlayWarn.Font,
+                    new Size(Math.Max(1, _pnlCpu.Width), int.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+                measuredH = measured.Height + S(6);
+            }
+
+            int warnH = Math.Clamp(measuredH, S(30), maxWarnH);
+            _lblWinOverlayWarn.Location = new Point(0, warnTop);
+            _lblWinOverlayWarn.Size = new Size(_pnlCpu.Width, warnH);
+            y = warnTop + warnH + S(4);
+        }
+        else
+        {
+            y += S(8);
+        }
+
+        if (_chkSmuAuto != null)
+        {
+            _chkSmuAuto.Location = new Point(0, y);
+            y += S(26);
+        }
+
+        if (_btnResetCpu != null)
+            _btnResetCpu.Location = new Point(0, y);
+        _btnApplyCpu.Location = new Point(_btnResetCpu != null ? S(104) : 0, y);
+        y += S(36);
+
+        int feedbackH = Math.Max(S(68), _pnlCpu.Height - y - S(2));
+        _lblCpuFeedback.Location = new Point(0, y);
+        _lblCpuFeedback.Size = new Size(_pnlCpu.Width, feedbackH);
     }
 
     internal void ApplyWindowsPowerSnapshots(
@@ -1016,8 +1138,8 @@ public sealed class FansPowerForm : NForm
     {
         try
         {
-            var (eppSnap, boostSnap) = await Task.Run(() =>
-                (_powerActions.GetEppSnapshot(), _powerActions.GetBoostModeSnapshot()));
+            var (eppSnap, boostSnap, overlayActive) = await Task.Run(() =>
+                (_powerActions.GetEppSnapshot(), _powerActions.GetBoostModeSnapshot(), CheckBestPerformanceAcOverlay(isAcPower)));
 
             if (IsDisposed || version != _winPowerLoadVersion) return;
 
@@ -1025,6 +1147,7 @@ public sealed class FansPowerForm : NForm
             {
                 if (IsDisposed || version != _winPowerLoadVersion) return;
                 ApplyWindowsPowerSnapshots(eppSnap, boostSnap, isAcPower);
+                ApplyOverlayWarningVisibility(overlayActive);
             }
 
             if (InvokeRequired)
@@ -1151,6 +1274,8 @@ public sealed class FansPowerForm : NForm
 
         int? selectedEpp = GetSelectedEppPercent();
         int? selectedBoost = GetSelectedBoostMode();
+        bool applyEpp = _eppDirty && selectedEpp.HasValue;
+        bool applyBoost = _boostDirty && selectedBoost.HasValue;
 
         if (UsePreviewWindowsPowerDefaults)
         {
@@ -1174,10 +1299,16 @@ public sealed class FansPowerForm : NForm
                 previewParts.Add(intelRes.Message);
             }
 
-            if (selectedEpp.HasValue)
-                previewParts.Add($"EPP {selectedEpp.Value}%");
-            if (selectedBoost.HasValue)
-                previewParts.Add(Loc.Format("NH_CpuBoostStatus", FormatBoostOptionLabel(selectedBoost.Value)));
+            if (applyEpp)
+            {
+                previewParts.Add($"EPP {selectedEpp!.Value}%");
+                _eppDirty = false;
+            }
+            if (applyBoost)
+            {
+                previewParts.Add(Loc.Format("NH_CpuBoostStatus", FormatBoostOptionLabel(selectedBoost!.Value)));
+                _boostDirty = false;
+            }
 
             SetStatusFeedback(
                 _lblCpuFeedback,
@@ -1193,6 +1324,7 @@ public sealed class FansPowerForm : NForm
             var feedbackParts = new List<string>();
             bool allOk = true;
             bool smuPartial = false;
+            bool applyIsAc = _engine.IsAcPower;
 
             if (_engine.IsAmdCpu && _sldStapm != null && _sldSlow != null && _sldFast != null && _sldCpuTemp != null)
             {
@@ -1207,7 +1339,7 @@ public sealed class FansPowerForm : NForm
 
                 try
                 {
-                    var smuRes = await _powerActions.ApplyAmdSmuAsync(_engine.CurrentProfile, !_engine.IsAcPower, limits, "ui");
+                    var smuRes = await _powerActions.ApplyAmdSmuAsync(_engine.CurrentProfile, !applyIsAc, limits, "ui");
                     if (!smuRes.Ok) allOk = false;
                     if (smuRes.PartialSuccess) smuPartial = true;
                     feedbackParts.Add(!smuRes.Ok || smuRes.PartialSuccess
@@ -1237,12 +1369,17 @@ public sealed class FansPowerForm : NForm
                 }
             }
 
-            if (selectedEpp.HasValue)
+            if (applyEpp)
             {
                 try
                 {
-                    var eppRes = await _powerActions.ApplyEppAsync(selectedEpp.Value);
-                    if (!eppRes.Success) allOk = false;
+                    var eppRes = await (_powerActions.ApplyEppForSourceAsync != null
+                        ? _powerActions.ApplyEppForSourceAsync(applyIsAc, selectedEpp!.Value)
+                        : _powerActions.ApplyEppAsync(selectedEpp!.Value));
+                    if (eppRes.Success)
+                        _eppDirty = false;
+                    else
+                        allOk = false;
                     feedbackParts.Add(eppRes.Success ? $"EPP {eppRes.Value}%" : $"EPP: {eppRes.Message}");
                 }
                 catch (Exception ex)
@@ -1253,12 +1390,17 @@ public sealed class FansPowerForm : NForm
                 }
             }
 
-            if (selectedBoost.HasValue)
+            if (applyBoost)
             {
                 try
                 {
-                    var boostRes = await _powerActions.ApplyBoostModeAsync(selectedBoost.Value);
-                    if (!boostRes.Success) allOk = false;
+                    var boostRes = await (_powerActions.ApplyBoostModeForSourceAsync != null
+                        ? _powerActions.ApplyBoostModeForSourceAsync(applyIsAc, selectedBoost!.Value)
+                        : _powerActions.ApplyBoostModeAsync(selectedBoost!.Value));
+                    if (boostRes.Success)
+                        _boostDirty = false;
+                    else
+                        allOk = false;
                     feedbackParts.Add(boostRes.Success
                         ? Loc.Format("NH_CpuBoostStatus", FormatBoostOptionLabel(boostRes.Value))
                         : $"Boost: {boostRes.Message}");
@@ -1275,8 +1417,8 @@ public sealed class FansPowerForm : NForm
             // before re-enabling _btnApplyCpu so dropdowns always match real OS state.
             int refreshVersion = ++_winPowerLoadVersion;
             bool isAcPower = _engine.IsAcPower;
-            var (eppSnap, boostSnap) = await Task.Run(() =>
-                (_powerActions.GetEppSnapshot(), _powerActions.GetBoostModeSnapshot()));
+            var (eppSnap, boostSnap, overlayActive) = await Task.Run(() =>
+                (_powerActions.GetEppSnapshot(), _powerActions.GetBoostModeSnapshot(), CheckBestPerformanceAcOverlay(isAcPower)));
 
             if (IsDisposed) return;
 
@@ -1287,6 +1429,7 @@ public sealed class FansPowerForm : NForm
                 {
                     _lastWinPowerAc = isAcPower;
                     ApplyWindowsPowerSnapshots(eppSnap, boostSnap, isAcPower);
+                    ApplyOverlayWarningVisibility(overlayActive);
                 }
 
                 var palette = NTheme.Current;
@@ -1701,7 +1844,7 @@ public sealed class FansPowerForm : NForm
     private void UpdateRightFanLayout(bool fansLocked)
     {
         int cpuY = fansLocked ? _fanRowY + S(60) : _fanRowY + S(42);
-        int canvasH = fansLocked ? S(212) : S(226);
+        int canvasH = fansLocked ? S(240) : S(254);
         int gpuY = cpuY + canvasH + S(10);
         int btnY = gpuY + canvasH + S(12);
 
@@ -1772,8 +1915,15 @@ public sealed class FansPowerForm : NForm
 
         _lblEppTitle.Text = Loc.Get("NH_WinPowerMode");
         _lblBoostTitle.Text = Loc.Get("NH_CpuBoost");
+        if (_lblWinOverlayWarn != null)
+        {
+            string warnText = Loc.Get("NH_WinOverlayBestPerfWarn");
+            _lblWinOverlayWarn.Text = warnText;
+            _toolTip.SetToolTip(_lblWinOverlayWarn, warnText);
+        }
         SyncEppSelection(GetSelectedEppPercent());
         SyncBoostSelection(GetSelectedBoostMode(), _lastBoostOptions);
+        LayoutCpuBottomSection();
         _btnApplyCpu.Text = Loc.Get("NH_Apply");
         if (_btnResetCpu != null) _btnResetCpu.Text = Loc.Get("NH_Reset");
 
@@ -1863,6 +2013,7 @@ public sealed class FansPowerForm : NForm
         if (_pnlPawn != null) _pnlPawn.BackColor = p.Surface;
         if (_vertDivider != null) _vertDivider.BackColor = p.Divider;
         if (_lblFansLockedHint != null) _lblFansLockedHint.ForeColor = NTheme.WarningOnSurface(p);
+        if (_lblWinOverlayWarn != null) _lblWinOverlayWarn.ForeColor = NTheme.WarningOnSurface(p);
         if (_lblCpuExtTelemetry != null)
         {
             _lblCpuExtTelemetry.BackColor = p.Card;
@@ -1883,7 +2034,7 @@ public sealed class FansPowerForm : NForm
         if (parent == null) return;
         foreach (Control c in parent.Controls)
         {
-            if (c is Label lbl && lbl.Tag as string != "card")
+            if (c is Label lbl && lbl.Tag is not ("card" or "overlay-warn"))
                 lbl.ForeColor = lbl.Font.Bold ? p.TextPrimary : p.TextSecondary;
         }
     }
@@ -1932,6 +2083,7 @@ public sealed class FansPowerForm : NForm
                 if (_cmbEpp.SelectedIndex < 0) SyncEppSelection(50);
                 if (_cmbBoost.SelectedIndex < 0) SyncBoostSelection(4);
                 _lastWinPowerAc = _engine.IsAcPower;
+                UpdateWindowsOverlayWarning(_engine.IsAcPower);
             }
             else if (forceReload || _lastWinPowerAc != _engine.IsAcPower)
             {
@@ -1952,7 +2104,7 @@ public sealed class FansPowerForm : NForm
 
             _tglAutoAc.Checked = AutoAntiCheatManager.IsEnabled;
             _tglAntiThrottle.Checked = _engine.AntiThrottleEnabled;
-            _sldAtTemp.Value = _engine.AntiThrottleThresholdC;
+            _sldAtTemp.Value = Math.Clamp(_engine.AntiThrottleThresholdC, _sldAtTemp.Minimum, _sldAtTemp.Maximum);
             _lblAtTempVal.Text = $"{_sldAtTemp.Value} °C";
 
             var ramp = SettingsManager.Get(NHelperEngine.FanRampPresetKey, "Balanced");

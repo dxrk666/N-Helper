@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 using NHelper.Diagnostics;
 using NHelper.Enums;
 
@@ -35,6 +36,8 @@ public static class CpuPowerManager
     private const string BackupPrefix = "CpuPowerBackup";
     private const string BoostBackupPrefix = "CpuBoostBackup";
     private const string EppBackupPrefix = "CpuEppBackup";
+    private const string PowerSchemesRegPath = @"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
+    private const string ActiveOverlayAcValueName = "ActiveOverlayAcPowerScheme";
     private const int MinPercent = 0;
     private const int MaxPercent = 100;
     private const uint ErrorFileNotFound = 2;
@@ -66,6 +69,7 @@ public static class CpuPowerManager
     internal static readonly Guid Epp1SettingGuid = new("36687f9e-e3a5-4dbf-b1dc-15eb381c6864");
     internal static readonly Guid BoostSettingGuid = new("be337238-0d82-4146-a960-4f3749d470c7");
     internal static readonly Guid Boost1SettingGuid = new("be337238-0d82-4146-a960-4f3749d470c8");
+    internal static readonly Guid BestPerformanceOverlayGuid = new("ded574b5-45a0-4f42-8737-46345c09c238");
     private static readonly Guid MinSettingGuid = new("893dee8e-2bef-41e0-89c6-b55d0929964c");
     private static readonly Guid MaxSettingGuid = new("bc5038f7-23e0-4960-96da-33abaf5935ec");
 
@@ -84,6 +88,7 @@ public static class CpuPowerManager
     private static readonly IPowerBackupStore DefaultBackupStore = new SettingsManagerBackupStore();
     private static volatile IPowerSchemeBackend _backend = DefaultBackend;
     private static volatile IPowerBackupStore _backupStore = DefaultBackupStore;
+    internal static Func<string?>? ActiveAcOverlayReaderForTest { get; set; }
 
     private static PowerProfile _pendingProfile;
     private static bool _pendingIsOnline;
@@ -368,13 +373,14 @@ public static class CpuPowerManager
     /// plus best-effort hybrid E-core <c>PERFBOOSTMODE1</c>, activates the scheme, and verifies read-back.
     /// </summary>
     public static Task<BoostApplyResult> ApplyBoostModeAsync(int value) =>
-        Task.Run(() => ApplyBoostMode(value, _backend, _backupStore));
+        Task.Run(() => ApplyBoostMode(value, isOnline: null, _backend, _backupStore));
 
     /// <summary>
-    /// Applies the selected CPU boost mode to BOTH AC and DC on the active Windows power scheme.
+    /// Applies the selected CPU boost mode to ONLY the active power source (AC when <paramref name="isOnline"/>
+    /// is true; DC when false) on the active Windows power scheme, leaving the other power source untouched.
     /// </summary>
     public static Task<BoostApplyResult> ApplyBoostModeAsync(bool isOnline, int value) =>
-        ApplyBoostModeAsync(value);
+        Task.Run(() => ApplyBoostMode(value, isOnline, _backend, _backupStore));
 
     /// <summary>Restores both AC and DC boost values captured before N-Helper changed them.</summary>
     public static Task<BoostRestoreResult> RestoreBoostOriginalAsync() =>
@@ -382,6 +388,13 @@ public static class CpuPowerManager
 
     internal static BoostApplyResult ApplyBoostMode(
         int value,
+        IPowerSchemeBackend backend,
+        IPowerBackupStore? backupStore = null) =>
+        ApplyBoostMode(value, isOnline: null, backend, backupStore);
+
+    internal static BoostApplyResult ApplyBoostMode(
+        int value,
+        bool? isOnline,
         IPowerSchemeBackend backend,
         IPowerBackupStore? backupStore = null)
     {
@@ -416,24 +429,42 @@ public static class CpuPowerManager
 
             EnsureBoostBackup(backend, store, schemeGuid.Value);
 
-            var previousAc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true);
-            var previousDc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false);
+            var writeAc = isOnline != false;
+            var writeDc = isOnline != true;
 
-            if (!WriteSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true, value, out var acErr))
+            int? previousAc = writeAc ? ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true) : null;
+            int? previousDc = writeDc ? ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false) : null;
+
+            if (writeAc && !WriteSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true, value, out var acErr))
             {
                 Logger.Warn($"CPU boost: failed to write AC={value} on scheme {schemeGuid.Value:D}: {acErr}");
                 return new BoostApplyResult(false, $"Failed to write AC boost ({acErr}).", value);
             }
 
-            if (!WriteSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false, value, out var dcErr))
+            if (writeDc && !WriteSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false, value, out var dcErr))
             {
-                Logger.Warn($"CPU boost: failed to write DC={value} on scheme {schemeGuid.Value:D}: {dcErr}; rolling back AC.");
-                RollBackSettingBothSides(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, previousAc, previousDc: null, "CPU boost");
+                if (writeAc)
+                {
+                    Logger.Warn($"CPU boost: failed to write DC={value} on scheme {schemeGuid.Value:D}: {dcErr}; rolling back AC.");
+                    RollBackSettingBothSides(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, previousAc, previousDc: null, "CPU boost");
+                }
+                else
+                {
+                    Logger.Warn($"CPU boost: failed to write DC={value} on scheme {schemeGuid.Value:D}: {dcErr}");
+                }
                 return new BoostApplyResult(false, $"Failed to write DC boost ({dcErr}).", value);
             }
 
             // Hybrid Intel E-cores (PERFBOOSTMODE1): best-effort, never fails or rolls back primary.
-            TryWriteSecondarySetting(backend, schemeGuid.Value, Boost1SettingGuid, Boost1Setting, value, "CPU boost");
+            TryWriteSecondarySetting(
+                backend,
+                schemeGuid.Value,
+                Boost1SettingGuid,
+                Boost1Setting,
+                value,
+                "CPU boost",
+                writeAcOnly: isOnline == true,
+                writeDcOnly: isOnline == false);
 
             if (!ActivateScheme(backend, schemeGuid.Value, out var activateErr))
             {
@@ -442,20 +473,56 @@ public static class CpuPowerManager
                 return new BoostApplyResult(false, $"Failed to activate power scheme ({activateErr}).", value);
             }
 
-            var appliedAc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true);
-            var appliedDc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false);
-            if (appliedAc == value && appliedDc == value)
+            if (isOnline == true)
+            {
+                var appliedAc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true);
+                if (appliedAc == value)
+                {
+                    Logger.Info($"CPU boost: applied AC -> {modeName} ({value}) on scheme {schemeGuid.Value:D}.");
+                    return new BoostApplyResult(true, $"CPU boost set to {modeName} ({value}) on AC.", value);
+                }
+
+                Logger.Warn($"CPU boost: verification failed on scheme {schemeGuid.Value:D} " +
+                            $"(wanted AC={value}, read AC={appliedAc?.ToString() ?? "?"}); rolling back AC.");
+                RollBackSettingBothSides(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, previousAc, previousDc: null, "CPU boost");
+                return new BoostApplyResult(
+                    false,
+                    $"Windows did not keep boost mode {value} (AC={appliedAc?.ToString() ?? "?"}).",
+                    value);
+            }
+
+            if (isOnline == false)
+            {
+                var appliedDc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false);
+                if (appliedDc == value)
+                {
+                    Logger.Info($"CPU boost: applied DC -> {modeName} ({value}) on scheme {schemeGuid.Value:D}.");
+                    return new BoostApplyResult(true, $"CPU boost set to {modeName} ({value}) on Battery.", value);
+                }
+
+                Logger.Warn($"CPU boost: verification failed on scheme {schemeGuid.Value:D} " +
+                            $"(wanted DC={value}, read DC={appliedDc?.ToString() ?? "?"}); rolling back DC.");
+                RollBackSettingBothSides(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, previousAc: null, previousDc, "CPU boost");
+                return new BoostApplyResult(
+                    false,
+                    $"Windows did not keep boost mode {value} (DC={appliedDc?.ToString() ?? "?"}).",
+                    value);
+            }
+
+            var appliedBothAc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: true);
+            var appliedBothDc = ReadSetting(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, isOnline: false);
+            if (appliedBothAc == value && appliedBothDc == value)
             {
                 Logger.Info($"CPU boost: applied AC/DC -> {modeName} ({value}) on scheme {schemeGuid.Value:D}.");
                 return new BoostApplyResult(true, $"CPU boost set to {modeName} ({value}) on AC & Battery.", value);
             }
 
             Logger.Warn($"CPU boost: verification failed on scheme {schemeGuid.Value:D} " +
-                        $"(wanted AC/DC={value}, read AC={appliedAc?.ToString() ?? "?"}, DC={appliedDc?.ToString() ?? "?"}); rolling back.");
+                        $"(wanted AC/DC={value}, read AC={appliedBothAc?.ToString() ?? "?"}, DC={appliedBothDc?.ToString() ?? "?"}); rolling back.");
             RollBackSettingBothSides(backend, schemeGuid.Value, BoostSettingGuid, BoostSetting, previousAc, previousDc, "CPU boost");
             return new BoostApplyResult(
                 false,
-                $"Windows did not keep boost mode {value} (AC={appliedAc?.ToString() ?? "?"}, DC={appliedDc?.ToString() ?? "?"}).",
+                $"Windows did not keep boost mode {value} (AC={appliedBothAc?.ToString() ?? "?"}, DC={appliedBothDc?.ToString() ?? "?"}).",
                 value);
         }
         catch (Exception ex)
@@ -1432,8 +1499,15 @@ public static class CpuPowerManager
 
             if (wroteAny)
             {
+                var rolledSides = (previousAc, previousDc) switch
+                {
+                    (int ac, int dc) => $"AC={ac}, DC={dc}",
+                    (int ac, null) => $"AC={ac}",
+                    (null, int dc) => $"DC={dc}",
+                    _ => "none"
+                };
                 if (ActivateScheme(backend, schemeGuid, out var actErr))
-                    Logger.Info($"{logPrefix}: rolled back {settingLabel} to AC={previousAc?.ToString() ?? "?"}, DC={previousDc?.ToString() ?? "?"} on scheme {schemeGuid:D}.");
+                    Logger.Info($"{logPrefix}: rolled back {settingLabel} to {rolledSides} on scheme {schemeGuid:D}.");
                 else
                     Logger.Warn($"{logPrefix}: rolled back {settingLabel} values but failed to reactivate scheme {schemeGuid:D} ({actErr}).");
             }
@@ -1668,17 +1742,80 @@ public static class CpuPowerManager
     }
 
     /// <summary>
+    /// Returns true when the system is on AC power and the Windows <c>Best performance</c>
+    /// AC power overlay (<c>ded574b5-45a0-4f42-8737-46345c09c238</c>) is active, which
+    /// overrides <c>PERFEPP</c> and core parking on the active power scheme.
+    /// </summary>
+    public static bool IsBestPerformanceAcOverlayActive()
+    {
+        bool isAc;
+        try
+        {
+            isAc = System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
+                   System.Windows.Forms.PowerLineStatus.Online;
+        }
+        catch
+        {
+            isAc = false;
+        }
+
+        return IsBestPerformanceAcOverlayActive(isAc);
+    }
+
+    internal static bool IsBestPerformanceAcOverlayActive(bool isAcPower, Func<string?>? overlayGuidReader = null)
+    {
+        if (!isAcPower)
+            return false;
+
+        string? raw;
+        try
+        {
+            var reader = overlayGuidReader ?? ActiveAcOverlayReaderForTest ?? ReadActiveAcPowerOverlayGuidRaw;
+            raw = reader();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("CPU power: failed to read active AC power overlay GUID.", ex);
+            return false;
+        }
+
+        return !string.IsNullOrWhiteSpace(raw) &&
+               Guid.TryParse(raw.Trim(), out var parsed) &&
+               parsed == BestPerformanceOverlayGuid;
+    }
+
+    internal static string? ReadActiveAcPowerOverlayGuidRaw()
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(PowerSchemesRegPath, writable: false);
+            if (key == null) return null;
+            var raw = key.GetValue(ActiveOverlayAcValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var trimmed = raw.Trim();
+            return Guid.TryParse(trimmed, out _) ? trimmed : null;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("CPU power: could not read ActiveOverlayAcPowerScheme from HKLM.", ex);
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Applies the selected Windows EPP value (0..100%) to BOTH AC and DC on the active power scheme,
     /// plus best-effort hybrid E-core <c>PERFEPP1</c>, activates the scheme, and verifies read-back.
     /// </summary>
     public static Task<EppApplyResult> ApplyEppAsync(int percent) =>
-        Task.Run(() => ApplyEpp(percent, _backend, _backupStore));
+        Task.Run(() => ApplyEpp(percent, isOnline: null, _backend, _backupStore));
 
     /// <summary>
-    /// Applies the selected Windows EPP value (0..100%) to BOTH AC and DC on the active power scheme.
+    /// Applies the selected Windows EPP value (0..100%) to ONLY the active power source (AC when
+    /// <paramref name="isOnline"/> is true; DC when false) on the active power scheme, leaving the other
+    /// power source untouched.
     /// </summary>
     public static Task<EppApplyResult> ApplyEppAsync(bool isOnline, int percent) =>
-        ApplyEppAsync(percent);
+        Task.Run(() => ApplyEpp(percent, isOnline, _backend, _backupStore));
 
     public static Task<EppRestoreResult> RestoreEppOriginalAsync() =>
         Task.Run(() => RestoreEppOriginal(_backend, _backupStore));
@@ -1737,6 +1874,13 @@ public static class CpuPowerManager
     internal static EppApplyResult ApplyEpp(
         int rawPercent,
         IPowerSchemeBackend backend,
+        IPowerBackupStore? backupStore = null) =>
+        ApplyEpp(rawPercent, isOnline: null, backend, backupStore);
+
+    internal static EppApplyResult ApplyEpp(
+        int rawPercent,
+        bool? isOnline,
+        IPowerSchemeBackend backend,
         IPowerBackupStore? backupStore = null)
     {
         var store = ResolveBackupStore(backend, backupStore);
@@ -1759,24 +1903,42 @@ public static class CpuPowerManager
 
             EnsureEppBackup(backend, store, schemeGuid.Value);
 
-            var previousAc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true);
-            var previousDc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false);
+            var writeAc = isOnline != false;
+            var writeDc = isOnline != true;
 
-            if (!WriteSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true, percent, out var acErr))
+            int? previousAc = writeAc ? ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true) : null;
+            int? previousDc = writeDc ? ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false) : null;
+
+            if (writeAc && !WriteSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true, percent, out var acErr))
             {
                 Logger.Warn($"CPU EPP: failed to write AC={percent}% on scheme {schemeGuid.Value:D}: {acErr}");
                 return new EppApplyResult(false, $"Failed to write AC EPP ({acErr}).", percent);
             }
 
-            if (!WriteSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false, percent, out var dcErr))
+            if (writeDc && !WriteSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false, percent, out var dcErr))
             {
-                Logger.Warn($"CPU EPP: failed to write DC={percent}% on scheme {schemeGuid.Value:D}: {dcErr}; rolling back AC.");
-                RollBackSettingBothSides(backend, schemeGuid.Value, EppSettingGuid, EppSetting, previousAc, previousDc: null, "CPU EPP");
+                if (writeAc)
+                {
+                    Logger.Warn($"CPU EPP: failed to write DC={percent}% on scheme {schemeGuid.Value:D}: {dcErr}; rolling back AC.");
+                    RollBackSettingBothSides(backend, schemeGuid.Value, EppSettingGuid, EppSetting, previousAc, previousDc: null, "CPU EPP");
+                }
+                else
+                {
+                    Logger.Warn($"CPU EPP: failed to write DC={percent}% on scheme {schemeGuid.Value:D}: {dcErr}");
+                }
                 return new EppApplyResult(false, $"Failed to write DC EPP ({dcErr}).", percent);
             }
 
             // Hybrid Intel E-cores (PERFEPP1): best-effort, never fails or rolls back primary.
-            TryWriteSecondarySetting(backend, schemeGuid.Value, Epp1SettingGuid, Epp1Setting, percent, "CPU EPP");
+            TryWriteSecondarySetting(
+                backend,
+                schemeGuid.Value,
+                Epp1SettingGuid,
+                Epp1Setting,
+                percent,
+                "CPU EPP",
+                writeAcOnly: isOnline == true,
+                writeDcOnly: isOnline == false);
 
             if (!ActivateScheme(backend, schemeGuid.Value, out var activateErr))
             {
@@ -1785,20 +1947,56 @@ public static class CpuPowerManager
                 return new EppApplyResult(false, $"Failed to activate power scheme ({activateErr}).", percent);
             }
 
-            var appliedAc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true);
-            var appliedDc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false);
-            if (appliedAc == percent && appliedDc == percent)
+            if (isOnline == true)
+            {
+                var appliedAc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true);
+                if (appliedAc == percent)
+                {
+                    Logger.Info($"CPU EPP: applied AC={percent}% on scheme {schemeGuid.Value:D}.");
+                    return new EppApplyResult(true, $"EPP set to {percent}% (AC).", percent);
+                }
+
+                Logger.Warn($"CPU EPP: verification failed on scheme {schemeGuid.Value:D} " +
+                            $"(wanted AC={percent}%, read AC={appliedAc?.ToString() ?? "?"}); rolling back AC.");
+                RollBackSettingBothSides(backend, schemeGuid.Value, EppSettingGuid, EppSetting, previousAc, previousDc: null, "CPU EPP");
+                return new EppApplyResult(
+                    false,
+                    $"Windows did not keep EPP {percent}% (AC={appliedAc?.ToString() ?? "?"}).",
+                    percent);
+            }
+
+            if (isOnline == false)
+            {
+                var appliedDc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false);
+                if (appliedDc == percent)
+                {
+                    Logger.Info($"CPU EPP: applied DC={percent}% on scheme {schemeGuid.Value:D}.");
+                    return new EppApplyResult(true, $"EPP set to {percent}% (Battery).", percent);
+                }
+
+                Logger.Warn($"CPU EPP: verification failed on scheme {schemeGuid.Value:D} " +
+                            $"(wanted DC={percent}%, read DC={appliedDc?.ToString() ?? "?"}); rolling back DC.");
+                RollBackSettingBothSides(backend, schemeGuid.Value, EppSettingGuid, EppSetting, previousAc: null, previousDc, "CPU EPP");
+                return new EppApplyResult(
+                    false,
+                    $"Windows did not keep EPP {percent}% (DC={appliedDc?.ToString() ?? "?"}).",
+                    percent);
+            }
+
+            var appliedBothAc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true);
+            var appliedBothDc = ReadSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false);
+            if (appliedBothAc == percent && appliedBothDc == percent)
             {
                 Logger.Info($"CPU EPP: applied AC={percent}%, DC={percent}% on scheme {schemeGuid.Value:D}.");
                 return new EppApplyResult(true, $"EPP set to {percent}% (AC & Battery).", percent);
             }
 
             Logger.Warn($"CPU EPP: verification failed on scheme {schemeGuid.Value:D} " +
-                        $"(wanted AC/DC={percent}%, read AC={appliedAc?.ToString() ?? "?"}, DC={appliedDc?.ToString() ?? "?"}); rolling back.");
+                        $"(wanted AC/DC={percent}%, read AC={appliedBothAc?.ToString() ?? "?"}, DC={appliedBothDc?.ToString() ?? "?"}); rolling back.");
             RollBackSettingBothSides(backend, schemeGuid.Value, EppSettingGuid, EppSetting, previousAc, previousDc, "CPU EPP");
             return new EppApplyResult(
                 false,
-                $"Windows did not keep EPP {percent}% (AC={appliedAc?.ToString() ?? "?"}, DC={appliedDc?.ToString() ?? "?"}).",
+                $"Windows did not keep EPP {percent}% (AC={appliedBothAc?.ToString() ?? "?"}, DC={appliedBothDc?.ToString() ?? "?"}).",
                 percent);
         }
         catch (Exception ex)

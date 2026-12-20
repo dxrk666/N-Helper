@@ -900,4 +900,7 @@
     <sys:String x:Key="NH_GpuOffsetsApplied">Offsets {0}/{1} MHz.</sys:String>
     <sys:String x:Key="NH_GpuStockSaved">Stock GPU settings saved.</sys:String>
     <sys:String x:Key="NH_GpuResetOk">GPU settings reset to stock.</sys:String>
+
+    <!-- Windows Power Overlay Warning -->
+    <sys:String x:Key="NH_WinOverlayBestPerfWarn">Windows "Best performance" power mode is active — it overrides EPP and core parking.</sys:String>
 </ResourceDictionary>

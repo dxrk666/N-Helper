@@ -251,6 +251,9 @@ public static class SceneStore
         SettingsManager.Save(RequestKey, $"{id}|{Guid.NewGuid():n}");
     }
 
+    public static void SetActiveStateOnly(string? id) =>
+        SettingsManager.Save(ActiveKey, id ?? "");
+
     public static List<Scene> Sanitize(IEnumerable<Scene> scenes)
     {
         var clean = new List<Scene>();

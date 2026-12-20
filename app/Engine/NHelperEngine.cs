@@ -46,6 +46,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal const int PowerModeFanSettleMs = AcerFanTelemetryService.PowerModeFanSettleMs;
     internal const int PowerModeSmuSettleMs = 800;
     internal const int PowerModeSmuPollingSuppressMs = 1500;
+    internal const int AntiThrottleModeSwitchGraceMs = 8000;
 
     public const int HotkeyIdDashboard = 1;
     public const int HotkeyIdOverlay = 2;
@@ -70,6 +71,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private readonly Dictionary<PowerProfile, List<FanPoint>> _gpuCurveCache = new();
     private string _fanRampPreset = FanRamp.Balanced;
     private DateTime _lastCurveApplyUtc = DateTime.MinValue;
+    private volatile bool _antiThrottleEnabled;
     private volatile bool _antiThrottleOverridingAuto;
     private int _customMissingCpuTicks;
     private bool _customSensorFaultAutoOverride;
@@ -199,8 +201,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public bool OverlayEnabled { get; private set; }
     public bool OsdToastsEnabled { get; private set; } = true;
     public bool FnOsdEnabled { get; private set; } = true;
-    public bool AntiThrottleEnabled { get; private set; }
-    public int AntiThrottleThresholdC { get; private set; } = 90;
+    public bool AntiThrottleEnabled
+    {
+        get => _antiThrottleEnabled;
+        private set => _antiThrottleEnabled = value;
+    }
+    public int AntiThrottleThresholdC { get; private set; } = AntiThrottleController.CpuLimitForCurrentHardware;
     public string FanRampPreset
     {
         get { lock (_curveCacheGate) return _fanRampPreset; }
@@ -241,6 +247,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal int PowerModeSmuPollingSuppressMsForTest { get; set; } = PowerModeSmuPollingSuppressMs;
     internal Func<PowerProfile, bool, string, CancellationToken, Task<AmdSmuApplyResult>>? ReapplyAmdSmuOverrideForTest { get; set; }
     internal Func<PowerProfile, bool, AmdSmuLimits, string, CancellationToken, Task<AmdSmuApplyResult>>? ApplyAmdSmuOverrideForTest { get; set; }
+    internal bool HonorAmdSmuSettingsInTests { get; set; }
+    internal bool PersistSceneStateInTests { get; set; }
+    internal Func<long>? TickCountMsProviderForTest { get; set; }
+    internal Task? PendingAntiThrottleRestoreTaskForTest { get; private set; }
     internal SemaphoreSlim PowerGateForTest => _powerGate;
 
     internal async Task WaitPendingAmdSmuForTestAsync()
@@ -495,13 +505,15 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         {
             _fanRampPreset = rampPreset;
         }
-        ActiveSceneId = SettingsManager.Get("ActiveScene", "");
+        var savedScene = SettingsManager.Get(SceneStore.ActiveKey, "");
+        ActiveSceneId = string.IsNullOrWhiteSpace(savedScene) ? null : savedScene;
     }
 
     internal void LoadAntiThrottlePreferences()
     {
         AntiThrottleEnabled = SettingsManager.Get(AntiThrottleEnabledKey, 0) == 1;
-        AntiThrottleThresholdC = Math.Clamp(SettingsManager.Get(AntiThrottleTempKey, 90), 75, 98);
+        int defaultLimit = AntiThrottleController.CpuLimitForCurrentHardware;
+        AntiThrottleThresholdC = Math.Clamp(SettingsManager.Get(AntiThrottleTempKey, defaultLimit), 75, 100);
     }
 
     private PowerProfile ClampModeForCurrentSource(PowerProfile profile, bool isAc) =>
@@ -747,7 +759,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
             SuppressSmuPollingBeforeEcSwitch();
             await SetPowerModeHardwareAsync(appliedProfile).ConfigureAwait(false);
-            Interlocked.Exchange(ref _lastEcModeSwitchTickMs, PawnIo.CurrentMonotonicMs());
+            Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
             startupApplied = true;
 
             if (!SkipHostSideEffectsForTest && CoolBoostSupported && CoolBoostEnabled)
@@ -853,6 +865,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         CancelPendingDeferredAmdSmu();
     }
 
+    private long CurrentMonotonicMs() => (TickCountMsProviderForTest ?? PawnIo.CurrentMonotonicMs)();
+
+    internal bool IsInAntiThrottleGraceWindow()
+    {
+        var lastTickMs = Interlocked.Read(ref _lastEcModeSwitchTickMs);
+        if (lastTickMs == long.MinValue) return false;
+
+        var elapsedMs = CurrentMonotonicMs() - lastTickMs;
+        return elapsedMs < AntiThrottleModeSwitchGraceMs;
+    }
+
     internal int ComputeRemainingEcSettleMs()
     {
         var settleMs = Math.Max(0, PowerModeSmuSettleMsForTest);
@@ -861,7 +884,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         var lastTickMs = Interlocked.Read(ref _lastEcModeSwitchTickMs);
         if (lastTickMs == long.MinValue) return 0;
 
-        var elapsedMs = PawnIo.CurrentMonotonicMs() - lastTickMs;
+        var elapsedMs = CurrentMonotonicMs() - lastTickMs;
         if (elapsedMs < 0) return settleMs;
         if (elapsedMs >= settleMs) return 0;
         return (int)(settleMs - elapsedMs);
@@ -954,6 +977,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         CurrentFanMode = mode;
         _customMissingCpuTicks = 0;
         _customSensorFaultAutoOverride = false;
+        _antiThrottleOverridingAuto = false;
+        _antiThrottle.Reset();
         if (persistToSettings)
             SettingsManager.Save(FanModeKey, (int)mode);
 
@@ -962,8 +987,6 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             _cpuRamp.Reset();
             _gpuRamp.Reset();
             _lastCurveApplyUtc = DateTime.MinValue;
-            _antiThrottleOverridingAuto = false;
-            _antiThrottle.Reset();
         }
     }
 
@@ -1064,7 +1087,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
             SuppressSmuPollingBeforeEcSwitch();
             await SetPowerModeHardwareAsync(clamped).ConfigureAwait(false);
-            Interlocked.Exchange(ref _lastEcModeSwitchTickMs, PawnIo.CurrentMonotonicMs());
+            Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
             modeApplied = true;
 
             await ApplyEffectiveFanModeLockedAsync(clamped, trigger, settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
@@ -1450,12 +1473,19 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         bool antiThrottleBoosting = false;
         if (AntiThrottleEnabled)
         {
-            var at = _antiThrottle.Evaluate(rawCpuTemp, gpuForAntiThrottle, AntiThrottleThresholdC);
-            if (at.ShouldOverrideAuto)
+            if (IsInAntiThrottleGraceWindow())
             {
-                antiThrottleBoosting = true;
-                cpuTarget = Math.Max(cpuTarget, at.CpuBoostPercent);
-                gpuTarget = Math.Max(gpuTarget, at.GpuBoostPercent);
+                _antiThrottle.Reset();
+            }
+            else
+            {
+                var at = _antiThrottle.Evaluate(rawCpuTemp, gpuForAntiThrottle, AntiThrottleThresholdC);
+                if (at.ShouldOverrideAuto)
+                {
+                    antiThrottleBoosting = true;
+                    cpuTarget = Math.Max(cpuTarget, at.CpuBoostPercent);
+                    gpuTarget = Math.Max(gpuTarget, at.GpuBoostPercent);
+                }
             }
         }
 
@@ -1957,7 +1987,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public void SetAntiThrottle(bool enabled, int thresholdC)
     {
         AntiThrottleEnabled = enabled;
-        AntiThrottleThresholdC = Math.Clamp(thresholdC, 75, 98);
+        AntiThrottleThresholdC = Math.Clamp(thresholdC, 75, 100);
         if (!SkipHostSideEffectsForTest)
         {
             SettingsManager.Save(AntiThrottleEnabledKey, enabled ? 1 : 0);
@@ -1966,27 +1996,32 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         if (!enabled)
         {
-            bool wasOverriding = _antiThrottleOverridingAuto;
-            _antiThrottleOverridingAuto = false;
-
             if (_powerGate.Wait(0))
             {
+                bool shouldRestore;
                 try
                 {
+                    bool wasOverriding = _antiThrottleOverridingAuto;
+                    _antiThrottleOverridingAuto = false;
                     _antiThrottle.Reset();
+                    shouldRestore = wasOverriding
+                        && (!_previewMode || SkipHostSideEffectsForTest)
+                        && !IsDisposed
+                        && CurrentFanMode == AppFanMode.Auto
+                        && !AcerWmiManager.FansLockedForMode(CurrentProfile);
                 }
                 finally
                 {
                     _powerGate.Release();
                 }
 
-                if (wasOverriding && (!_previewMode || SkipHostSideEffectsForTest) && !IsDisposed && CurrentFanMode == AppFanMode.Auto)
+                if (shouldRestore)
                     QueueRestoreAutoFansAfterAntiThrottleOff();
             }
             else if (!IsDisposed && !_stopToken.IsCancellationRequested)
             {
                 var token = _stopToken;
-                _ = Task.Run(async () =>
+                PendingAntiThrottleRestoreTaskForTest = Task.Run(async () =>
                 {
                     try
                     {
@@ -1996,14 +2031,19 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                             if (IsDisposed || token.IsCancellationRequested || AntiThrottleEnabled)
                                 return;
 
+                            bool wasOverriding = _antiThrottleOverridingAuto;
+                            _antiThrottleOverridingAuto = false;
                             _antiThrottle.Reset();
-                            if (wasOverriding && (!_previewMode || SkipHostSideEffectsForTest) && CurrentFanMode == AppFanMode.Auto && !_antiThrottleOverridingAuto)
+                            if (wasOverriding
+                                && (!_previewMode || SkipHostSideEffectsForTest)
+                                && CurrentFanMode == AppFanMode.Auto
+                                && !AcerWmiManager.FansLockedForMode(CurrentProfile))
                             {
                                 bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, token).ConfigureAwait(false);
                                 LogFanStateTransition(
                                     AppFanMode.Auto,
                                     antiThrottleActive: false,
-                                    fansLocked: AcerWmiManager.FansLockedForMode(CurrentProfile),
+                                    fansLocked: false,
                                     CurrentProfile,
                                     trigger: "anti-throttle:off",
                                     writeSucceeded: ok,
@@ -2033,20 +2073,26 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             return;
 
         var token = _stopToken;
-        _ = Task.Run(async () =>
+        PendingAntiThrottleRestoreTaskForTest = Task.Run(async () =>
         {
             try
             {
                 await _powerGate.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    if (!IsDisposed && !token.IsCancellationRequested && !AntiThrottleEnabled && CurrentFanMode == AppFanMode.Auto && !_antiThrottleOverridingAuto)
+                    if (!IsDisposed
+                        && !token.IsCancellationRequested
+                        && !AntiThrottleEnabled
+                        && CurrentFanMode == AppFanMode.Auto
+                        && !AcerWmiManager.FansLockedForMode(CurrentProfile))
                     {
+                        _antiThrottleOverridingAuto = false;
+                        _antiThrottle.Reset();
                         bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, token).ConfigureAwait(false);
                         LogFanStateTransition(
                             AppFanMode.Auto,
                             antiThrottleActive: false,
-                            fansLocked: AcerWmiManager.FansLockedForMode(CurrentProfile),
+                            fansLocked: false,
                             CurrentProfile,
                             trigger: "anti-throttle:off",
                             writeSucceeded: ok,
@@ -2076,7 +2122,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     {
         if (scene == null || IsDisposed || _stopToken.IsCancellationRequested) return;
         ActiveSceneId = scene.Id;
-        if (!SkipHostSideEffectsForTest)
+        if (!SkipHostSideEffectsForTest || PersistSceneStateInTests)
             SceneStore.SetActive(scene.Id);
 
         AppFanMode? sceneFan = scene.SetFan && scene.Fan != AppFanMode.Leave ? scene.Fan : null;
@@ -2222,6 +2268,25 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     if (!AntiThrottleEnabled || CurrentFanMode != AppFanMode.Auto || AcerWmiManager.FansLockedForMode(CurrentProfile))
                         return;
 
+                    if (IsInAntiThrottleGraceWindow())
+                    {
+                        _antiThrottle.Reset();
+                        if (_antiThrottleOverridingAuto)
+                        {
+                            _antiThrottleOverridingAuto = false;
+                            bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, ct).ConfigureAwait(false);
+                            LogFanStateTransition(
+                                AppFanMode.Auto,
+                                antiThrottleActive: false,
+                                fansLocked: false,
+                                CurrentProfile,
+                                trigger: "anti-throttle:grace",
+                                writeSucceeded: ok,
+                                isTick: true);
+                        }
+                        return;
+                    }
+
                     double gpuForAt = snapshot.GpuSleepingD3 ? 0 : snapshot.GpuTempC;
                     var at = _antiThrottle.Evaluate(snapshot.CpuTempC, gpuForAt, AntiThrottleThresholdC);
                     if (at.ShouldOverrideAuto)
@@ -2298,6 +2363,14 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     Task IAppProfileHost.ApplySceneAsync(Scene scene, bool suppressAmdSmuReapply) =>
         ApplySceneCoreAsync(scene, suppressAmdSmuReapply);
 
+    void IAppProfileHost.RestoreActiveSceneId(string? sceneId)
+    {
+        var normalized = string.IsNullOrWhiteSpace(sceneId) ? null : sceneId;
+        ActiveSceneId = normalized;
+        if (!SkipHostSideEffectsForTest || PersistSceneStateInTests)
+            SceneStore.SetActiveStateOnly(normalized);
+    }
+
     Task<bool> IAppProfileHost.TryApplyAmdSmuPresetAsync(string presetKey, string trigger)
     {
         if (IsDisposed || _stopToken.IsCancellationRequested)
@@ -2349,6 +2422,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         return Task.CompletedTask;
     }
 
+    internal static bool ShouldRestoreDefaultAmdSmuOnAppExit(PowerProfile profile, bool onBattery) =>
+        SettingsManager.Get("ManageAmdSmu", 0) != 1 || !AmdRyzenSmuManager.HasSavedFor(profile, onBattery);
+
     Task IAppProfileHost.RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile profile)
     {
         if (IsDisposed || _stopToken.IsCancellationRequested)
@@ -2357,10 +2433,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         if ((_previewMode && ApplyAmdSmuOverrideForTest == null) || !IsAmdCpu)
             return Task.CompletedTask;
 
-        if (ApplyAmdSmuOverrideForTest == null && SettingsManager.Get("ManageAmdSmu", 0) == 1)
+        var onBattery = !IsAcPower;
+        bool honorSettings = ApplyAmdSmuOverrideForTest == null || HonorAmdSmuSettingsInTests;
+        if (honorSettings && !ShouldRestoreDefaultAmdSmuOnAppExit(profile, onBattery))
             return Task.CompletedTask;
 
-        var onBattery = !IsAcPower;
         var defaults = AmdRyzenSmuManager.GetDefaultLimits(profile, onBattery);
         var delayMs = ComputeRemainingEcSettleMs();
 
@@ -2452,7 +2529,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
                 SuppressSmuPollingBeforeEcSwitch();
                 await SetPowerModeHardwareAsync(clamped).ConfigureAwait(false);
-                Interlocked.Exchange(ref _lastEcModeSwitchTickMs, PawnIo.CurrentMonotonicMs());
+                Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
                 resumeApplied = true;
 
                 if (BatteryLimit80Enabled)

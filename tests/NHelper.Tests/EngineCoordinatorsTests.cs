@@ -1155,11 +1155,13 @@ public class EngineCoordinatorsTests
     [Fact]
     public async Task Engine_CustomMode_AntiThrottleEnabled_HoldPreviousPreservesBoostAcrossTransientDropouts()
     {
+        long nowMs = 100_000;
         var customCalls = new List<(int Cpu, int Gpu)>();
         var fanCalls = new List<FanProfile>();
         using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
         {
             SkipHostSideEffectsForTest = true,
+            TickCountMsProviderForTest = () => nowMs,
             SetPowerModeOverrideForTest = _ => Task.CompletedTask,
             SetFansWithSettleOverrideForTest = (fan, _, _) =>
             {
@@ -1175,9 +1177,12 @@ public class EngineCoordinatorsTests
 
         engine.SetAntiThrottle(true, 95);
         await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "test");
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
 
-        // Hot tick boosts to 100% CPU fan.
-        await engine.HandleTelemetrySnapshotForTestAsync(engine.Telemetry with { CpuTempC = 89, GpuTempC = 50, GpuSleepingD3 = true });
+        // 3 consecutive hot ticks satisfy engage dwell and boost to 100% CPU fan.
+        var hotSnapshot = engine.Telemetry with { CpuTempC = 89, GpuTempC = 50, GpuSleepingD3 = true };
+        for (int i = 0; i < AntiThrottleController.RequiredEngageTicks; i++)
+            await engine.HandleTelemetrySnapshotForTestAsync(hotSnapshot);
         Assert.Equal(100, customCalls[^1].Cpu);
         int countAfterHot = customCalls.Count;
 
@@ -1460,6 +1465,7 @@ public class EngineCoordinatorsTests
         public string CurrentDtsPreset { get; set; } = "APO4-Automatic";
         public RefreshMode CurrentRefreshMode { get; set; } = RefreshMode.Auto;
         public int CurrentRefreshHz { get; set; } = 165;
+        public string? ActiveSceneId { get; set; }
 
         public bool SmuPresetShouldSucceed { get; set; } = true;
 
@@ -1467,6 +1473,7 @@ public class EngineCoordinatorsTests
         public List<(PowerProfile Profile, AppFanMode FanMode, bool ShowOsd, string Trigger)> SetPowerAndFanModeCalls { get; } = new();
         public List<AppFanMode> SetFanModeCalls { get; } = new();
         public List<Scene> ApplySceneCalls { get; } = new();
+        public List<string?> RestoreActiveSceneIdCalls { get; } = new();
         public List<string> SetDtsPresetCalls { get; } = new();
         public List<bool> SetLcdOverdriveCalls { get; } = new();
         public List<(bool Locked, bool ShowOsd)> SetWinKeyLockCalls { get; } = new();
@@ -1512,11 +1519,19 @@ public class EngineCoordinatorsTests
         {
             ApplySceneCalls.Add(scene);
             SuppressAmdSmuReapplyFlags.Add(suppressAmdSmuReapply);
+            ActiveSceneId = scene.Id;
             if (scene.SetProfile) CurrentProfile = scene.Profile;
             if (scene.SetFan) CurrentFanMode = scene.Fan;
             if (scene.SetAudio && !string.IsNullOrWhiteSpace(scene.Audio))
                 CurrentDtsPreset = scene.Audio;
             return Task.CompletedTask;
+        }
+
+        public void RestoreActiveSceneId(string? sceneId)
+        {
+            var normalized = string.IsNullOrWhiteSpace(sceneId) ? null : sceneId;
+            RestoreActiveSceneIdCalls.Add(normalized);
+            ActiveSceneId = normalized;
         }
 
         public Task SetDtsPresetAsync(string presetKey)
