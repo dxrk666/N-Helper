@@ -422,9 +422,23 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void OnSessionEnded(object? sender, SessionEndedEventArgs e)
     {
         _exiting = true;
-        try { KeepAwake.Apply(false, false); } catch { }
-        try { _engine.Dispose(); } catch { }
-        try { CrashGuard.MarkAllClean(); } catch { }
+        HandleSessionEndedCore(
+            _engine.IsPreviewMode,
+            CrashGuard.MarkSessionEnded,
+            () => KeepAwake.Apply(false, false),
+            _engine.Dispose);
+    }
+
+    internal static void HandleSessionEndedCore(
+        bool isPreviewMode,
+        Action markSessionEnded,
+        Action disableKeepAwake,
+        Action disposeEngine)
+    {
+        if (!isPreviewMode)
+            try { markSessionEnded(); } catch { }
+        try { disableKeepAwake(); } catch { }
+        try { disposeEngine(); } catch { }
     }
 
     private void UnsubscribeEvents()

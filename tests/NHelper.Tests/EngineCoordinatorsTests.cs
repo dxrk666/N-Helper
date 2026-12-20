@@ -1474,21 +1474,25 @@ public class EngineCoordinatorsTests
         public List<int> ApplyTemporaryRefreshCalls { get; } = new();
         public List<(RefreshMode Mode, int Hz)> RestoreRefreshCalls { get; } = new();
         public List<(string PresetKey, string Trigger)> TryApplySmuCalls { get; } = new();
+        public List<string> ScheduleAmdSmuReapplyCalls { get; } = new();
+        public List<bool> SuppressAmdSmuReapplyFlags { get; } = new();
         public List<PowerProfile> RestoreDefaultSmuCalls { get; } = new();
         public List<string> CallOrder { get; } = new();
         public int NotifyStateChangedCalls { get; private set; }
 
-        public Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger)
+        public Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger, bool suppressAmdSmuReapply = false)
         {
             SetPowerModeCalls.Add((requested, showOsd, trigger));
+            SuppressAmdSmuReapplyFlags.Add(suppressAmdSmuReapply);
             CallOrder.Add($"SetPowerMode:{requested}:{trigger}");
             CurrentProfile = requested;
             return Task.CompletedTask;
         }
 
-        public Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger)
+        public Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger, bool suppressAmdSmuReapply = false)
         {
             SetPowerAndFanModeCalls.Add((requested, fanMode, showOsd, trigger));
+            SuppressAmdSmuReapplyFlags.Add(suppressAmdSmuReapply);
             CallOrder.Add($"SetPowerAndFanMode:{requested}:{fanMode}:{trigger}");
             CurrentProfile = requested;
             if (fanMode != AppFanMode.Leave)
@@ -1504,9 +1508,10 @@ public class EngineCoordinatorsTests
             return Task.CompletedTask;
         }
 
-        public Task ApplySceneAsync(Scene scene)
+        public Task ApplySceneAsync(Scene scene, bool suppressAmdSmuReapply = false)
         {
             ApplySceneCalls.Add(scene);
+            SuppressAmdSmuReapplyFlags.Add(suppressAmdSmuReapply);
             if (scene.SetProfile) CurrentProfile = scene.Profile;
             if (scene.SetFan) CurrentFanMode = scene.Fan;
             if (scene.SetAudio && !string.IsNullOrWhiteSpace(scene.Audio))
@@ -1557,6 +1562,13 @@ public class EngineCoordinatorsTests
         {
             TryApplySmuCalls.Add((presetKey, trigger));
             return Task.FromResult(SmuPresetShouldSucceed);
+        }
+
+        public Task ScheduleAmdSmuReapplyAsync(string trigger)
+        {
+            ScheduleAmdSmuReapplyCalls.Add(trigger);
+            CallOrder.Add($"ScheduleAmdSmuReapply:{trigger}");
+            return Task.CompletedTask;
         }
 
         public Task RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile profile)

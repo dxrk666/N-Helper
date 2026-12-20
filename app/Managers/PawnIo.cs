@@ -26,6 +26,14 @@ internal static class PawnIo
     private const string DevicePath = @"\Device\PawnIO";
     public const string AntiCheatPausedKey = "PawnIoAntiCheatPaused";
     internal static readonly TimeSpan LoadModuleFailureCooldown = TimeSpan.FromSeconds(45);
+    internal const int DefaultSmuPollingSuppressMs = 1500;
+    private static readonly Func<long> DefaultTickCountMsProvider = static () => Environment.TickCount64;
+    private static readonly Func<DateTime> DefaultUtcNowProvider = static () => DateTime.UtcNow;
+
+    internal static Func<long>? TickCountMsProviderForTest { get; set; } = DefaultTickCountMsProvider;
+    internal static Func<DateTime>? UtcNowProviderForTest { get; set; } = DefaultUtcNowProvider;
+
+    internal static long CurrentMonotonicMs() => (TickCountMsProviderForTest ?? DefaultTickCountMsProvider)();
 
     private static readonly object Gate = new();
     private static readonly Channel IntelMsr = new("NHelper.assets.pawnio.IntelMSR.bin", "IntelMSR");
@@ -36,6 +44,8 @@ internal static class PawnIo
     private static string? _cpuVendor;
     private static volatile int _installed = -1;
     private static volatile int _antiCheatPaused = -1;
+    private static long _suppressSmuPollingUntilTickMs = long.MinValue;
+    private static int _activeSmuApplyScopes;
     private static bool _pmTableResolved;
     private static DateTime _pmTableRetryAfterUtc = DateTime.MinValue;
     private static bool _pmTableBackoffLogged;
@@ -196,6 +206,120 @@ internal static class PawnIo
     /// <summary>Whether PawnIO is live for the current CPU vendor.</summary>
     public static bool AnswersCurrentCpu => (HasIntelCpu && Answers) || (HasAmdCpu && AnswersAmd);
 
+    /// <summary>Projected UTC timestamp until which Ryzen SMU polling is suppressed.</summary>
+    public static DateTime SuppressSmuPollingUntilUtc
+    {
+        get
+        {
+            var deadline = Interlocked.Read(ref _suppressSmuPollingUntilTickMs);
+            if (deadline == long.MinValue)
+                return DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+
+            var nowMs = CurrentMonotonicMs();
+            if (deadline <= nowMs)
+                return DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+
+            var utcNow = (UtcNowProviderForTest ?? DefaultUtcNowProvider)();
+            var remainingMs = (deadline > 0 && nowMs < 0 && deadline > long.MaxValue + nowMs)
+                ? double.PositiveInfinity
+                : (double)(deadline - nowMs);
+            var maxAddMs = (DateTime.MaxValue - utcNow).TotalMilliseconds;
+            return remainingMs >= maxAddMs
+                ? DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc)
+                : DateTime.SpecifyKind(utcNow.AddMilliseconds(remainingMs), DateTimeKind.Utc);
+        }
+    }
+
+    internal static bool IsSmuPollingSuppressedAtTick(long nowTickMs) =>
+        nowTickMs < Interlocked.Read(ref _suppressSmuPollingUntilTickMs);
+
+    /// <summary>
+    /// True while an EC power-mode transition silence window or an active AMD SMU apply scope
+    /// is in progress so <see cref="ReadRyzenPmTable"/> and SMN Tctl polling yield the SMU bus cleanly.
+    /// </summary>
+    public static bool IsSmuPollingSuppressed =>
+        Volatile.Read(ref _activeSmuApplyScopes) > 0 ||
+        IsSmuPollingSuppressedAtTick(CurrentMonotonicMs());
+
+    /// <summary>
+    /// Monotonically extends the Ryzen SMU polling silence window by <paramref name="duration"/>
+    /// using monotonic tick counts (<see cref="Environment.TickCount64"/>).
+    /// </summary>
+    public static void SuppressSmuPollingFor(TimeSpan duration)
+    {
+        if (duration <= TimeSpan.Zero) return;
+
+        var nowMs = CurrentMonotonicMs();
+        var totalMs = Math.Ceiling(duration.TotalMilliseconds);
+        long targetTickMs;
+        if (double.IsNaN(totalMs) || totalMs <= 0)
+        {
+            return;
+        }
+        else if (totalMs >= long.MaxValue)
+        {
+            targetTickMs = long.MaxValue;
+        }
+        else
+        {
+            var addMs = Math.Max(1L, (long)totalMs);
+            targetTickMs = nowMs > long.MaxValue - addMs
+                ? long.MaxValue
+                : nowMs + addMs;
+        }
+
+        while (true)
+        {
+            var cur = Interlocked.Read(ref _suppressSmuPollingUntilTickMs);
+            if (cur >= targetTickMs) return;
+            if (Interlocked.CompareExchange(ref _suppressSmuPollingUntilTickMs, targetTickMs, cur) == cur)
+                return;
+        }
+    }
+
+    /// <summary>
+    /// Marks an active AMD SMU apply scope so SMU polling stays suppressed for the entire
+    /// apply duration, optionally extending the time-based silence window first.
+    /// </summary>
+    internal static IDisposable BeginSmuPollingSuppressionScope(TimeSpan? minExtension = null)
+    {
+        if (minExtension is { } ext && ext > TimeSpan.Zero)
+            SuppressSmuPollingFor(ext);
+
+        Interlocked.Increment(ref _activeSmuApplyScopes);
+        return new SmuPollingSuppressionScope();
+    }
+
+    internal static void ResetSmuPollingSuppressionForTest()
+    {
+        Interlocked.Exchange(ref _suppressSmuPollingUntilTickMs, long.MinValue);
+        Interlocked.Exchange(ref _activeSmuApplyScopes, 0);
+        TickCountMsProviderForTest = DefaultTickCountMsProvider;
+        UtcNowProviderForTest = DefaultUtcNowProvider;
+    }
+
+    private static void DecrementActiveSmuApplyScopes()
+    {
+        while (true)
+        {
+            var cur = Volatile.Read(ref _activeSmuApplyScopes);
+            if (cur <= 0) return;
+            if (Interlocked.CompareExchange(ref _activeSmuApplyScopes, cur - 1, cur) == cur)
+                return;
+        }
+    }
+
+    private sealed class SmuPollingSuppressionScope : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                DecrementActiveSmuApplyScopes();
+        }
+    }
+
     // --- Intel calls ---
 
     public static ulong? ReadMsr(uint register) =>
@@ -272,7 +396,7 @@ internal static class PawnIo
     /// </summary>
     public static float[]? ReadRyzenPmTable(int maxFloats = 16)
     {
-        if (!HasAmdCpu || IsAntiCheatPaused || !IsInstalled) return null;
+        if (!HasAmdCpu || IsAntiCheatPaused || !IsInstalled || IsSmuPollingSuppressed) return null;
 
         bool needsResolve;
         lock (Gate)
@@ -317,7 +441,7 @@ internal static class PawnIo
                 ExecuteMultiCore(RyzenSmu, "ioctl_update_pm_table", 0, closeOnError: false, logOnError: false),
                 timeoutMs: 250);
             Thread.Sleep(100);
-            if (IsAntiCheatPaused || !IsInstalled) return null;
+            if (IsAntiCheatPaused || !IsInstalled || IsSmuPollingSuppressed) return null;
         }
 
         lock (Gate)
@@ -332,8 +456,9 @@ internal static class PawnIo
 
         if (!updated)
         {
+            if (IsSmuPollingSuppressed) return null;
             Thread.Sleep(100);
-            if (IsAntiCheatPaused || !IsInstalled) return null;
+            if (IsAntiCheatPaused || !IsInstalled || IsSmuPollingSuppressed) return null;
             lock (Gate)
             {
                 if (!_pmTableResolved) return null;
@@ -346,6 +471,7 @@ internal static class PawnIo
 
         if (!updated)
         {
+            if (IsSmuPollingSuppressed) return null;
             RecordPmTableFailure("updates");
             return null;
         }

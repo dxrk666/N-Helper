@@ -621,6 +621,9 @@
     <sys:String x:Key="NH_HotkeysHeader">Global Keyboard Shortcuts</sys:String>
     <sys:String x:Key="NH_HotkeyPressPrompt">Press shortcut...</sys:String>
     <sys:String x:Key="NH_HotkeyClear">Clear</sys:String>
+    <sys:String x:Key="NH_HotkeyReset">Reset</sys:String>
+    <sys:String x:Key="NH_HotkeyNone">None</sys:String>
+    <sys:String x:Key="NH_HotkeyHint">Click a shortcut to record · Backspace/Delete to remove · Esc to cancel</sys:String>
     <sys:String x:Key="NH_OverlayEnable">Fullscreen Telemetry Overlay</sys:String>
     <sys:String x:Key="NH_OverlayCorner">Screen Corner</sys:String>
     <sys:String x:Key="NH_OverlayOpacity">Background Opacity</sys:String>

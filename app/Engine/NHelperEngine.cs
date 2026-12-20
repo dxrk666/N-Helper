@@ -44,6 +44,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public const string FanRampPresetKey = "FanRampPreset";
     public const string KeepAwakeKey = "KeepAwakeEnabled";
     internal const int PowerModeFanSettleMs = AcerFanTelemetryService.PowerModeFanSettleMs;
+    internal const int PowerModeSmuSettleMs = 800;
+    internal const int PowerModeSmuPollingSuppressMs = 1500;
 
     public const int HotkeyIdDashboard = 1;
     public const int HotkeyIdOverlay = 2;
@@ -62,6 +64,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private readonly FanRampState _gpuRamp = new();
     private readonly object _curveCacheGate = new();
     private readonly object _lightingReapplyGate = new();
+    private readonly object _smuReapplyGate = new();
     private readonly object _fanLogGate = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _cpuCurveCache = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _gpuCurveCache = new();
@@ -76,6 +79,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private (AppFanMode EffectiveMode, bool AntiThrottleActive, bool FansLocked)? _lastLoggedFanState;
     private bool _fanWriteFailureLogged;
     private CancellationTokenSource? _lightingReapplyCts;
+    private CancellationTokenSource? _smuReapplyCts;
+    private Task _pendingSmuApplyTask = Task.CompletedTask;
+    private long _smuApplyGeneration;
+    private long _lastEcModeSwitchTickMs = long.MinValue;
     private PowerProfile? _lastBlinkedMode;
 
     private readonly TelemetryPoller _telemetryPoller;
@@ -230,7 +237,37 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<bool, int?, KeyboardAutoOffWriteStatus>? SetKeyboardAutoOffOverrideForTest { get; set; }
     internal Action<string, object>? SaveSettingOverrideForTest { get; set; }
     internal bool SkipHostSideEffectsForTest { get; set; }
+    internal int PowerModeSmuSettleMsForTest { get; set; } = PowerModeSmuSettleMs;
+    internal int PowerModeSmuPollingSuppressMsForTest { get; set; } = PowerModeSmuPollingSuppressMs;
+    internal Func<PowerProfile, bool, string, CancellationToken, Task<AmdSmuApplyResult>>? ReapplyAmdSmuOverrideForTest { get; set; }
+    internal Func<PowerProfile, bool, AmdSmuLimits, string, CancellationToken, Task<AmdSmuApplyResult>>? ApplyAmdSmuOverrideForTest { get; set; }
     internal SemaphoreSlim PowerGateForTest => _powerGate;
+
+    internal async Task WaitPendingAmdSmuForTestAsync()
+    {
+        while (true)
+        {
+            Task pending;
+            lock (_smuReapplyGate)
+            {
+                pending = _pendingSmuApplyTask;
+            }
+
+            try
+            {
+                await pending.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            lock (_smuReapplyGate)
+            {
+                if (ReferenceEquals(_pendingSmuApplyTask, pending))
+                    return;
+            }
+        }
+    }
 
     internal void SetKeyboardAutoOffStateForTest(bool supported, bool refused, bool enabled)
     {
@@ -691,32 +728,50 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         try
         {
             await _powerGate.WaitAsync(_stopToken).ConfigureAwait(false);
-            try
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        PowerProfile appliedProfile = CurrentProfile;
+        bool onBattery = !IsAcPower;
+        bool startupApplied = false;
+        bool canceled = false;
+        try
+        {
+            if (IsDisposed || _stopToken.IsCancellationRequested) return;
+
+            appliedProfile = CurrentProfile;
+            onBattery = !IsAcPower;
+
+            SuppressSmuPollingBeforeEcSwitch();
+            await SetPowerModeHardwareAsync(appliedProfile).ConfigureAwait(false);
+            Interlocked.Exchange(ref _lastEcModeSwitchTickMs, PawnIo.CurrentMonotonicMs());
+            startupApplied = true;
+
+            if (!SkipHostSideEffectsForTest && CoolBoostSupported && CoolBoostEnabled)
+                AcerWmiManager.SetCoolBoost(true);
+
+            await ApplyEffectiveFanModeLockedAsync(
+                appliedProfile,
+                trigger: "startup",
+                settleDelayMs: SkipHostSideEffectsForTest ? 0 : PowerModeFanSettleMs).ConfigureAwait(false);
+
+            if (!SkipHostSideEffectsForTest)
             {
-                if (IsDisposed || _stopToken.IsCancellationRequested) return;
+                await CpuPowerManager.ApplyProfileLimitsAsync(appliedProfile, IsAcPower).ConfigureAwait(false);
 
-                await SetPowerModeHardwareAsync(CurrentProfile).ConfigureAwait(false);
-
-                if (SkipHostSideEffectsForTest)
+                if (IsIntelCpu)
                 {
-                    await ApplyEffectiveFanModeLockedAsync(CurrentProfile, trigger: "startup", settleDelayMs: 0).ConfigureAwait(false);
-                    return;
-                }
-
-                await CpuPowerManager.ApplyProfileLimitsAsync(CurrentProfile, IsAcPower).ConfigureAwait(false);
-
-                if (IsAmdCpu)
-                    await AmdRyzenSmuManager.ReapplyIfManagedAsync(CurrentProfile, !IsAcPower, "startup").ConfigureAwait(false);
-                else if (IsIntelCpu)
-                {
-                    CpuPowerCap.MigrateLegacyCap(CurrentProfile);
-                    CpuPowerCap.Reassert(CurrentProfile, CpuPowerCap.TuningProfile(), modeChanged: false);
+                    CpuPowerCap.MigrateLegacyCap(appliedProfile);
+                    CpuPowerCap.Reassert(appliedProfile, CpuPowerCap.TuningProfile(), modeChanged: false);
                 }
 
                 if (_gpuManager != null)
                 {
-                    await _gpuManager.ApplyOnBootAsync(CurrentProfile).ConfigureAwait(false);
-                    await _gpuManager.ReassertThermalAndCapOnBootAsync(CurrentProfile).ConfigureAwait(false);
+                    await _gpuManager.ApplyOnBootAsync(appliedProfile).ConfigureAwait(false);
+                    await _gpuManager.ReassertThermalAndCapOnBootAsync(appliedProfile).ConfigureAwait(false);
                 }
 
                 if (HasNvidiaGpu)
@@ -725,33 +780,174 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     catch (Exception ex) { Logger.Warn("Engine: WhisperMode startup apply failed.", ex); }
                 }
 
-                if (CoolBoostSupported && CoolBoostEnabled)
-                    AcerWmiManager.SetCoolBoost(true);
-
-                await ApplyEffectiveFanModeLockedAsync(CurrentProfile, trigger: "startup", settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
-
                 if (BatteryLimit80Enabled)
                     await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
 
                 DisplayManager.Apply(IsAcPower);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            canceled = true;
+            return;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: startup hardware apply encountered an error.", ex);
+        }
+        finally
+        {
+            try
+            {
+                if (startupApplied && !canceled && !IsDisposed && !_stopToken.IsCancellationRequested && ShouldScheduleAmdSmu())
+                    ScheduleDeferredAmdSmuReapply(appliedProfile, onBattery, "startup", delayMs: PowerModeSmuSettleMsForTest);
             }
             finally
             {
                 _powerGate.Release();
             }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            Logger.Warn("Engine: startup hardware apply encountered an error.", ex);
-        }
     }
 
     public Task SetPowerModeAsync(PowerProfile requested, bool showOsd = true, string trigger = "user") =>
         SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: null);
 
+    internal Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger, bool suppressAmdSmuReapply) =>
+        SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: null, deferAmdSmuReapply: suppressAmdSmuReapply);
+
     public Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd = true, string trigger = "user") =>
         SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: fanMode);
+
+    internal Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger, bool suppressAmdSmuReapply) =>
+        SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: fanMode, deferAmdSmuReapply: suppressAmdSmuReapply);
+
+    private bool ShouldScheduleAmdSmu() =>
+        (IsAmdCpu && !SkipHostSideEffectsForTest) || ReapplyAmdSmuOverrideForTest != null;
+
+    private void CancelPendingDeferredAmdSmu()
+    {
+        CancellationTokenSource? previousCts;
+        lock (_smuReapplyGate)
+        {
+            Interlocked.Increment(ref _smuApplyGeneration);
+            previousCts = _smuReapplyCts;
+            _smuReapplyCts = null;
+        }
+
+        if (previousCts != null)
+        {
+            try { previousCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch { }
+        }
+    }
+
+    private void SuppressSmuPollingBeforeEcSwitch()
+    {
+        if (!IsAmdCpu && ReapplyAmdSmuOverrideForTest == null && ApplyAmdSmuOverrideForTest == null)
+            return;
+
+        if (PowerModeSmuPollingSuppressMsForTest > 0)
+            PawnIo.SuppressSmuPollingFor(TimeSpan.FromMilliseconds(PowerModeSmuPollingSuppressMsForTest));
+
+        CancelPendingDeferredAmdSmu();
+    }
+
+    internal int ComputeRemainingEcSettleMs()
+    {
+        var settleMs = Math.Max(0, PowerModeSmuSettleMsForTest);
+        if (settleMs == 0) return 0;
+
+        var lastTickMs = Interlocked.Read(ref _lastEcModeSwitchTickMs);
+        if (lastTickMs == long.MinValue) return 0;
+
+        var elapsedMs = PawnIo.CurrentMonotonicMs() - lastTickMs;
+        if (elapsedMs < 0) return settleMs;
+        if (elapsedMs >= settleMs) return 0;
+        return (int)(settleMs - elapsedMs);
+    }
+
+    private void ScheduleDeferredAmdSmu(string trigger, int delayMs, Func<CancellationToken, Task> executeAsync)
+    {
+        CancellationToken token;
+        CancellationTokenSource? previousCts;
+        var effectiveDelayMs = Math.Max(0, delayMs);
+
+        lock (_smuReapplyGate)
+        {
+            if (IsDisposed || _stopToken.IsCancellationRequested)
+                return;
+
+            var suppressMs = Math.Max(PowerModeSmuPollingSuppressMsForTest, effectiveDelayMs + 700);
+            if (suppressMs > 0)
+                PawnIo.SuppressSmuPollingFor(TimeSpan.FromMilliseconds(suppressMs));
+
+            var gen = Interlocked.Increment(ref _smuApplyGeneration);
+            previousCts = _smuReapplyCts;
+            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(_stopToken);
+            _smuReapplyCts = nextCts;
+            token = nextCts.Token;
+
+            _pendingSmuApplyTask = Task.Run(async () =>
+            {
+                try
+                {
+                    if (token.IsCancellationRequested || IsDisposed || Interlocked.Read(ref _smuApplyGeneration) != gen)
+                        return;
+
+                    if (effectiveDelayMs > 0)
+                        await Task.Delay(effectiveDelayMs, token).ConfigureAwait(false);
+
+                    if (token.IsCancellationRequested || IsDisposed || Interlocked.Read(ref _smuApplyGeneration) != gen)
+                        return;
+
+                    TimeSpan? minExtension = PowerModeSmuPollingSuppressMsForTest > 0
+                        ? TimeSpan.FromMilliseconds(PowerModeSmuPollingSuppressMsForTest)
+                        : null;
+                    using var _ = PawnIo.BeginSmuPollingSuppressionScope(minExtension);
+
+                    await executeAsync(token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"Engine: deferred AMD SMU apply failed (trigger={trigger}).", ex);
+                }
+                finally
+                {
+                    lock (_smuReapplyGate)
+                    {
+                        if (ReferenceEquals(_smuReapplyCts, nextCts))
+                            _smuReapplyCts = null;
+                    }
+                    nextCts.Dispose();
+                }
+            });
+        }
+
+        if (previousCts != null)
+        {
+            try { previousCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch { }
+        }
+    }
+
+    private void ScheduleDeferredAmdSmuReapply(PowerProfile profile, bool onBattery, string trigger, int delayMs)
+    {
+        ScheduleDeferredAmdSmu(trigger, delayMs, async token =>
+        {
+            if (ReapplyAmdSmuOverrideForTest != null)
+            {
+                await ReapplyAmdSmuOverrideForTest(profile, onBattery, trigger, token).ConfigureAwait(false);
+                return;
+            }
+
+            await AmdRyzenSmuManager.ReapplyIfManagedAsync(profile, onBattery, trigger, token).ConfigureAwait(false);
+        });
+    }
 
     private void ApplyTargetFanModeState(AppFanMode mode, bool persistToSettings)
     {
@@ -800,9 +996,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
 
         await CpuPowerManager.ApplyProfileLimitsAsync(clamped, IsAcPower).ConfigureAwait(false);
-        if (IsAmdCpu)
-            await AmdRyzenSmuManager.ReapplyIfManagedAsync(clamped, !IsAcPower, trigger).ConfigureAwait(false);
-        else if (IsIntelCpu)
+        if (IsIntelCpu)
             CpuPowerCap.Reassert(clamped, CpuPowerCap.TuningProfile(), modeChanged: true);
 
         if (_gpuManager != null)
@@ -821,7 +1015,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         bool showOsd,
         string trigger,
         bool notifyStateChanged,
-        AppFanMode? targetFanMode = null)
+        AppFanMode? targetFanMode = null,
+        bool deferAmdSmuReapply = false)
     {
         if (_previewMode && !SkipHostSideEffectsForTest)
         {
@@ -852,9 +1047,13 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             return;
         }
 
+        bool modeApplied = false;
+        bool canceled = false;
+        bool onBattery = !IsAcPower;
         try
         {
             if (IsDisposed || _stopToken.IsCancellationRequested) return;
+            onBattery = !IsAcPower;
             CurrentProfile = clamped;
             _hasSavedPowerProfile = true;
             if (!SkipHostSideEffectsForTest)
@@ -863,17 +1062,21 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             if (targetFanMode is { } resolvedFan && resolvedFan != AppFanMode.Leave)
                 ApplyTargetFanModeState(resolvedFan, persistToSettings: !SkipHostSideEffectsForTest);
 
+            SuppressSmuPollingBeforeEcSwitch();
             await SetPowerModeHardwareAsync(clamped).ConfigureAwait(false);
+            Interlocked.Exchange(ref _lastEcModeSwitchTickMs, PawnIo.CurrentMonotonicMs());
+            modeApplied = true;
+
+            await ApplyEffectiveFanModeLockedAsync(clamped, trigger, settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
 
             if (!SkipHostSideEffectsForTest)
                 await ApplyPowerModeAuxiliaryHardwareLockedAsync(clamped, trigger).ConfigureAwait(false);
-
-            await ApplyEffectiveFanModeLockedAsync(clamped, trigger, settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
 
             Logger.Info($"Engine: mode switched to {clamped} (trigger={trigger}, ac={IsAcPower}).");
         }
         catch (OperationCanceledException)
         {
+            canceled = true;
             return;
         }
         catch (Exception ex)
@@ -882,7 +1085,15 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
         finally
         {
-            _powerGate.Release();
+            try
+            {
+                if (modeApplied && !canceled && !deferAmdSmuReapply && !IsDisposed && !_stopToken.IsCancellationRequested && ShouldScheduleAmdSmu())
+                    ScheduleDeferredAmdSmuReapply(clamped, onBattery, trigger, delayMs: PowerModeSmuSettleMsForTest);
+            }
+            finally
+            {
+                _powerGate.Release();
+            }
         }
 
         if (!SkipHostSideEffectsForTest)
@@ -1855,7 +2066,13 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }, token);
     }
 
-    public async Task ApplySceneAsync(Scene scene)
+    public Task ApplySceneAsync(Scene scene) =>
+        ApplySceneCoreAsync(scene, suppressAmdSmuReapply: false);
+
+    internal Task ApplySceneAsync(Scene scene, bool suppressAmdSmuReapply) =>
+        ApplySceneCoreAsync(scene, suppressAmdSmuReapply);
+
+    private async Task ApplySceneCoreAsync(Scene scene, bool suppressAmdSmuReapply)
     {
         if (scene == null || IsDisposed || _stopToken.IsCancellationRequested) return;
         ActiveSceneId = scene.Id;
@@ -1879,7 +2096,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 showOsd: false,
                 trigger: $"scene:{scene.Name}",
                 notifyStateChanged: false,
-                targetFanMode: sceneFan).ConfigureAwait(false);
+                targetFanMode: sceneFan,
+                deferAmdSmuReapply: suppressAmdSmuReapply).ConfigureAwait(false);
         }
         else if (sceneFan is { } fanOnly)
         {
@@ -2071,19 +2289,103 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
-    async Task<bool> IAppProfileHost.TryApplyAmdSmuPresetAsync(string presetKey, string trigger)
-    {
-        if (_previewMode || !AmdRyzenSmuManager.TryGetPreset(presetKey, out var smu))
-            return false;
+    Task IAppProfileHost.SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger, bool suppressAmdSmuReapply) =>
+        SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: null, deferAmdSmuReapply: suppressAmdSmuReapply);
 
-        var res = await AmdRyzenSmuManager.ApplyAsync(CurrentProfile, !IsAcPower, smu, trigger).ConfigureAwait(false);
-        return res.Ok;
+    Task IAppProfileHost.SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger, bool suppressAmdSmuReapply) =>
+        SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: fanMode, deferAmdSmuReapply: suppressAmdSmuReapply);
+
+    Task IAppProfileHost.ApplySceneAsync(Scene scene, bool suppressAmdSmuReapply) =>
+        ApplySceneCoreAsync(scene, suppressAmdSmuReapply);
+
+    Task<bool> IAppProfileHost.TryApplyAmdSmuPresetAsync(string presetKey, string trigger)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return Task.FromResult(false);
+
+        if ((_previewMode && ApplyAmdSmuOverrideForTest == null) || !AmdRyzenSmuManager.TryGetPreset(presetKey, out var smu))
+            return Task.FromResult(false);
+
+        if (ApplyAmdSmuOverrideForTest == null &&
+            (!IsAmdCpu || PawnIo.IsAntiCheatPaused || !PawnIo.IsInstalled || !PawnIo.AnswersRyzenSmu))
+        {
+            return Task.FromResult(false);
+        }
+
+        var profile = CurrentProfile;
+        var onBattery = !IsAcPower;
+        var delayMs = ComputeRemainingEcSettleMs();
+
+        ScheduleDeferredAmdSmu(trigger, delayMs, async token =>
+        {
+            if (ApplyAmdSmuOverrideForTest != null)
+            {
+                await ApplyAmdSmuOverrideForTest(profile, onBattery, smu, trigger, token).ConfigureAwait(false);
+                return;
+            }
+
+            if (token.IsCancellationRequested)
+                return;
+
+            var savedCo = AmdRyzenSmuManager.LoadCoOffset();
+            if (savedCo < 0 && PawnIo.HasAmdCpu && !PawnIo.IsAntiCheatPaused && PawnIo.IsInstalled)
+                await AmdRyzenSmuManager.ApplyCurveOptimizerAsync(savedCo, trigger, token).ConfigureAwait(false);
+
+            if (token.IsCancellationRequested)
+                return;
+
+            await AmdRyzenSmuManager.ApplyAsync(profile, onBattery, smu, trigger, token).ConfigureAwait(false);
+        });
+
+        return Task.FromResult(true);
     }
 
-    async Task IAppProfileHost.RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile profile)
+    Task IAppProfileHost.ScheduleAmdSmuReapplyAsync(string trigger)
     {
-        if (!_previewMode && IsAmdCpu && SettingsManager.Get("ManageAmdSmu", 0) != 1)
-            await AmdRyzenSmuManager.ApplyAsync(profile, !IsAcPower, AmdRyzenSmuManager.GetDefaultLimits(profile, !IsAcPower), "app:restore").ConfigureAwait(false);
+        if (!IsDisposed && !_stopToken.IsCancellationRequested && ShouldScheduleAmdSmu())
+        {
+            ScheduleDeferredAmdSmuReapply(CurrentProfile, !IsAcPower, trigger, delayMs: ComputeRemainingEcSettleMs());
+        }
+        return Task.CompletedTask;
+    }
+
+    Task IAppProfileHost.RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile profile)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return Task.CompletedTask;
+
+        if ((_previewMode && ApplyAmdSmuOverrideForTest == null) || !IsAmdCpu)
+            return Task.CompletedTask;
+
+        if (ApplyAmdSmuOverrideForTest == null && SettingsManager.Get("ManageAmdSmu", 0) == 1)
+            return Task.CompletedTask;
+
+        var onBattery = !IsAcPower;
+        var defaults = AmdRyzenSmuManager.GetDefaultLimits(profile, onBattery);
+        var delayMs = ComputeRemainingEcSettleMs();
+
+        ScheduleDeferredAmdSmu("app:restore", delayMs, async token =>
+        {
+            if (ApplyAmdSmuOverrideForTest != null)
+            {
+                await ApplyAmdSmuOverrideForTest(profile, onBattery, defaults, "app:restore", token).ConfigureAwait(false);
+                return;
+            }
+
+            if (token.IsCancellationRequested)
+                return;
+
+            var savedCo = AmdRyzenSmuManager.LoadCoOffset();
+            if (savedCo < 0 && PawnIo.HasAmdCpu && !PawnIo.IsAntiCheatPaused && PawnIo.IsInstalled)
+                await AmdRyzenSmuManager.ApplyCurveOptimizerAsync(savedCo, "app:restore", token).ConfigureAwait(false);
+
+            if (token.IsCancellationRequested)
+                return;
+
+            await AmdRyzenSmuManager.ApplyAsync(profile, onBattery, defaults, "app:restore", token).ConfigureAwait(false);
+        });
+
+        return Task.CompletedTask;
     }
 
     void IAppProfileHost.NotifyStateChanged() => StateChanged?.Invoke();
@@ -2134,13 +2436,24 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             IsAcPower = online;
 
             await _powerGate.WaitAsync(token).ConfigureAwait(false);
+            PowerProfile appliedProfile = CurrentProfile;
+            bool onBattery = !online;
+            bool resumeApplied = false;
+            bool canceled = false;
             try
             {
+                if (IsDisposed || token.IsCancellationRequested) return;
+
                 ConsumeResumeResetLocked();
                 var clamped = AcerWmiManager.ClampModeForSource(CurrentProfile, online);
                 CurrentProfile = clamped;
+                appliedProfile = clamped;
+                onBattery = !online;
 
+                SuppressSmuPollingBeforeEcSwitch();
                 await SetPowerModeHardwareAsync(clamped).ConfigureAwait(false);
+                Interlocked.Exchange(ref _lastEcModeSwitchTickMs, PawnIo.CurrentMonotonicMs());
+                resumeApplied = true;
 
                 if (BatteryLimit80Enabled)
                     await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
@@ -2148,9 +2461,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 await ApplyEffectiveFanModeLockedAsync(clamped, trigger: "resume", settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
 
                 await CpuPowerManager.ApplyProfileLimitsAsync(clamped, online).ConfigureAwait(false);
-                if (IsAmdCpu)
-                    await AmdRyzenSmuManager.ReapplyIfManagedAsync(clamped, !online, "resume").ConfigureAwait(false);
-                else if (IsIntelCpu)
+                if (IsIntelCpu)
                     CpuPowerCap.Reassert(clamped, CpuPowerCap.TuningProfile(), modeChanged: true);
 
                 if (HasNvidiaGpu)
@@ -2172,9 +2483,22 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 DisplayManager.Apply(online);
                 CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
             }
+            catch (OperationCanceledException)
+            {
+                canceled = true;
+                throw;
+            }
             finally
             {
-                _powerGate.Release();
+                try
+                {
+                    if (resumeApplied && !canceled && !IsDisposed && !token.IsCancellationRequested && ShouldScheduleAmdSmu())
+                        ScheduleDeferredAmdSmuReapply(appliedProfile, onBattery, "resume", delayMs: PowerModeSmuSettleMsForTest);
+                }
+                finally
+                {
+                    _powerGate.Release();
+                }
             }
 
             StateChanged?.Invoke();
@@ -2334,7 +2658,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         // 1. Stop poll timer
         _telemetryPoller.Dispose();
 
-        // 2. Cancel & dispose lighting reapply CTS and cancel main _cts BEFORE restoring Auto fans
+        // 2. Cancel & dispose lighting/SMU reapply CTS and cancel main _cts BEFORE restoring Auto fans
         CancellationTokenSource? lightingCts;
         lock (_lightingReapplyGate)
         {
@@ -2346,6 +2670,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             try { lightingCts.Cancel(); } catch { }
             lightingCts.Dispose();
         }
+
+        CancelPendingDeferredAmdSmu();
 
         try { _cts.Cancel(); } catch { }
 

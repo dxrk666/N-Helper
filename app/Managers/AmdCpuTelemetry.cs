@@ -207,9 +207,15 @@ public static class AmdCpuTelemetry
         return new AmdExtendedTelemetry(vcore, stapm, slow, fast, igpu);
     }
 
+    internal static bool SmnMissLoggedForTest
+    {
+        get { lock (Gate) return _smnMissLogged; }
+    }
+
     /// <summary>
     /// Lightweight CPU die temperature read for background fan control (SMN Tctl only, zero PDH
-    /// or RAPL/APERF overhead), falling back to Acer EC WMI when PawnIO is unavailable.
+    /// or RAPL/APERF overhead), falling back to Acer EC WMI when PawnIO is unavailable or SMU
+    /// polling is suppressed during an EC power-mode transition / active SMU apply.
     /// </summary>
     public static double ReadTemperatureOnly(int ecFallbackTempC)
     {
@@ -218,12 +224,26 @@ public static class AmdCpuTelemetry
 
         lock (Gate)
         {
-            var rawTemp = PawnIo.ReadAmdSmn(SmnThmTconCurTmp);
-            if (rawTemp is { } r && DecodeAmdTctl(r) is { } tctl)
-                return tctl;
-
-            return ecFallbackTempC;
+            return ReadTemperatureOnlyCore(
+                ecFallbackTempC,
+                PawnIo.IsSmuPollingSuppressed,
+                PawnIo.ReadAmdSmn);
         }
+    }
+
+    internal static double ReadTemperatureOnlyCore(
+        int ecFallbackTempC,
+        bool smuPollingSuppressed,
+        Func<uint, uint?> readSmn)
+    {
+        if (smuPollingSuppressed)
+            return ecFallbackTempC;
+
+        var rawTemp = readSmn(SmnThmTconCurTmp);
+        if (rawTemp is { } r && DecodeAmdTctl(r) is { } tctl)
+            return tctl;
+
+        return ecFallbackTempC;
     }
 
     public static CpuTelemetrySample ReadSample(int ecFallbackTempC)
@@ -235,40 +255,88 @@ public static class AmdCpuTelemetry
                 return new CpuTelemetrySample(ecFallbackTempC, null, ReadWindowsClockMhzLocked(), CpuTelemetrySource.EcWmi);
             }
 
-            double? tctl = null;
-            var rawTemp = PawnIo.ReadAmdSmn(SmnThmTconCurTmp);
-            if (rawTemp is { } r)
-                tctl = DecodeAmdTctl(r);
-
-            if (tctl is null)
-            {
-                if (!_smnMissLogged)
-                {
-                    _smnMissLogged = true;
-                    Logger.Warn($"AMD Telemetry: SMN Tctl read returned {(rawTemp is { } v ? $"0x{v:X8}" : "null")}; falling back to EC WMI.");
-                }
-                return new CpuTelemetrySample(ecFallbackTempC, null, ReadWindowsClockMhzLocked(), CpuTelemetrySource.EcWmi);
-            }
-
-            var watts = ReadRaplWattsLocked();
-            var msrClock = ReadMsrEffectiveClockLocked();
-            var finalClock = msrClock ?? ReadWindowsClockMhzLocked();
-
-            _pawnIoSampleCount++;
-            if (!_firstSampleLogged && (watts.HasValue || _pawnIoSampleCount >= 3))
-            {
-                _firstSampleLogged = true;
-                Logger.Info($"AMD Telemetry: PawnIO live (Tctl={tctl.Value:0.0} C, " +
-                            $"RAPL={(watts.HasValue ? $"{watts.Value:0.0} W" : "n/a")}, " +
-                            $"Clock={(finalClock.HasValue ? $"{finalClock.Value} MHz" : "n/a")}).");
-            }
-
-            return new CpuTelemetrySample(
-                tctl.Value,
-                watts,
-                finalClock,
-                CpuTelemetrySource.PawnIoSmu);
+            return ReadSampleCoreLocked(
+                ecFallbackTempC,
+                PawnIo.IsSmuPollingSuppressed,
+                PawnIo.ReadAmdSmn,
+                ReadRaplWattsLocked,
+                ReadMsrEffectiveClockLocked,
+                ReadWindowsClockMhzLocked);
         }
+    }
+
+    internal static CpuTelemetrySample ReadSampleCore(
+        int ecFallbackTempC,
+        bool smuPollingSuppressed,
+        Func<uint, uint?> readSmn,
+        Func<double?> readRaplWatts,
+        Func<int?> readMsrClock,
+        Func<int?> readWindowsClock)
+    {
+        lock (Gate)
+        {
+            return ReadSampleCoreLocked(
+                ecFallbackTempC,
+                smuPollingSuppressed,
+                readSmn,
+                readRaplWatts,
+                readMsrClock,
+                readWindowsClock);
+        }
+    }
+
+    private static CpuTelemetrySample ReadSampleCoreLocked(
+        int ecFallbackTempC,
+        bool smuPollingSuppressed,
+        Func<uint, uint?> readSmn,
+        Func<double?> readRaplWatts,
+        Func<int?> readMsrClock,
+        Func<int?> readWindowsClock)
+    {
+        if (smuPollingSuppressed)
+        {
+            var suppressedWatts = readRaplWatts();
+            var suppressedClock = readMsrClock() ?? readWindowsClock();
+            return new CpuTelemetrySample(
+                ecFallbackTempC,
+                suppressedWatts,
+                suppressedClock,
+                CpuTelemetrySource.EcWmi);
+        }
+
+        double? tctl = null;
+        var rawTemp = readSmn(SmnThmTconCurTmp);
+        if (rawTemp is { } r)
+            tctl = DecodeAmdTctl(r);
+
+        if (tctl is null)
+        {
+            if (!_smnMissLogged)
+            {
+                _smnMissLogged = true;
+                Logger.Warn($"AMD Telemetry: SMN Tctl read returned {(rawTemp is { } v ? $"0x{v:X8}" : "null")}; falling back to EC WMI.");
+            }
+            return new CpuTelemetrySample(ecFallbackTempC, null, readWindowsClock(), CpuTelemetrySource.EcWmi);
+        }
+
+        var watts = readRaplWatts();
+        var msrClock = readMsrClock();
+        var finalClock = msrClock ?? readWindowsClock();
+
+        _pawnIoSampleCount++;
+        if (!_firstSampleLogged && (watts.HasValue || _pawnIoSampleCount >= 3))
+        {
+            _firstSampleLogged = true;
+            Logger.Info($"AMD Telemetry: PawnIO live (Tctl={tctl.Value:0.0} C, " +
+                        $"RAPL={(watts.HasValue ? $"{watts.Value:0.0} W" : "n/a")}, " +
+                        $"Clock={(finalClock.HasValue ? $"{finalClock.Value} MHz" : "n/a")}).");
+        }
+
+        return new CpuTelemetrySample(
+            tctl.Value,
+            watts,
+            finalClock,
+            CpuTelemetrySource.PawnIoSmu);
     }
 
     private static double? ReadRaplWattsLocked()

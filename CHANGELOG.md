@@ -2,6 +2,21 @@
 
 All notable changes to **N-Helper** are documented in this file.
 
+## [1.3.2] - 2026-12-20
+
+- **AMD SMU & ACPI Race Fix (`DRIVER_POWER_STATE_FAILURE 0x9F`):**
+  - Eliminated the hardware race condition between Acer EC WMI power-profile switches (`EC0._Q20` → `\_SB.A018`) and direct `PawnIO` (`RyzenSMU`) MP1 mailbox writes on AMD Ryzen laptops: complete WMI/EC mode, CoolBoost, and fan transitions before AMD SMU writes across `SetPowerModeCoreAsync`, `ApplyStartupHardwareAsync`, and `HandleResumeAsync`, and schedule deferred AMD SMU reapply with an 800 ms settle window on monotonic clocks (`Environment.TickCount64`), debounced generation/CTS tracking, atomic scheduling inside `_powerGate` (with in-gate `onBattery` snapshot), and end-to-end `CancellationToken` propagation through `AmdRyzenSmuManager` (including cancellable `WaitHandle.WaitOne` busy-retry waits).
+  - Deduplicated back-to-back AMD SMU writes on per-app profile activation (`ApplySceneAsync` + `TryApplyAmdSmuPresetAsync` in `AppProfileCoordinator`) into a single deferred apply with automatic fallback to `ScheduleAmdSmuReapplyAsync` on invalid/unavailable presets.
+  - Added a monotonic 1500 ms SMU polling silence window (`PawnIo.SuppressSmuPollingFor` / `BeginSmuPollingSuppressionScope`) engaged before EC mode switches and held until deferred SMU apply finishes, pausing `ReadRyzenPmTable` (`TelemetryPoller` extended telemetry) and `PawnIo.ReadAmdSmn` (PCI `0xB8`/`0xBC` Tctl reads in `AmdCpuTelemetry`, falling back to EC temp while preserving RAPL/APERF MSR reads).
+  - Hardened `AmdRyzenSmuManager` MP1 mailbox handling (preserving `v1.3.1` Ryzen 4000/5000 `0x03B10564` compatibility): check `mp1AddrRsp == 0` before any write, release `Global\Access_PCI` cleanly during cancellable 300 ms soft retries (up to 2 retries, with distinct PCI-mutex vs mailbox-busy warnings), immediately abort remaining commands in the series on timeout or `IoError`, and restrict `PsmuCmdSetStapmFallback (0x31)` strictly to explicit non-zero SMU rejections on families where `MP1 0x14` is not yet confirmed (never on `rsp == 0`).
+- **CrashGuard Hardening:**
+  - Closed `CrashGuard` blind spots for `TuningDomains.AmdSmu`: kept `AmdSmu` armed under `Kernel-Power` EventID 41 verification across both manual tray exits (`MarkCleanOnManualTrayExit`) and Windows shutdowns (`TrayApplicationContext.OnSessionEnded` now invokes `CrashGuard.MarkSessionEnded()` before `_engine.Dispose()`, preserving fresh EventID 41 baselines while avoiding false positives on normal shutdowns).
+  - Routed `FansPowerForm`'s `ManageAmdSmu` checkbox through `AmdRyzenSmuManager.IsManaged` so disabling AMD SMU management immediately clears `CrashGuard_Dirty_AmdSmu`.
+- **Global Hotkeys & Localization (Issue #3):**
+  - Fixed global shortcut reset in `ExtraForm` ([#3](https://github.com/dxrk666/N-Helper/issues/3)): separated **Clear** (`Очистить`) and **Reset** (`Сбросить` → restores shipped defaults via `HotkeyDefaults.ResetToDefault`), added `Backspace`/`Delete` clearing and `Esc` cancel in capture mode with a localized hint, persisted `""` on clear so `EnsureSeeded()` never resurrects deleted shortcuts, automatically cleared conflicting duplicate bindings across rows on assign and reset, and localized unbound shortcut display (`None` / `Нет`) with 1:1 EN/RU parity in `Strings.en.xml` and `Strings.ru.xml`.
+- **Tests:**
+  - Added `V132FixesTests` (23 tests, 727 total) covering deferred WMI→SMU ordering inside `_powerGate`, rapid-switch debounce, `CancellationToken` abort during 300 ms retry and between CO/Apply, monotonic `TickCount64` suppression of `ReadRyzenPmTable` & `ReadAmdSmn`, `mp1AddrRsp == 0` / `IoError` / `PSMU 0x31` / Cezanne `0x03B10564` guards, `CrashGuard` manual-exit/`SessionEnded`/`FansPowerForm` flows, and Issue #3 hotkey reset/duplicate-clearing/localization.
+
 ## [1.3.1] - 2026-12-19
 
 - **Added / UI:**

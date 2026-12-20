@@ -65,6 +65,9 @@ internal sealed class TelemetryPoller : IDisposable
 
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
+    internal Func<AmdExtendedTelemetry>? ReadAmdExtendedTelemetryOverrideForTest { get; set; }
+    internal bool SkipExternalProbesForTest { get; set; }
+
     public TelemetryPoller(ITelemetryHost host, CancellationToken stopToken)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
@@ -115,22 +118,27 @@ internal sealed class TelemetryPoller : IDisposable
         bool charging = (power.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
         _host.UpdateAcPower(acNow);
 
-        var ec = AcerWmiManager.GetSystemTelemetry();
+        (int CpuTemp, int CpuRpm, int GpuTemp, int GpuRpm) ec = SkipExternalProbesForTest
+            ? default
+            : AcerWmiManager.GetSystemTelemetry();
 
         int cpuTempOut = ec.CpuTemp;
         double? cpuWatts = null;
         int? cpuClockMhz = null;
 
-        if (_host.IsAmdCpu)
+        if (!SkipExternalProbesForTest)
         {
-            var cpu = AmdCpuTelemetry.ReadSample(ec.CpuTemp);
-            if (cpu.TempC > 0) cpuTempOut = (int)Math.Round(cpu.TempC);
-            cpuWatts = cpu.PowerWatts;
-            cpuClockMhz = cpu.ClockMhz;
-        }
-        else if (CpuClock.TryRead(out var mhz) && mhz > 100)
-        {
-            cpuClockMhz = (int)Math.Round(mhz);
+            if (_host.IsAmdCpu)
+            {
+                var cpu = AmdCpuTelemetry.ReadSample(ec.CpuTemp);
+                if (cpu.TempC > 0) cpuTempOut = (int)Math.Round(cpu.TempC);
+                cpuWatts = cpu.PowerWatts;
+                cpuClockMhz = cpu.ClockMhz;
+            }
+            else if (CpuClock.TryRead(out var mhz) && mhz > 100)
+            {
+                cpuClockMhz = (int)Math.Round(mhz);
+            }
         }
 
         var gpuManager = _host.GpuManager;
@@ -140,7 +148,7 @@ internal sealed class TelemetryPoller : IDisposable
         int? gpuClk = null;
         int gpuTemp = ec.GpuTemp;
 
-        if (_host.HasNvidiaGpu && !gpuSleeping && gpuManager != null)
+        if (!SkipExternalProbesForTest && _host.HasNvidiaGpu && !gpuSleeping && gpuManager != null)
         {
             var nvml = await gpuManager.GetNvmlTelemetryAsync(_stopToken).ConfigureAwait(false);
             if (!nvml.HasData && gpuManager.IsGpuSleeping)
@@ -157,7 +165,7 @@ internal sealed class TelemetryPoller : IDisposable
         }
 
         int? igpuLoad = null;
-        if (_host.IsAmdCpu && gpuSleeping)
+        if (!SkipExternalProbesForTest && _host.IsAmdCpu && gpuSleeping)
         {
             var igpu = AmdIgpuTelemetry.ReadSample();
             igpuLoad = igpu?.LoadPercent;
@@ -178,22 +186,33 @@ internal sealed class TelemetryPoller : IDisposable
         {
             if (_host.IsAmdCpu)
             {
-                try
+                if (!PawnIo.IsSmuPollingSuppressed)
                 {
-                    var ext = AmdCpuTelemetry.ReadExtendedTelemetry();
-                    vcoreV = ext.CoreVoltageV;
-                    pmStapmW = ext.StapmLimitW;
-                    pmSlowW = ext.SlowLimitW;
-                    pmFastW = ext.FastLimitW;
-                    if (ext.Igpu is { } ig)
+                    try
                     {
-                        igpuLoad ??= ig.LoadPercent;
-                        igpuVramMb = ig.VramUsedMb;
+                        var ext = ReadAmdExtendedTelemetryOverrideForTest != null
+                            ? ReadAmdExtendedTelemetryOverrideForTest()
+                            : AmdCpuTelemetry.ReadExtendedTelemetry();
+                        vcoreV = ext.CoreVoltageV;
+                        if (!PawnIo.IsSmuPollingSuppressed ||
+                            ext.StapmLimitW.HasValue ||
+                            ext.SlowLimitW.HasValue ||
+                            ext.FastLimitW.HasValue)
+                        {
+                            pmStapmW = ext.StapmLimitW;
+                            pmSlowW = ext.SlowLimitW;
+                            pmFastW = ext.FastLimitW;
+                        }
+                        if (ext.Igpu is { } ig)
+                        {
+                            igpuLoad ??= ig.LoadPercent;
+                            igpuVramMb = ig.VramUsedMb;
+                        }
                     }
+                    catch { }
                 }
-                catch { }
             }
-            else if (_host.IsIntelCpu)
+            else if (_host.IsIntelCpu && !SkipExternalProbesForTest)
             {
                 try
                 {
@@ -208,14 +227,14 @@ internal sealed class TelemetryPoller : IDisposable
             }
         }
 
-        if (_host.IsIntelCpu && tick % 10 == 0)
+        if (!SkipExternalProbesForTest && _host.IsIntelCpu && tick % 10 == 0)
         {
             try { CpuPowerCap.Reassert(_host.CurrentProfile, CpuPowerCap.TuningProfile(), modeChanged: false); }
             catch { }
         }
 
         double? batRateW = prev.BatteryRateW;
-        if (tick % 3 == 1)
+        if (!SkipExternalProbesForTest && tick % 3 == 1)
         {
             try
             {
@@ -228,7 +247,7 @@ internal sealed class TelemetryPoller : IDisposable
 
         bool calRunning = prev.CalibrationRunning;
         string? calText = prev.CalibrationStatusText;
-        if (tick % 4 == 1)
+        if (!SkipExternalProbesForTest && tick % 4 == 1)
         {
             try
             {
@@ -244,7 +263,9 @@ internal sealed class TelemetryPoller : IDisposable
             catch { }
         }
 
-        var pawnState = PawnIoServiceController.GetState();
+        var pawnState = SkipExternalProbesForTest
+            ? prev.PawnState
+            : PawnIoServiceController.GetState();
 
         var snapshot = new NTelemetrySnapshot(
             CpuTempC: cpuTempOut,

@@ -34,10 +34,10 @@ internal interface IAppProfileHost
     RefreshMode CurrentRefreshMode { get; }
     int CurrentRefreshHz { get; }
 
-    Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger);
-    Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger);
+    Task SetPowerModeAsync(PowerProfile requested, bool showOsd, string trigger, bool suppressAmdSmuReapply = false);
+    Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger, bool suppressAmdSmuReapply = false);
     Task SetFanModeAsync(AppFanMode mode);
-    Task ApplySceneAsync(Scene scene);
+    Task ApplySceneAsync(Scene scene, bool suppressAmdSmuReapply = false);
     Task SetDtsPresetAsync(string presetKey);
     void SetLcdOverdrive(bool enable);
     void SetWinKeyLock(bool locked, bool showOsd);
@@ -45,6 +45,7 @@ internal interface IAppProfileHost
     void ApplyTemporaryRefreshRate(int hz);
     void RestoreRefreshRate(RefreshMode mode, int hz);
     Task<bool> TryApplyAmdSmuPresetAsync(string presetKey, string trigger);
+    Task ScheduleAmdSmuReapplyAsync(string trigger);
     Task RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile profile);
     void NotifyStateChanged();
 }
@@ -223,7 +224,7 @@ internal sealed class AppProfileCoordinator : IDisposable
     {
         await _host.SetPowerAndFanModeAsync(snap.Profile, snap.FanMode, showOsd: true, trigger: "app:restore").ConfigureAwait(false);
 
-        if (restoreSmu && !_host.IsPreviewMode && _host.IsAmdCpu)
+        if (restoreSmu && _host.IsAmdCpu)
             await _host.RestoreDefaultAmdSmuIfUnmanagedAsync(snap.Profile).ConfigureAwait(false);
 
         if (restoreRefresh)
@@ -346,15 +347,21 @@ internal sealed class AppProfileCoordinator : IDisposable
             _persistActiveRule(matched.DisplayName);
             Logger.Info($"AppProfiles: activating rule '{matched.DisplayName}' ({matched.Executable}).");
 
+            var hasSmuPreset = !string.IsNullOrWhiteSpace(matched.AmdSmuPreset);
+
             if (!string.IsNullOrWhiteSpace(matched.SceneId))
             {
                 var scene = _findScene(matched.SceneId);
                 if (scene != null)
-                    await _host.ApplySceneAsync(scene).ConfigureAwait(false);
+                    await _host.ApplySceneAsync(scene, suppressAmdSmuReapply: hasSmuPreset).ConfigureAwait(false);
             }
             else
             {
-                await _host.SetPowerModeAsync(matched.Profile, showOsd: true, trigger: $"app:{matched.MatchName}").ConfigureAwait(false);
+                await _host.SetPowerModeAsync(
+                    matched.Profile,
+                    showOsd: true,
+                    trigger: $"app:{matched.MatchName}",
+                    suppressAmdSmuReapply: hasSmuPreset).ConfigureAwait(false);
             }
 
             if (matched.RefreshHz > 0)
@@ -366,10 +373,12 @@ internal sealed class AppProfileCoordinator : IDisposable
                 _host.SetLcdOverdrive(matched.LcdOverdrive.Value);
             if (matched.WinKeyLock)
                 _host.SetWinKeyLock(true, showOsd: false);
-            if (!string.IsNullOrWhiteSpace(matched.AmdSmuPreset))
+            if (hasSmuPreset)
             {
-                if (await _host.TryApplyAmdSmuPresetAsync(matched.AmdSmuPreset, $"app:{matched.MatchName}").ConfigureAwait(false))
+                if (await _host.TryApplyAmdSmuPresetAsync(matched.AmdSmuPreset!, $"app:{matched.MatchName}").ConfigureAwait(false))
                     _appRuleAppliedSmu = true;
+                else
+                    await _host.ScheduleAmdSmuReapplyAsync($"app:{matched.MatchName}").ConfigureAwait(false);
             }
 
             _host.NotifyStateChanged();

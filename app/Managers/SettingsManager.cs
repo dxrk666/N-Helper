@@ -11,11 +11,60 @@ namespace NHelper.Managers;
 public static class SettingsManager
 {
     private const string RegPath = AppIdentity.RegPath;
+    private static readonly object TestStoreGate = new();
+    private static Dictionary<string, object>? _testStore;
+
+    internal static IDisposable UseInMemoryStoreForTest()
+    {
+        Dictionary<string, object>? previous;
+        var store = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        lock (TestStoreGate)
+        {
+            previous = _testStore;
+            _testStore = store;
+        }
+
+        return new TestStoreScope(store, previous);
+    }
+
+    private sealed class TestStoreScope : IDisposable
+    {
+        private readonly Dictionary<string, object> _store;
+        private readonly Dictionary<string, object>? _previous;
+        private bool _disposed;
+
+        public TestStoreScope(Dictionary<string, object> store, Dictionary<string, object>? previous)
+        {
+            _store = store;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            lock (TestStoreGate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (ReferenceEquals(_testStore, _store))
+                    _testStore = _previous;
+            }
+        }
+    }
 
     public static bool TrySave(string key, object value)
     {
         try
         {
+            lock (TestStoreGate)
+            {
+                if (_testStore != null)
+                {
+                    if (value is null) throw new ArgumentNullException(nameof(value));
+                    _testStore[key] = value;
+                    return true;
+                }
+            }
+
             using RegistryKey regKey = Registry.CurrentUser.CreateSubKey(RegPath);
             regKey.SetValue(key, value);
             return true;
@@ -32,6 +81,20 @@ public static class SettingsManager
     {
         try
         {
+            bool useTestStore = false;
+            object? testVal = null;
+            lock (TestStoreGate)
+            {
+                if (_testStore != null)
+                {
+                    useTestStore = true;
+                    _testStore.TryGetValue(key, out testVal);
+                }
+            }
+
+            if (useTestStore)
+                return ConvertFromRegistryValue(testVal, defaultValue);
+
             using RegistryKey? regKey = Registry.CurrentUser.OpenSubKey(RegPath);
             object? val = regKey?.GetValue(key);
             return ConvertFromRegistryValue(val, defaultValue);
@@ -50,6 +113,12 @@ public static class SettingsManager
     {
         try
         {
+            lock (TestStoreGate)
+            {
+                if (_testStore != null)
+                    return _testStore.Keys.ToArray();
+            }
+
             using RegistryKey? regKey = Registry.CurrentUser.OpenSubKey(RegPath);
             return regKey?.GetValueNames() ?? Array.Empty<string>();
         }
@@ -69,6 +138,18 @@ public static class SettingsManager
         var values = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         try
         {
+            lock (TestStoreGate)
+            {
+                if (_testStore != null)
+                {
+                    foreach (var kv in _testStore.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+                    {
+                        if (kv.Value != null) values[kv.Key] = kv.Value;
+                    }
+                    return values;
+                }
+            }
+
             using RegistryKey? regKey = Registry.CurrentUser.OpenSubKey(RegPath);
             if (regKey == null) return values;
 
@@ -90,6 +171,15 @@ public static class SettingsManager
     {
         try
         {
+            lock (TestStoreGate)
+            {
+                if (_testStore != null)
+                {
+                    _testStore.Remove(key);
+                    return;
+                }
+            }
+
             using RegistryKey? regKey = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
             regKey?.DeleteValue(key, throwOnMissingValue: false);
         }

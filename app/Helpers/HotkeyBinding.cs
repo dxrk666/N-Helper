@@ -31,9 +31,12 @@ public static class HotkeyBinding
                virtualKey > 0;
     }
 
-    public static string Format(string? value)
+    public static string Format(string? value) => Format(value, "None");
+
+    public static string Format(string? value, string? noneLabel)
     {
-        if (!TryParse(value, out var modifiers, out var virtualKey)) return "None";
+        var fallback = string.IsNullOrWhiteSpace(noneLabel) ? "None" : noneLabel;
+        if (!TryParse(value, out var modifiers, out var virtualKey)) return fallback;
 
         var label = string.Empty;
         if ((modifiers & ModControl) != 0) label += "Ctrl + ";
@@ -42,7 +45,7 @@ public static class HotkeyBinding
         if ((modifiers & ModWin) != 0) label += "Win + ";
 
         var keyName = FormatVirtualKey(virtualKey);
-        return string.IsNullOrEmpty(keyName) ? "None" : label + keyName;
+        return string.IsNullOrEmpty(keyName) ? fallback : label + keyName;
     }
 
     public static string FormatVirtualKey(uint virtualKey)

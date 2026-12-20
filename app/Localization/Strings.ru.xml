@@ -620,7 +620,10 @@
     <sys:String x:Key="NH_NitroKeyOff">Не перехватывать</sys:String>
     <sys:String x:Key="NH_HotkeysHeader">Глобальные горячие клавиши</sys:String>
     <sys:String x:Key="NH_HotkeyPressPrompt">Нажмите комбинацию...</sys:String>
-    <sys:String x:Key="NH_HotkeyClear">Сбросить</sys:String>
+    <sys:String x:Key="NH_HotkeyClear">Очистить</sys:String>
+    <sys:String x:Key="NH_HotkeyReset">Сбросить</sys:String>
+    <sys:String x:Key="NH_HotkeyNone">Нет</sys:String>
+    <sys:String x:Key="NH_HotkeyHint">Нажмите для записи · Backspace/Delete — удалить · Esc — отмена</sys:String>
     <sys:String x:Key="NH_OverlayEnable">Полноэкранный оверлей телеметрии</sys:String>
     <sys:String x:Key="NH_OverlayCorner">Угол экрана</sys:String>
     <sys:String x:Key="NH_OverlayOpacity">Прозрачность фона</sys:String>

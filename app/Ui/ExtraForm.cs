@@ -80,8 +80,9 @@ public sealed class ExtraForm : NForm
     private Label _lblNitroKey = null!;
     private NComboBox _cmbNitroKey = null!;
     private NSectionHeader _hdrHotkeys = null!;
-    private readonly (string RegKey, Label Label, NTileButton CaptureBtn, NTileButton ClearBtn)[] _hotkeyRows =
-        new (string, Label, NTileButton, NTileButton)[6];
+    private readonly (string RegKey, Label Label, NTileButton CaptureBtn, NTileButton ClearBtn, NTileButton ResetBtn)[] _hotkeyRows =
+        new (string, Label, NTileButton, NTileButton, NTileButton)[6];
+    private Label _lblHotkeyHint = null!;
     private int _capturingRow = -1;
 
     // Tab 2: Overlay & OSD
@@ -214,9 +215,18 @@ public sealed class ExtraForm : NForm
             e.SuppressKeyPress = true;
             e.Handled = true;
 
-            if (e.KeyCode == Keys.Escape)
+            if (e.KeyCode == Keys.Escape && e.Modifiers == Keys.None)
             {
                 _capturingRow = -1;
+                RefreshHotkeyLabels();
+                return;
+            }
+
+            if ((e.KeyCode == Keys.Back || e.KeyCode == Keys.Delete) && e.Modifiers == Keys.None)
+            {
+                HotkeyDefaults.ClearBinding(_hotkeyRows[_capturingRow].RegKey);
+                _capturingRow = -1;
+                AppEvents.RaiseHotkeysChanged();
                 RefreshHotkeyLabels();
                 return;
             }
@@ -227,6 +237,7 @@ public sealed class ExtraForm : NForm
             uint vk = (uint)e.KeyCode;
             var encoded = HotkeyBinding.Create(mods, vk);
             SettingsManager.Save(_hotkeyRows[_capturingRow].RegKey, encoded);
+            ClearDuplicateHotkeys(_hotkeyRows[_capturingRow].RegKey, encoded);
             _capturingRow = -1;
             AppEvents.RaiseHotkeysChanged();
             RefreshHotkeyLabels();
@@ -272,7 +283,11 @@ public sealed class ExtraForm : NForm
         index = Math.Clamp(index, 0, _pages.Length - 1);
         if (_activeTabIndex == index) return;
         _activeTabIndex = index;
-        _capturingRow = -1;
+        if (_capturingRow >= 0)
+        {
+            _capturingRow = -1;
+            RefreshHotkeyLabels();
+        }
         SuspendLayout();
         try
         {
@@ -509,14 +524,23 @@ public sealed class ExtraForm : NForm
         p.Controls.Add(_hdrHotkeys);
         y += S(32);
 
+        int labelW = S(204);
+        int capX = S(210);
+        int btnGap = S(6);
+        int clearW = S(84);
+        int resetW = S(84);
+        int resetX = w - resetW;
+        int clearX = resetX - btnGap - clearW;
+        int capW = clearX - btnGap - capX;
+
         for (int i = 0; i < HotkeyKeys.Length; i++)
         {
             int rowIdx = i;
-            var lbl = MakeLabel(0, y + S(6), S(250), S(20));
+            var lbl = MakeLabel(0, y + S(6), labelW, S(20));
             var btnCap = new NTileButton
             {
-                Location = new Point(S(256), y),
-                Size = new Size(w - S(348), S(32)),
+                Location = new Point(capX, y),
+                Size = new Size(capW, S(32)),
                 TileLayout = NTileLayout.TextOnly,
                 CornerRadius = 6,
                 ActiveColor = Color.Empty
@@ -530,25 +554,47 @@ public sealed class ExtraForm : NForm
 
             var btnClr = new NTileButton
             {
-                Location = new Point(w - S(84), y),
-                Size = new Size(S(84), S(32)),
+                Location = new Point(clearX, y),
+                Size = new Size(clearW, S(32)),
                 TileLayout = NTileLayout.TextOnly,
                 Secondary = true,
                 CornerRadius = 6
             };
             btnClr.Click += (_, _) =>
             {
-                SettingsManager.Delete(HotkeyKeys[rowIdx]);
+                _capturingRow = -1;
+                HotkeyDefaults.ClearBinding(HotkeyKeys[rowIdx]);
                 AppEvents.RaiseHotkeysChanged();
                 RefreshHotkeyLabels();
             };
 
-            _hotkeyRows[i] = (HotkeyKeys[i], lbl, btnCap, btnClr);
+            var btnReset = new NTileButton
+            {
+                Location = new Point(resetX, y),
+                Size = new Size(resetW, S(32)),
+                TileLayout = NTileLayout.TextOnly,
+                Secondary = true,
+                CornerRadius = 6
+            };
+            btnReset.Click += (_, _) =>
+            {
+                _capturingRow = -1;
+                var restored = HotkeyDefaults.ResetToDefault(HotkeyKeys[rowIdx]);
+                ClearDuplicateHotkeys(HotkeyKeys[rowIdx], restored);
+                AppEvents.RaiseHotkeysChanged();
+                RefreshHotkeyLabels();
+            };
+
+            _hotkeyRows[i] = (HotkeyKeys[i], lbl, btnCap, btnClr, btnReset);
             p.Controls.Add(lbl);
             p.Controls.Add(btnCap);
             p.Controls.Add(btnClr);
+            p.Controls.Add(btnReset);
             y += S(42);
         }
+
+        _lblHotkeyHint = MakeLabel(0, y + S(4), w, S(36));
+        p.Controls.Add(_lblHotkeyHint);
     }
 
     private void BuildTabOverlay(int w)
@@ -1283,7 +1329,9 @@ public sealed class ExtraForm : NForm
             {
                 _hotkeyRows[i].Label.Text = hkNames[i];
                 _hotkeyRows[i].ClearBtn.Text = Loc.Get("NH_HotkeyClear");
+                _hotkeyRows[i].ResetBtn.Text = Loc.Get("NH_HotkeyReset");
             }
+            _lblHotkeyHint.Text = Loc.Get("NH_HotkeyHint");
 
             _lblOverlayEnable.Text = Loc.Get("NH_OverlayEnable");
             _lblOverlayStyle.Text = Loc.Get("NH_OverlayStyle");
@@ -1606,8 +1654,29 @@ public sealed class ExtraForm : NForm
         }
     }
 
+    private static void ClearDuplicateHotkeys(string targetRegKey, string encodedBinding)
+    {
+        if (!HotkeyBinding.TryParse(encodedBinding, out var targetMods, out var targetVk))
+            return;
+
+        foreach (var key in HotkeyKeys)
+        {
+            if (string.Equals(key, targetRegKey, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var existing = SettingsManager.Get(key, "");
+            if (HotkeyBinding.TryParse(existing, out var existingMods, out var existingVk) &&
+                existingMods == targetMods &&
+                existingVk == targetVk)
+            {
+                HotkeyDefaults.ClearBinding(key);
+            }
+        }
+    }
+
     private void RefreshHotkeyLabels()
     {
+        var noneLabel = Loc.Get("NH_HotkeyNone");
         for (int i = 0; i < _hotkeyRows.Length; i++)
         {
             var row = _hotkeyRows[i];
@@ -1619,7 +1688,7 @@ public sealed class ExtraForm : NForm
             else
             {
                 var raw = SettingsManager.Get(row.RegKey, "");
-                row.CaptureBtn.Text = HotkeyBinding.Format(raw);
+                row.CaptureBtn.Text = HotkeyBinding.Format(raw, noneLabel);
                 row.CaptureBtn.Active = false;
             }
         }

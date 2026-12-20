@@ -19,10 +19,11 @@ public enum TuningDomains
 /// Crash protection (inspired by OpenSense's TurnedOffAfterCrash):
 /// Marks active GPU OC, AMD SMU, or Curve Optimizer overrides in independent per-domain registry
 /// keys whose values hold the Windows boot epoch UTC string when that domain was armed.
-/// - On a normal Windows shutdown (<c>SessionEnded</c>), the tray stops its engine and clears all marks.
-/// - On a manual tray exit (<c>Exit</c>), safe SMU limits are disarmed and <c>CrashGuard_ManualExit</c>
-///   is recorded so a normal Windows shutdown afterward will NOT false-trip, while an actual
-///   unexpected shutdown (Windows Event Log <c>Kernel-Power</c> EventID 41) still recovers GPU OC / CO.
+/// - On both a manual tray exit (<c>Exit</c>) and a Windows shutdown (<c>SessionEnded</c>), all active
+///   dirty domains (<c>GpuOc | AmdSmu | AmdCo</c>) stay armed and <c>CrashGuard_ManualExit</c>
+///   records <c>&lt;exitUtc&gt;|&lt;latestEvent41RecordId&gt;</c> so a normal Windows shutdown will
+///   NOT false-trip, while an actual unexpected shutdown / BSOD during shutdown or after tray exit
+///   (Windows Event Log <c>Kernel-Power</c> EventID 41) still triggers automatic recovery.
 /// - If the tray simply restarts inside the same Windows session, the per-domain boot epoch matches
 ///   and protection stays armed without tripping.
 /// </summary>
@@ -37,6 +38,7 @@ public static class CrashGuard
     internal const string TrippedKey = "CrashGuard_Tripped";
 
     internal const double SameBootToleranceSeconds = 90.0;
+    internal static readonly TimeSpan ExistingMarkerReuseWindow = TimeSpan.FromMinutes(5);
 
     public static TuningDomains ActiveDirty
     {
@@ -94,17 +96,17 @@ public static class CrashGuard
     }
 
     /// <summary>
-    /// Called on manual Tray Exit (right-click -> Exit). Disarms safe AMD SMU power/thermal
-    /// limits while leaving active GPU OC and Curve Optimizer armed and recording
-    /// <c>&lt;manualExitUtc&gt;|&lt;latestEvent41RecordId&gt;</c> in <c>ManualExitKey</c> so a
+    /// Called on manual Tray Exit (right-click -> Exit). Keeps all active dirty tuning domains
+    /// (<c>GpuOc | AmdSmu | AmdCo</c>) armed and records
+    /// <c>&lt;exitUtc&gt;|&lt;latestEvent41RecordId&gt;</c> in <c>ManualExitKey</c> so a
     /// normal Windows shutdown afterward won't false-trip (even if a prior boot had BSOD EventID 41
     /// logged during this boot's startup), while an actual crash still triggers recovery.
     /// </summary>
     public static void MarkCleanOnManualTrayExit() =>
-        MarkCleanOnManualTrayExit(
+        MarkGracefulExitForEvent41Check(
             getActiveDirty: () => ActiveDirty,
             queryLatestEvent41RecordId: QueryLatestKernelPower41RecordId,
-            markClean: MarkClean,
+            getExistingMarker: () => SettingsManager.Get(ManualExitKey, string.Empty),
             saveSetting: SettingsManager.Save,
             deleteSetting: SettingsManager.Delete,
             utcNow: () => DateTime.UtcNow);
@@ -115,36 +117,101 @@ public static class CrashGuard
         Action<TuningDomains> markClean,
         Action<string, object> saveSetting,
         Action<string> deleteSetting,
+        Func<DateTime> utcNow,
+        Func<string?>? getExistingMarker = null)
+    {
+        var active = getActiveDirty();
+        var remaining = ApplyManualTrayExit(active);
+        var toClean = active & ~remaining;
+        if (toClean != TuningDomains.None)
+            markClean(toClean);
+
+        MarkGracefulExitForEvent41Check(
+            getActiveDirty: () => remaining,
+            queryLatestEvent41RecordId: queryLatestEvent41RecordId,
+            getExistingMarker: getExistingMarker,
+            saveSetting: saveSetting,
+            deleteSetting: deleteSetting,
+            utcNow: utcNow);
+    }
+
+    /// <summary>
+    /// Called on Windows <c>SessionEnded</c> (shutdown / restart / logoff). Keeps all active
+    /// dirty tuning domains (<c>GpuOc | AmdSmu | AmdCo</c>) armed under <c>Kernel-Power</c>
+    /// EventID 41 verification so clean shutdowns produce zero false positives while a BSOD
+    /// during Windows shutdown still recovers on next boot.
+    /// </summary>
+    public static void MarkSessionEnded() =>
+        MarkGracefulExitForEvent41Check(
+            getActiveDirty: () => ActiveDirty,
+            queryLatestEvent41RecordId: QueryLatestKernelPower41RecordId,
+            getExistingMarker: () => SettingsManager.Get(ManualExitKey, string.Empty),
+            saveSetting: SettingsManager.Save,
+            deleteSetting: SettingsManager.Delete,
+            utcNow: () => DateTime.UtcNow);
+
+    internal static void MarkSessionEnded(
+        Func<TuningDomains> getActiveDirty,
+        Func<long?> queryLatestEvent41RecordId,
+        Func<string?> getExistingMarker,
+        Action<string, object> saveSetting,
+        Action<string> deleteSetting,
+        Func<DateTime> utcNow) =>
+        MarkGracefulExitForEvent41Check(
+            getActiveDirty,
+            queryLatestEvent41RecordId,
+            getExistingMarker,
+            saveSetting,
+            deleteSetting,
+            utcNow);
+
+    internal static void MarkGracefulExitForEvent41Check(
+        Func<TuningDomains> getActiveDirty,
+        Func<long?> queryLatestEvent41RecordId,
+        Func<string?>? getExistingMarker,
+        Action<string, object> saveSetting,
+        Action<string> deleteSetting,
         Func<DateTime> utcNow)
     {
         var remaining = ApplyManualTrayExit(getActiveDirty());
-        DateTime exitUtc = default;
-        long? baselineRecordId = null;
-
-        if (remaining != TuningDomains.None)
-        {
-            exitUtc = utcNow();
-            baselineRecordId = queryLatestEvent41RecordId();
-        }
-
-        if (!remaining.HasFlag(TuningDomains.AmdSmu))
-            markClean(TuningDomains.AmdSmu);
-
-        if (getActiveDirty() != TuningDomains.None)
-        {
-            if (exitUtc == default)
-            {
-                exitUtc = utcNow();
-                baselineRecordId = queryLatestEvent41RecordId();
-            }
-
-            var marker = FormatManualExitMarker(exitUtc, baselineRecordId);
-            saveSetting(ManualExitKey, marker);
-        }
-        else
+        if (remaining == TuningDomains.None)
         {
             deleteSetting(ManualExitKey);
+            return;
         }
+
+        var exitUtc = utcNow().ToUniversalTime();
+        var baselineRecordId = queryLatestEvent41RecordId();
+
+        // During Windows shutdown, OnSessionEnded() records a baseline before _engine.Dispose() runs
+        // MarkCleanOnManualTrayExit() (or vice versa in other exit paths). Never overwrite or weaken
+        // a fresh marker written moments earlier if EventLog is now stopping or returns a lower RecordId.
+        if (getExistingMarker is not null)
+        {
+            var existing = ParseManualExitMarker(getExistingMarker());
+            if (existing.IsManualExit && existing.ExitUtc is { } existingExitUtc)
+            {
+                var delta = exitUtc - existingExitUtc;
+                if (delta >= -TimeSpan.FromSeconds(5) && delta <= ExistingMarkerReuseWindow)
+                {
+                    if (baselineRecordId is null)
+                    {
+                        exitUtc = existingExitUtc;
+                        if (existing.BaselineEvent41RecordId is { } preservedId)
+                            baselineRecordId = preservedId;
+                    }
+                    else if (existing.BaselineEvent41RecordId is { } preservedId &&
+                             baselineRecordId is { } newId &&
+                             newId <= preservedId)
+                    {
+                        baselineRecordId = preservedId;
+                    }
+                }
+            }
+        }
+
+        var marker = FormatManualExitMarker(exitUtc, baselineRecordId);
+        saveSetting(ManualExitKey, marker);
     }
 
     internal readonly record struct ManualExitMarker(
@@ -200,8 +267,7 @@ public static class CrashGuard
     }
 
     /// <summary>Pure helper describing which dirty domains stay armed after a manual tray exit.</summary>
-    internal static TuningDomains ApplyManualTrayExit(TuningDomains active) =>
-        active & ~TuningDomains.AmdSmu;
+    internal static TuningDomains ApplyManualTrayExit(TuningDomains active) => active;
 
     /// <summary>
     /// Evaluates per-domain dirty state on tray startup. Returns which tuning domains were disabled
@@ -247,7 +313,7 @@ public static class CrashGuard
 
         if (staleToClearCleanly != TuningDomains.None)
         {
-            Logger.Info($"CrashGuard: clearing stale marks ({staleToClearCleanly}) after manual tray exit + normal Windows shutdown.");
+            Logger.Info($"CrashGuard: clearing stale marks ({staleToClearCleanly}) after graceful exit / normal Windows shutdown.");
             MarkClean(staleToClearCleanly);
         }
 
@@ -454,7 +520,7 @@ public static class CrashGuard
         }
         catch (Exception ex)
         {
-            Logger.Warn("CrashGuard: could not query Kernel-Power event log; assuming normal shutdown after manual exit.", ex);
+            Logger.Warn("CrashGuard: could not query Kernel-Power event log; assuming normal shutdown after graceful exit.", ex);
         }
 
         return false;

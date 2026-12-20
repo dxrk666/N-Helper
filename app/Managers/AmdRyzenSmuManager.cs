@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Enums;
@@ -73,9 +74,46 @@ public static class AmdRyzenSmuManager
     internal const uint Mp1CmdSetTctlTemp = 0x19;
     internal const uint Mp1CmdSetAllCoreCoCezanne = 0x55;
     internal const uint Mp1CmdSetAllCoreCoDefault = 0x4C;
-    private const uint PsmuCmdSetStapmFallback = 0x31;
+    internal const uint PsmuCmdSetStapmFallback = 0x31;
 
     internal readonly record struct SmuFamilyProfile(uint Mp1AddrRsp, uint? Mp1CmdSetAllCoreCo);
+
+    internal enum Mp1CommandOutcome
+    {
+        Ok,
+        BusyOrTimeout,
+        Rejected,
+        IoError,
+        Canceled
+    }
+
+    internal readonly record struct Mp1CommandResult(Mp1CommandOutcome Outcome, uint Response)
+    {
+        public bool IsOk => Outcome == Mp1CommandOutcome.Ok;
+        public bool IsBusyOrTimeout => Outcome == Mp1CommandOutcome.BusyOrTimeout;
+        public bool IsCanceled => Outcome == Mp1CommandOutcome.Canceled;
+        public bool IsExplicitRejection =>
+            Outcome == Mp1CommandOutcome.Rejected && Response != 0 && Response != SmuStatusOk;
+    }
+
+    internal sealed record SmuIoOps(
+        Func<int?> GetCodeName,
+        Func<Func<Mp1CommandResult>, int, Mp1CommandResult?> WithPciLock,
+        Func<uint, uint?> ReadRegister,
+        Func<uint, uint, bool> WriteRegister,
+        Func<uint, uint, ulong[]?> SendRsmuCommand,
+        Action<int> SleepMs,
+        bool BypassEnvironmentChecks = false,
+        Func<int, CancellationToken, bool>? WaitBusyRetryMs = null);
+
+    internal static readonly SmuIoOps DefaultIoOps = new(
+        GetCodeName: PawnIo.GetRyzenCodeName,
+        WithPciLock: static (action, timeoutMs) => PawnIo.WithPciLock<Mp1CommandResult?>(() => action(), timeoutMs),
+        ReadRegister: PawnIo.ReadRyzenSmuRegister,
+        WriteRegister: PawnIo.WriteRyzenSmuRegister,
+        SendRsmuCommand: static (cmd, arg0) => PawnIo.SendRyzenRsmuCommand(cmd, arg0),
+        SleepMs: Thread.Sleep,
+        BypassEnvironmentChecks: false);
 
     internal static SmuFamilyProfile ResolveSmuProfile(int? codeName) => codeName switch
     {
@@ -84,8 +122,10 @@ public static class AmdRyzenSmuManager
         _ => new SmuFamilyProfile(Mp1AddrRspDefault, Mp1CmdSetAllCoreCo: Mp1CmdSetAllCoreCoDefault)
     };
 
-    private const uint SmuStatusOk = 0x01;
+    internal const uint SmuStatusOk = 0x01;
     private const int MaxRetries = 1024;
+    internal const int Mp1BusyRetryDelayMs = 300;
+    internal const int Mp1BusyMaxRetries = 2;
 
     // Matching CodeName enum indices from PawnIO.Modules RyzenSMU.p (v0.2.12).
     private static readonly HashSet<int> SupportedMobileCodeNames = new()
@@ -103,8 +143,17 @@ public static class AmdRyzenSmuManager
         34, // CPU_KrackanPoint2
     };
 
+    // Mobile families confirmed to support MP1 0x14 (SetStapmLimit) natively.
+    private static readonly HashSet<int> ConfirmedMp1StapmFamilies = new()
+    {
+        23, // CPU_Phoenix (Ryzen 7040 / 8845HS Model 0x75)
+        24, // CPU_Phoenix2
+        30, // CPU_HawkPoint (Model 0x7C)
+    };
+
     private static readonly object Gate = new();
     private static (uint RspAddr, bool Ok)? _mp1Verification;
+    private static readonly HashSet<int> _confirmedMp1StapmCodeNames = new();
 
     public static bool IsManaged
     {
@@ -117,6 +166,21 @@ public static class AmdRyzenSmuManager
     }
 
     public static bool IsSupportedCodeName(int codeName) => SupportedMobileCodeNames.Contains(codeName);
+
+    internal static bool IsMp1StapmConfirmedByFamily(int codeName) =>
+        ConfirmedMp1StapmFamilies.Contains(codeName);
+
+    private static bool IsMp1StapmConfirmedLocked(int codeName) =>
+        IsMp1StapmConfirmedByFamily(codeName) || _confirmedMp1StapmCodeNames.Contains(codeName);
+
+    internal static bool ShouldAllowPsmuStapmFallback(int codeName, Mp1CommandResult stapmResult)
+    {
+        if (!stapmResult.IsExplicitRejection) return false;
+        lock (Gate)
+        {
+            return !IsMp1StapmConfirmedLocked(codeName);
+        }
+    }
 
     public static bool TryGetPreset(string? key, out AmdSmuLimits limits)
     {
@@ -231,7 +295,11 @@ public static class AmdRyzenSmuManager
 
     public static void ResetVerificationCache()
     {
-        lock (Gate) _mp1Verification = null;
+        lock (Gate)
+        {
+            _mp1Verification = null;
+            _confirmedMp1StapmCodeNames.Clear();
+        }
     }
 
     internal static bool? Mp1VerifiedForTest
@@ -245,44 +313,128 @@ public static class AmdRyzenSmuManager
         lock (Gate) return _mp1Verification is { } v && v.RspAddr == mp1AddrRsp && v.Ok;
     }
 
-    public static Task<AmdSmuApplyResult> ApplyAsync(PowerProfile profile, bool onBattery, AmdSmuLimits limits, string trigger) =>
-        Task.Run(() => Apply(profile, onBattery, limits, trigger));
+    public static Task<AmdSmuApplyResult> ApplyAsync(
+        PowerProfile profile,
+        bool onBattery,
+        AmdSmuLimits limits,
+        string trigger,
+        CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return Task.FromResult(new AmdSmuApplyResult(false, "Canceled", NormalizeAndClamp(limits)));
 
-    public static Task<AmdSmuApplyResult> ReapplyIfManagedAsync(PowerProfile profile, bool onBattery, string trigger) =>
-        Task.Run(() =>
-        {
-            var savedCo = LoadCoOffset();
-            if (savedCo < 0 && PawnIo.HasAmdCpu && !PawnIo.IsAntiCheatPaused && PawnIo.IsInstalled)
-                _ = ApplyCurveOptimizer(savedCo, trigger);
+        return Task.Run(() => Apply(profile, onBattery, limits, trigger, ct), CancellationToken.None);
+    }
 
-            if (!IsManaged)
-                return new AmdSmuApplyResult(false, Loc.Get("NH_SmuMgmtOff"), GetDefaultLimits(profile, onBattery));
+    public static Task<AmdSmuApplyResult> ReapplyIfManagedAsync(
+        PowerProfile profile,
+        bool onBattery,
+        string trigger,
+        CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return Task.FromResult(new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery)));
 
-            if (!HasSavedFor(profile, onBattery))
-                return new AmdSmuApplyResult(true, Loc.Get("NH_SmuNoCustomSaved"), GetDefaultLimits(profile, onBattery));
+        return Task.Run(
+            () => ReapplyIfManagedCore(
+                profile,
+                onBattery,
+                trigger,
+                loadCoOffset: LoadCoOffset,
+                canRunHardware: static () => PawnIo.HasAmdCpu && !PawnIo.IsAntiCheatPaused && PawnIo.IsInstalled,
+                applyCo: ApplyCurveOptimizer,
+                isManaged: static () => IsManaged,
+                hasSavedFor: HasSavedFor,
+                loadFor: LoadFor,
+                applyLimits: Apply,
+                ct: ct),
+            CancellationToken.None);
+    }
 
-            return Apply(profile, onBattery, LoadFor(profile, onBattery), trigger);
-        });
+    internal static AmdSmuApplyResult ReapplyIfManagedCore(
+        PowerProfile profile,
+        bool onBattery,
+        string trigger,
+        Func<int> loadCoOffset,
+        Func<bool> canRunHardware,
+        Func<int, string, CancellationToken, AmdCoApplyResult> applyCo,
+        Func<bool> isManaged,
+        Func<PowerProfile, bool, bool> hasSavedFor,
+        Func<PowerProfile, bool, AmdSmuLimits> loadFor,
+        Func<PowerProfile, bool, AmdSmuLimits, string, CancellationToken, AmdSmuApplyResult> applyLimits,
+        CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery));
 
-    public static Task<AmdCoApplyResult> ApplyCurveOptimizerAsync(int rawOffset, string trigger) =>
-        Task.Run(() => ApplyCurveOptimizer(rawOffset, trigger));
+        var savedCo = loadCoOffset();
+        if (savedCo < 0 && canRunHardware())
+            _ = applyCo(savedCo, trigger, ct);
 
-    public static AmdCoApplyResult ApplyCurveOptimizer(int rawOffset, string trigger)
+        if (ct.IsCancellationRequested)
+            return new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery));
+
+        if (!isManaged())
+            return new AmdSmuApplyResult(false, Loc.Get("NH_SmuMgmtOff"), GetDefaultLimits(profile, onBattery));
+
+        if (!hasSavedFor(profile, onBattery))
+            return new AmdSmuApplyResult(true, Loc.Get("NH_SmuNoCustomSaved"), GetDefaultLimits(profile, onBattery));
+
+        if (ct.IsCancellationRequested)
+            return new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery));
+
+        return applyLimits(profile, onBattery, loadFor(profile, onBattery), trigger, ct);
+    }
+
+    public static Task<AmdCoApplyResult> ApplyCurveOptimizerAsync(
+        int rawOffset,
+        string trigger,
+        CancellationToken ct = default)
+    {
+        var offset = ClampCoOffset(rawOffset);
+        if (ct.IsCancellationRequested)
+            return Task.FromResult(new AmdCoApplyResult(false, "Canceled", offset));
+
+        return Task.Run(() => ApplyCurveOptimizer(rawOffset, trigger, ct), CancellationToken.None);
+    }
+
+    public static AmdCoApplyResult ApplyCurveOptimizer(int rawOffset, string trigger, CancellationToken ct = default) =>
+        ApplyCurveOptimizerCore(rawOffset, trigger, DefaultIoOps, ct);
+
+    internal static AmdCoApplyResult ApplyCurveOptimizerCore(
+        int rawOffset,
+        string trigger,
+        SmuIoOps io,
+        CancellationToken ct = default)
     {
         var offset = ClampCoOffset(rawOffset);
 
-        if (!PawnIo.HasAmdCpu)
-            return new AmdCoApplyResult(false, Loc.Get("NH_SmuAmdCpuRequired"), offset);
+        if (ct.IsCancellationRequested)
+            return new AmdCoApplyResult(false, "Canceled", offset);
 
-        if (PawnIo.IsAntiCheatPaused)
-            return new AmdCoApplyResult(false, Loc.Get("NH_SmuPawnIoPaused"), offset);
+        if (!io.BypassEnvironmentChecks)
+        {
+            if (!PawnIo.HasAmdCpu)
+                return new AmdCoApplyResult(false, Loc.Get("NH_SmuAmdCpuRequired"), offset);
 
-        if (!PawnIo.IsInstalled || !PawnIo.AnswersRyzenSmu)
-            return new AmdCoApplyResult(false, Loc.Get("NH_SmuPawnIoMissing"), offset);
+            if (PawnIo.IsAntiCheatPaused)
+                return new AmdCoApplyResult(false, Loc.Get("NH_SmuPawnIoPaused"), offset);
+
+            if (!PawnIo.IsInstalled || !PawnIo.AnswersRyzenSmu)
+                return new AmdCoApplyResult(false, Loc.Get("NH_SmuPawnIoMissing"), offset);
+
+            if (ct.IsCancellationRequested)
+                return new AmdCoApplyResult(false, "Canceled", offset);
+        }
+
+        using var pollingScope = io.BypassEnvironmentChecks ? null : PawnIo.BeginSmuPollingSuppressionScope();
 
         lock (Gate)
         {
-            var codeName = PawnIo.GetRyzenCodeName();
+            if (ct.IsCancellationRequested)
+                return new AmdCoApplyResult(false, "Canceled", offset);
+
+            var codeName = io.GetCodeName();
             if (codeName is not { } cn || !IsSupportedCodeName(cn))
             {
                 return new AmdCoApplyResult(false,
@@ -292,31 +444,48 @@ public static class AmdRyzenSmuManager
 
             var smuProfile = ResolveSmuProfile(cn);
             if (smuProfile.Mp1CmdSetAllCoreCo is not { } coCmd)
-                return new AmdCoApplyResult(false, Loc.Format("NH_SmuCoUnsupportedFamily", cn), LoadCoOffset());
+                return new AmdCoApplyResult(false, Loc.Format("NH_SmuCoUnsupportedFamily", cn), io.BypassEnvironmentChecks ? offset : LoadCoOffset());
 
-            if (!VerifyMp1MailboxLocked(smuProfile.Mp1AddrRsp))
+            if (ct.IsCancellationRequested)
+                return new AmdCoApplyResult(false, "Canceled", offset);
+
+            var (verified, verifyCanceled) = VerifyMp1MailboxLocked(smuProfile.Mp1AddrRsp, io, ct);
+            if (verifyCanceled || ct.IsCancellationRequested)
+                return new AmdCoApplyResult(false, "Canceled", offset);
+            if (!verified)
             {
                 return new AmdCoApplyResult(false,
                     Loc.Get("NH_SmuMailboxNoAnswer"),
                     offset);
             }
 
-            var wasDirty = CrashGuard.ActiveDirty.HasFlag(TuningDomains.AmdCo);
-            if (offset < 0) CrashGuard.MarkActive(TuningDomains.AmdCo);
+            var wasDirty = !io.BypassEnvironmentChecks && CrashGuard.ActiveDirty.HasFlag(TuningDomains.AmdCo);
+            if (!io.BypassEnvironmentChecks && offset < 0)
+                CrashGuard.MarkActive(TuningDomains.AmdCo);
 
             var arg = EncodeAllCoreCoArg(offset);
-            var ok = SendMp1CommandLocked(smuProfile.Mp1AddrRsp, coCmd, arg);
-            Logger.Info($"AMD SMU CO [{trigger}]: codeName={cn}, rsp=0x{smuProfile.Mp1AddrRsp:X8}, cmd=0x{coCmd:X2}, offset={offset} (arg=0x{arg:X8}, ok={ok}).");
+            var res = SendMp1CommandCore(smuProfile.Mp1AddrRsp, coCmd, arg, io, ct);
+            if (res.IsCanceled)
+            {
+                if (!io.BypassEnvironmentChecks && offset < 0 && !wasDirty)
+                    CrashGuard.MarkClean(TuningDomains.AmdCo);
+                return new AmdCoApplyResult(false, "Canceled", offset);
+            }
+
+            var ok = res.IsOk;
+            Logger.Info($"AMD SMU CO [{trigger}]: codeName={cn}, rsp=0x{smuProfile.Mp1AddrRsp:X8}, cmd=0x{coCmd:X2}, offset={offset} (arg=0x{arg:X8}, ok={ok}, outcome={res.Outcome}, rsp=0x{res.Response:X}).");
 
             if (!ok)
             {
-                if (offset < 0 && !wasDirty) CrashGuard.MarkClean(TuningDomains.AmdCo);
+                if (!io.BypassEnvironmentChecks && offset < 0 && !wasDirty)
+                    CrashGuard.MarkClean(TuningDomains.AmdCo);
                 return new AmdCoApplyResult(false,
                     Loc.Format("NH_SmuCoRejected", $"0x{coCmd:X2}"),
-                    LoadCoOffset());
+                    io.BypassEnvironmentChecks ? offset : LoadCoOffset());
             }
 
-            SaveCoOffset(offset);
+            if (!io.BypassEnvironmentChecks)
+                SaveCoOffset(offset);
             return new AmdCoApplyResult(true,
                 offset == 0
                     ? Loc.Get("NH_SmuCoResetStock")
@@ -325,22 +494,50 @@ public static class AmdRyzenSmuManager
         }
     }
 
-    public static AmdSmuApplyResult Apply(PowerProfile profile, bool onBattery, AmdSmuLimits rawLimits, string trigger)
+    public static AmdSmuApplyResult Apply(
+        PowerProfile profile,
+        bool onBattery,
+        AmdSmuLimits rawLimits,
+        string trigger,
+        CancellationToken ct = default) =>
+        ApplyCore(profile, onBattery, rawLimits, trigger, DefaultIoOps, ct);
+
+    internal static AmdSmuApplyResult ApplyCore(
+        PowerProfile profile,
+        bool onBattery,
+        AmdSmuLimits rawLimits,
+        string trigger,
+        SmuIoOps io,
+        CancellationToken ct = default)
     {
         var limits = NormalizeAndClamp(rawLimits);
 
-        if (!PawnIo.HasAmdCpu)
-            return new AmdSmuApplyResult(false, Loc.Get("NH_SmuAmdCpuRequired"), limits);
+        if (ct.IsCancellationRequested)
+            return new AmdSmuApplyResult(false, "Canceled", limits, PartialSuccess: false, AppliedCount: 0, TotalCount: 4);
 
-        if (PawnIo.IsAntiCheatPaused)
-            return new AmdSmuApplyResult(false, Loc.Get("NH_SmuPawnIoPaused"), limits);
+        if (!io.BypassEnvironmentChecks)
+        {
+            if (!PawnIo.HasAmdCpu)
+                return new AmdSmuApplyResult(false, Loc.Get("NH_SmuAmdCpuRequired"), limits);
 
-        if (!PawnIo.IsInstalled || !PawnIo.AnswersRyzenSmu)
-            return new AmdSmuApplyResult(false, Loc.Get("NH_SmuPawnIoMissing"), limits);
+            if (PawnIo.IsAntiCheatPaused)
+                return new AmdSmuApplyResult(false, Loc.Get("NH_SmuPawnIoPaused"), limits);
+
+            if (!PawnIo.IsInstalled || !PawnIo.AnswersRyzenSmu)
+                return new AmdSmuApplyResult(false, Loc.Get("NH_SmuPawnIoMissing"), limits);
+
+            if (ct.IsCancellationRequested)
+                return new AmdSmuApplyResult(false, "Canceled", limits, PartialSuccess: false, AppliedCount: 0, TotalCount: 4);
+        }
+
+        using var pollingScope = io.BypassEnvironmentChecks ? null : PawnIo.BeginSmuPollingSuppressionScope();
 
         lock (Gate)
         {
-            var codeName = PawnIo.GetRyzenCodeName();
+            if (ct.IsCancellationRequested)
+                return new AmdSmuApplyResult(false, "Canceled", limits, PartialSuccess: false, AppliedCount: 0, TotalCount: 4);
+
+            var codeName = io.GetCodeName();
             if (codeName is not { } cn || !IsSupportedCodeName(cn))
             {
                 Logger.Warn($"AMD SMU: unsupported Ryzen codename ({codeName?.ToString() ?? "null"}).");
@@ -348,35 +545,159 @@ public static class AmdRyzenSmuManager
             }
 
             var smuProfile = ResolveSmuProfile(cn);
-            if (!VerifyMp1MailboxLocked(smuProfile.Mp1AddrRsp))
+
+            if (ct.IsCancellationRequested)
+                return new AmdSmuApplyResult(false, "Canceled", limits, PartialSuccess: false, AppliedCount: 0, TotalCount: 4);
+
+            var (verified, verifyCanceled) = VerifyMp1MailboxLocked(smuProfile.Mp1AddrRsp, io, ct);
+            if (verifyCanceled || ct.IsCancellationRequested)
+                return new AmdSmuApplyResult(false, "Canceled", limits, PartialSuccess: false, AppliedCount: 0, TotalCount: 4);
+            if (!verified)
             {
                 return new AmdSmuApplyResult(false,
                     Loc.Get("NH_SmuMailboxNoAnswer"), limits);
             }
 
-            var wasDirty = CrashGuard.ActiveDirty.HasFlag(TuningDomains.AmdSmu);
-            CrashGuard.MarkActive(TuningDomains.AmdSmu);
+            var wasDirty = !io.BypassEnvironmentChecks && CrashGuard.ActiveDirty.HasFlag(TuningDomains.AmdSmu);
+            if (!io.BypassEnvironmentChecks)
+                CrashGuard.MarkActive(TuningDomains.AmdSmu);
 
             var stapmMw = (uint)(limits.StapmWatts * 1000);
             var slowMw = (uint)(limits.SlowPptWatts * 1000);
             var fastMw = (uint)(limits.FastPptWatts * 1000);
             var tempC = (uint)limits.TempLimitC;
 
-            var stapmOk = SendMp1CommandLocked(smuProfile.Mp1AddrRsp, Mp1CmdSetStapmLimit, stapmMw);
-            if (!stapmOk)
+            bool stapmOk = false;
+            bool aborted = false;
+            bool canceled = false;
+            string? abortReason = null;
+
+            if (ct.IsCancellationRequested)
             {
-                Logger.Info("AMD SMU: MP1 STAPM 0x14 rejected; trying PSMU 0x31 fallback.");
-                stapmOk = PawnIo.SendRyzenRsmuCommand(PsmuCmdSetStapmFallback, stapmMw) is not null;
+                canceled = true;
+                aborted = true;
+                abortReason = "canceled";
+            }
+            else
+            {
+                var stapmRes = SendMp1CommandCore(smuProfile.Mp1AddrRsp, Mp1CmdSetStapmLimit, stapmMw, io, ct);
+                if (stapmRes.IsOk)
+                {
+                    stapmOk = true;
+                    _confirmedMp1StapmCodeNames.Add(cn);
+                }
+                else if (stapmRes.IsCanceled)
+                {
+                    canceled = true;
+                    aborted = true;
+                    abortReason = "canceled";
+                }
+                else if (stapmRes.IsBusyOrTimeout)
+                {
+                    aborted = true;
+                    abortReason = "busy/timeout";
+                }
+                else if (stapmRes.Outcome == Mp1CommandOutcome.IoError)
+                {
+                    aborted = true;
+                    abortReason = "io-error";
+                }
+                else if (ShouldAllowPsmuStapmFallback(cn, stapmRes))
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        canceled = true;
+                        aborted = true;
+                        abortReason = "canceled";
+                    }
+                    else
+                    {
+                        Logger.Info($"AMD SMU: MP1 STAPM 0x14 explicitly rejected (rsp=0x{stapmRes.Response:X}); trying PSMU 0x31 fallback.");
+                        stapmOk = io.SendRsmuCommand(PsmuCmdSetStapmFallback, stapmMw) is not null;
+                    }
+                }
+                else if (stapmRes.IsExplicitRejection)
+                {
+                    Logger.Warn($"AMD SMU: MP1 STAPM 0x14 rejected (rsp=0x{stapmRes.Response:X}) on confirmed family codeName={cn}; skipping PSMU 0x31 fallback.");
+                }
             }
 
-            var slowOk = SendMp1CommandLocked(smuProfile.Mp1AddrRsp, Mp1CmdSetSlowLimit, slowMw);
-            var fastOk = SendMp1CommandLocked(smuProfile.Mp1AddrRsp, Mp1CmdSetFastLimit, fastMw);
-            var tempOk = SendMp1CommandLocked(smuProfile.Mp1AddrRsp, Mp1CmdSetTctlTemp, tempC);
+            bool slowOk = false;
+            if (!aborted)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    canceled = true;
+                    aborted = true;
+                    abortReason = "canceled";
+                }
+                else
+                {
+                    var slowRes = SendMp1CommandCore(smuProfile.Mp1AddrRsp, Mp1CmdSetSlowLimit, slowMw, io, ct);
+                    slowOk = slowRes.IsOk;
+                    if (slowRes.IsCanceled) { canceled = true; aborted = true; abortReason = "canceled"; }
+                    else if (slowRes.IsBusyOrTimeout) { aborted = true; abortReason = "busy/timeout"; }
+                    else if (slowRes.Outcome == Mp1CommandOutcome.IoError) { aborted = true; abortReason = "io-error"; }
+                }
+            }
+
+            bool fastOk = false;
+            if (!aborted)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    canceled = true;
+                    aborted = true;
+                    abortReason = "canceled";
+                }
+                else
+                {
+                    var fastRes = SendMp1CommandCore(smuProfile.Mp1AddrRsp, Mp1CmdSetFastLimit, fastMw, io, ct);
+                    fastOk = fastRes.IsOk;
+                    if (fastRes.IsCanceled) { canceled = true; aborted = true; abortReason = "canceled"; }
+                    else if (fastRes.IsBusyOrTimeout) { aborted = true; abortReason = "busy/timeout"; }
+                    else if (fastRes.Outcome == Mp1CommandOutcome.IoError) { aborted = true; abortReason = "io-error"; }
+                }
+            }
+
+            bool tempOk = false;
+            if (!aborted)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    canceled = true;
+                    aborted = true;
+                    abortReason = "canceled";
+                }
+                else
+                {
+                    var tempRes = SendMp1CommandCore(smuProfile.Mp1AddrRsp, Mp1CmdSetTctlTemp, tempC, io, ct);
+                    tempOk = tempRes.IsOk;
+                    if (tempRes.IsCanceled) { canceled = true; aborted = true; abortReason = "canceled"; }
+                    else if (tempRes.IsBusyOrTimeout) { aborted = true; abortReason = "busy/timeout"; }
+                    else if (tempRes.Outcome == Mp1CommandOutcome.IoError) { aborted = true; abortReason = "io-error"; }
+                }
+            }
 
             var okCount = (stapmOk ? 1 : 0) + (slowOk ? 1 : 0) + (fastOk ? 1 : 0) + (tempOk ? 1 : 0);
+
+            if (canceled && okCount == 0)
+            {
+                if (!wasDirty && !io.BypassEnvironmentChecks)
+                    CrashGuard.MarkClean(TuningDomains.AmdSmu);
+                return new AmdSmuApplyResult(
+                    Ok: false,
+                    Message: "Canceled",
+                    Applied: limits,
+                    PartialSuccess: false,
+                    AppliedCount: 0,
+                    TotalCount: 4);
+            }
+
             Logger.Info($"AMD SMU [{trigger}] ({profile}/{(onBattery ? "DC" : "AC")}, codeName={cn}, rsp=0x{smuProfile.Mp1AddrRsp:X8}): " +
                         $"STAPM={limits.StapmWatts}W({stapmOk}), Slow={limits.SlowPptWatts}W({slowOk}), " +
-                        $"Fast={limits.FastPptWatts}W({fastOk}), Temp={limits.TempLimitC}C({tempOk}), ok={okCount}/4.");
+                        $"Fast={limits.FastPptWatts}W({fastOk}), Temp={limits.TempLimitC}C({tempOk}), ok={okCount}/4" +
+                        $"{(abortReason is not null ? $" [aborted: {abortReason}]" : "")}.");
 
             return FinalizeLimitWrites(
                 limits,
@@ -385,7 +706,9 @@ public static class AmdRyzenSmuManager
                 fastOk,
                 tempOk,
                 wasDirty,
-                () => CrashGuard.MarkClean(TuningDomains.AmdSmu));
+                io.BypassEnvironmentChecks
+                    ? static () => { }
+                    : static () => CrashGuard.MarkClean(TuningDomains.AmdSmu));
         }
     }
 
@@ -450,63 +773,147 @@ public static class AmdRyzenSmuManager
             TotalCount: totalCount);
     }
 
-    private static bool VerifyMp1MailboxLocked(uint mp1AddrRsp)
+    private static (bool Verified, bool Canceled) VerifyMp1MailboxLocked(uint mp1AddrRsp, SmuIoOps io, CancellationToken ct = default)
     {
-        if (_mp1Verification is { } v && v.RspAddr == mp1AddrRsp && v.Ok) return true;
+        if (_mp1Verification is { } v && v.RspAddr == mp1AddrRsp && v.Ok) return (true, false);
+        if (ct.IsCancellationRequested) return (false, true);
 
-        var ok = SendMp1CommandLocked(mp1AddrRsp, Mp1CmdGetSmuVersion, 0);
+        var res = SendMp1CommandCore(mp1AddrRsp, Mp1CmdGetSmuVersion, 0, io, ct);
+        if (res.IsCanceled)
+            return (false, true);
+
+        var ok = res.IsOk;
         _mp1Verification = (mp1AddrRsp, ok);
-        Logger.Info($"AMD SMU: MP1 mailbox probe (0x{Mp1AddrMsg:X8}/0x{mp1AddrRsp:X8}/0x{Mp1AddrArg0:X8}) = {ok}.");
-        return ok;
+        Logger.Info($"AMD SMU: MP1 mailbox probe (0x{Mp1AddrMsg:X8}/0x{mp1AddrRsp:X8}/0x{Mp1AddrArg0:X8}) = {ok} (outcome={res.Outcome}, rsp=0x{res.Response:X}).");
+        return (ok, false);
     }
 
     /// <summary>
     /// Executes an AMD MP1 SMU mailbox handshake under <c>Global\Access_PCI</c>:
     /// <c>mp1AddrRsp == 0</c> means the mailbox is busy; any non-zero value means idle/ready
-    /// (<c>0x01</c> = OK). We clear <c>mp1AddrRsp</c> to 0, write the 6 argument slots and command ID,
-    /// and poll until <c>mp1AddrRsp</c> becomes non-zero. <c>Thread.Sleep</c> is intentionally omitted
-    /// while holding <c>Global\Access_PCI</c> so we never stall HWiNFO/monitoring tools across processes.
+    /// (<c>0x01</c> = OK). Before writing anything, we read <c>mp1AddrRsp</c> once: if busy (0),
+    /// we immediately release <c>Global\Access_PCI</c> without writing, wait <see cref="Mp1BusyRetryDelayMs"/>
+    /// outside the lock (cancellably via <paramref name="ct"/>), and retry up to <see cref="Mp1BusyMaxRetries"/> times.
+    /// When idle, we clear <c>mp1AddrRsp</c> to 0, write the 6 argument slots and command ID, and poll until non-zero.
+    /// A post-dispatch timeout returns <see cref="Mp1CommandOutcome.BusyOrTimeout"/> immediately without retrying.
     /// </summary>
-    private static bool SendMp1CommandLocked(uint mp1AddrRsp, uint command, uint arg0)
+    internal static Mp1CommandResult SendMp1CommandCore(
+        uint mp1AddrRsp,
+        uint command,
+        uint arg0,
+        SmuIoOps io,
+        CancellationToken ct = default)
     {
-        return PawnIo.WithPciLock(() =>
+        for (var attempt = 0; attempt <= Mp1BusyMaxRetries; attempt++)
         {
-            // 1. Wait until response register is non-zero (mailbox idle).
-            uint rsp = 0;
-            for (var i = 0; i < MaxRetries; i++)
+            if (ct.IsCancellationRequested)
+                return new Mp1CommandResult(Mp1CommandOutcome.Canceled, 0);
+
+            var preWriteBusy = false;
+            var lockedResult = io.WithPciLock(() =>
             {
-                var r = PawnIo.ReadRyzenSmuRegister(mp1AddrRsp);
-                if (r is null) return false;
-                rsp = r.Value;
-                if (rsp != 0) break;
-            }
-            if (rsp == 0) return false;
+                // 1. Pre-write check: read response register ONCE before writing anything.
+                var pre = io.ReadRegister(mp1AddrRsp);
+                if (pre is null)
+                    return new Mp1CommandResult(Mp1CommandOutcome.IoError, 0);
 
-            // 2. Clear response register.
-            if (!PawnIo.WriteRyzenSmuRegister(mp1AddrRsp, 0)) return false;
+                if (pre.Value == 0)
+                {
+                    preWriteBusy = true;
+                    return new Mp1CommandResult(Mp1CommandOutcome.BusyOrTimeout, 0);
+                }
 
-            // 3. Write 6 argument slots (arg0 + zeroes).
-            if (!PawnIo.WriteRyzenSmuRegister(Mp1AddrArg0, arg0)) return false;
-            for (uint slot = 1; slot < 6; slot++)
+                // 2. Clear response register.
+                if (!io.WriteRegister(mp1AddrRsp, 0))
+                    return new Mp1CommandResult(Mp1CommandOutcome.IoError, 0);
+
+                // 3. Write 6 argument slots (arg0 + zeroes).
+                if (!io.WriteRegister(Mp1AddrArg0, arg0))
+                    return new Mp1CommandResult(Mp1CommandOutcome.IoError, 0);
+                for (uint slot = 1; slot < 6; slot++)
+                {
+                    if (!io.WriteRegister(Mp1AddrArg0 + slot * 4, 0))
+                        return new Mp1CommandResult(Mp1CommandOutcome.IoError, 0);
+                }
+
+                // 4. Dispatch command ID.
+                if (!io.WriteRegister(Mp1AddrMsg, command))
+                    return new Mp1CommandResult(Mp1CommandOutcome.IoError, 0);
+
+                // 5. Poll for completion.
+                uint rsp = 0;
+                for (var i = 0; i < MaxRetries; i++)
+                {
+                    var r = io.ReadRegister(mp1AddrRsp);
+                    if (r is null)
+                        return new Mp1CommandResult(Mp1CommandOutcome.IoError, 0);
+                    rsp = r.Value;
+                    if (rsp != 0) break;
+                }
+
+                if (rsp == 0)
+                    return new Mp1CommandResult(Mp1CommandOutcome.BusyOrTimeout, 0);
+
+                return rsp == SmuStatusOk
+                    ? new Mp1CommandResult(Mp1CommandOutcome.Ok, rsp)
+                    : new Mp1CommandResult(Mp1CommandOutcome.Rejected, rsp);
+            }, 750);
+
+            // Global\Access_PCI is released before any retry sleep.
+            if (lockedResult is null || preWriteBusy)
             {
-                if (!PawnIo.WriteRyzenSmuRegister(Mp1AddrArg0 + slot * 4, 0)) return false;
+                if (ct.IsCancellationRequested)
+                    return new Mp1CommandResult(Mp1CommandOutcome.Canceled, 0);
+
+                if (attempt < Mp1BusyMaxRetries)
+                {
+                    if (io.WaitBusyRetryMs != null)
+                    {
+                        if (io.WaitBusyRetryMs(Mp1BusyRetryDelayMs, ct) || ct.IsCancellationRequested)
+                            return new Mp1CommandResult(Mp1CommandOutcome.Canceled, 0);
+                    }
+                    else if (ct.CanBeCanceled)
+                    {
+                        bool signaled;
+                        try
+                        {
+                            signaled = ct.WaitHandle.WaitOne(Mp1BusyRetryDelayMs);
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            return new Mp1CommandResult(Mp1CommandOutcome.Canceled, 0);
+                        }
+
+                        if (signaled || ct.IsCancellationRequested)
+                            return new Mp1CommandResult(Mp1CommandOutcome.Canceled, 0);
+                    }
+                    else
+                    {
+                        io.SleepMs(Mp1BusyRetryDelayMs);
+                    }
+
+                    continue;
+                }
+
+                if (lockedResult is null)
+                    Logger.Warn($"AMD SMU: Global\\Access_PCI mutex busy/timeout before cmd=0x{command:X2} on 0x{mp1AddrRsp:X8} after {Mp1BusyMaxRetries} retries; aborting.");
+                else
+                    Logger.Warn($"AMD SMU: MP1 mailbox busy (rsp=0x0) before cmd=0x{command:X2} on 0x{mp1AddrRsp:X8} after {Mp1BusyMaxRetries} retries; aborting.");
+
+                return new Mp1CommandResult(Mp1CommandOutcome.BusyOrTimeout, 0);
             }
 
-            // 4. Dispatch command ID.
-            if (!PawnIo.WriteRyzenSmuRegister(Mp1AddrMsg, command)) return false;
-
-            // 5. Poll for completion.
-            rsp = 0;
-            for (var i = 0; i < MaxRetries; i++)
+            var result = lockedResult.Value;
+            if (result.IsBusyOrTimeout)
             {
-                var r = PawnIo.ReadRyzenSmuRegister(mp1AddrRsp);
-                if (r is null) return false;
-                rsp = r.Value;
-                if (rsp != 0) break;
+                Logger.Warn($"AMD SMU: MP1 cmd=0x{command:X2} timed out waiting for response (rsp=0x0) on 0x{mp1AddrRsp:X8}; aborting series.");
+                return result;
             }
 
-            return rsp == SmuStatusOk;
-        }, timeoutMs: 750);
+            return result;
+        }
+
+        return new Mp1CommandResult(Mp1CommandOutcome.BusyOrTimeout, 0);
     }
 
     private static string KeyPrefix(PowerProfile profile, bool onBattery) =>

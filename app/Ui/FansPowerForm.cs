@@ -531,7 +531,7 @@ public sealed class FansPowerForm : NForm
             _chkSmuAuto.CheckedChanged += (_, _) =>
             {
                 if (_suppressUi) return;
-                SettingsManager.Save("ManageAmdSmu", _chkSmuAuto.Checked ? 1 : 0);
+                AmdRyzenSmuManager.IsManaged = _chkSmuAuto.Checked;
             };
             _pnlCpu.Controls.Add(_chkSmuAuto);
             y += S(26);
@@ -868,7 +868,7 @@ public sealed class FansPowerForm : NForm
         ApplyAmdSmuAsync: (profile, onBattery, limits, trigger) =>
         {
             AmdRyzenSmuManager.SaveFor(profile, onBattery, limits);
-            SettingsManager.Save("ManageAmdSmu", 1);
+            AmdRyzenSmuManager.IsManaged = true;
             return AmdRyzenSmuManager.ApplyAsync(profile, onBattery, limits, trigger);
         },
         ApplyIntelCapAsync: engine.ApplyIntelPowerCapAsync);
@@ -1916,7 +1916,7 @@ public sealed class FansPowerForm : NForm
                 var smu = AmdRyzenSmuManager.LoadFor(profile, !_engine.IsAcPower);
                 SetSmuSliders(smu);
                 if (_chkSmuAuto != null)
-                    _chkSmuAuto.Checked = SettingsManager.Get("ManageAmdSmu", 0) == 1;
+                    _chkSmuAuto.Checked = AmdRyzenSmuManager.IsManaged;
             }
             else if (_engine.IsIntelCpu && _sldPl1 != null && _sldPl2 != null)
             {
