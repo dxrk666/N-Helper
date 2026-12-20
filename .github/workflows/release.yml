@@ -15,6 +15,7 @@ permissions:
   contents: write
   id-token: write
   attestations: write
+  discussions: write
 
 jobs:
   release:
@@ -88,6 +89,7 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: N-Helper ${{ steps.version.outputs.tag }}
           generate_release_notes: true
+          discussion_category_name: Announcements
           files: |
             dist/release/NHelper-${{ steps.version.outputs.tag }}-win-x64.zip
             dist/release/SHA256SUMS.txt

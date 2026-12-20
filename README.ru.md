@@ -24,7 +24,8 @@
   <a href="#адаптивный-интерфейс-под-любой-ноутбук-acer">Адаптивный UI</a> ·
   <a href="#возможности">Возможности</a> ·
   <a href="#поддерживаемые-ноутбуки">Совместимость</a> ·
-  <a href="#безопасность-приватность-и-античиты">Безопасность</a>
+  <a href="#безопасность-приватность-и-античиты">Безопасность</a> ·
+  <a href="https://github.com/dxrk666/N-Helper/discussions">Обсуждения</a>
   <br/>
   <a href="README.md">English</a> · <b>Русский</b>
 </p>
@@ -152,6 +153,8 @@ dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:P
 ---
 
 ## Поддержка проекта
+
+Есть вопрос, идея для новой функции или отчёт о совместимости вашей модели? Загляните в [GitHub Discussions](https://github.com/dxrk666/N-Helper/discussions).
 
 N-Helper остаётся бесплатным и open-source под лицензией MIT. Если хотите поддержать развитие проекта — в том числе покупку Windows code-signing сертификата, чтобы убрать предупреждение SmartScreen — это можно сделать через [GitHub Sponsors](https://github.com/sponsors/dxrk666).
 

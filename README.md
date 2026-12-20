@@ -24,7 +24,8 @@
   <a href="#adaptive-ui-across-every-acer-laptop">Adaptive UI</a> ·
   <a href="#feature-matrix">Features</a> ·
   <a href="#supported-hardware">Supported Hardware</a> ·
-  <a href="#safety-privacy--anti-cheat">Safety</a>
+  <a href="#safety-privacy--anti-cheat">Safety</a> ·
+  <a href="https://github.com/dxrk666/N-Helper/discussions">Discussions</a>
   <br/>
   <b>English</b> · <a href="README.ru.md">Русский</a>
 </p>
@@ -152,6 +153,8 @@ dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:P
 ---
 
 ## Support
+
+Have a question, feature idea, or laptop compatibility report? Join [GitHub Discussions](https://github.com/dxrk666/N-Helper/discussions).
 
 N-Helper is and will remain free and open-source under the MIT license. If you want to support ongoing development — including funding a Windows code-signing certificate to remove SmartScreen warnings — you can sponsor the project via [GitHub Sponsors](https://github.com/sponsors/dxrk666).
 
