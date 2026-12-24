@@ -248,6 +248,7 @@ public class V133FixesTests
 
         // Switch back to Auto and confirm it still requires 3 fresh consecutive hot ticks to engage.
         await engine.SetFanModeAsync(AppFanMode.Auto);
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
         customCalls.Clear();
 
         await engine.HandleTelemetrySnapshotForTestAsync(hot);

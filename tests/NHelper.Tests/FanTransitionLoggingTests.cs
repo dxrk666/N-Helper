@@ -173,6 +173,7 @@ public class FanTransitionLoggingTests
 
         // Switch to Auto -> 4th INFO line
         await engine.SetFanModeAsync(AppFanMode.Auto);
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
         Assert.Equal(4, log.ReadFanLines().Length);
 
         // 10 hot ticks in Auto + AntiThrottle -> exactly 1 anti-throttle:engage line
@@ -244,6 +245,7 @@ public class FanTransitionLoggingTests
         // 5. Failed transition in Auto+AntiThrottle does NOT advance state, so recovery logs engage INFO
         engine.SetAntiThrottle(true, 90);
         await engine.SetFanModeAsync(AppFanMode.Auto);
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
         var beforeEngageCount = log.ReadFanLines().Length;
         customWriteSucceeds = false;
         var hotSnapshot = engine.Telemetry with { CpuTempC = 92, GpuTempC = 50, GpuSleepingD3 = true };

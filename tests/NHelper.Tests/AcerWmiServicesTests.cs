@@ -213,7 +213,13 @@ public class AcerWmiServicesTests
             new[]
             {
                 $"delay:{AcerFanTelemetryService.PowerModeFanSettleMs}",
-                $"write:{AcerWmiProtocol.SetGamingFanBehavior}:0x{AcerWmiProtocol.FanBehaviorCustom:X}"
+                $"write:{AcerWmiProtocol.SetGamingFanBehavior}:0x{AcerWmiProtocol.FanBehaviorCustom:X}",
+                $"delay:{AcerFanTelemetryService.WmiWriteSettleMs}",
+                $"write:{AcerWmiProtocol.SetGamingFanSpeed}:0x{AcerWmiProtocol.FanSpeedPayload(AcerWmiProtocol.CpuFanDevice, 60):X}",
+                $"delay:{AcerFanTelemetryService.WmiWriteSettleMs}",
+                $"write:{AcerWmiProtocol.SetGamingFanSpeed}:0x{AcerWmiProtocol.FanSpeedPayload(AcerWmiProtocol.GpuFanDeviceA, 65):X}",
+                $"delay:{AcerFanTelemetryService.WmiWriteSettleMs}",
+                $"write:{AcerWmiProtocol.SetGamingFanSpeed}:0x{AcerWmiProtocol.FanSpeedPayload(AcerWmiProtocol.GpuFanDeviceB, 65):X}"
             },
             events);
     }
@@ -326,6 +332,7 @@ public class AcerWmiServicesTests
             {
                 (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll, false),
                 (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryCpu, false),
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpu1, false),
                 (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpuB, false),
                 (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpuA, false)
             },
@@ -353,6 +360,7 @@ public class AcerWmiServicesTests
             {
                 (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryAll, false),
                 (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryCpu, false),
+                (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpu1, false),
                 (AcerWmiProtocol.GetGamingFanBehavior, AcerWmiProtocol.FanBehaviorQueryGpuB, false)
             },
             transport.GamingMethodReadCalls);

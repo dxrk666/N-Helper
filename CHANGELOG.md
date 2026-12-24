@@ -2,6 +2,19 @@
 
 All notable changes to **N-Helper** are documented in this file.
 
+## [1.3.4] - 2026-12-24
+
+- **EC Fan Protocol & Topology (Issue #5):**
+  - Added dynamic fan topology detection via `GetGamingSysInfo(0)` (`TryParseFanTopology` / `BuildFanBehaviorPayload`, off the UI STA thread) ([#5](https://github.com/dxrk666/N-Helper/issues/5)) so CPU+GPU1 laptops such as Acer Nitro V 16 (`ANV16-41`) send exact `0x410009` / `0x820009` / `0xC30009` behavior payloads while retaining automatic fallback to legacy `0x0F` payloads on older firmware.
+  - Restricted `SetGamingFanSpeed` writes to detected fan channels only (CPU `1`, GPU1 `4`, and GPU2 `5` where present — eliminating invalid `SYS1` device `2` writes on ANV16-41), validated `(gmOutput & 0xFF) == 0` with `30 ms` EC settle pacing (`WmiWriteSettleMs`) outside `_transport.ExecuteLocked`, and deduplicated repeated WMI behavior/speed failure logs with recovery reset.
+  - Fixed `GetGamingFanBehavior` `Auto` readback to probe topology mask `0x09` first, fall back through `0x0F` and per-fan `0x01` + `0x08` (GPU1) before legacy `0x04`/`0x02`, require both `cpuMode == 1 && gpuMode == 1` on combined queries, and try the alternate `Auto` mask (`0x410009` ↔ `0x41000F`) on persistent mismatch.
+- **Power Mode WMI & Auto Fan Self-Heal:**
+  - Updated `AcerPowerModeService.SetPowerModeViaWmi` to check `(gmOutput & 0xFF) == 0` via `TryInvokeGamingRaw`, log `[WARN]` without sleeping on firmware rejection, and apply `30 ms` EC settle after each accepted write.
+  - Hardened `NHelperEngine` fan recovery so `_pendingAutoFanReassert` and `_antiThrottleOverridingAuto` stay armed until `SetFansHardwareAsync(FanProfile.Auto)` succeeds (including `Quiet`/`Eco` locked modes, `anti-throttle:release`/`grace`/`off`, and `sensor-fault`), bounded by a 5-retry cap (`MaxAutoFanReassertRetries = 5`) with a single summary `[WARN]` and reset on explicit mode/fan actions or a new Anti-Throttle cycle.
+  - Started the 8-second Anti-Throttle grace window on explicit `Fan Curves -> Auto` (`SetFanModeCoreAsync(AppFanMode.Auto)`) via a dedicated monotonic timestamp (`_lastFanAutoGraceTickMs`) without affecting AMD SMU EC settle timing.
+- **Tests:**
+  - Added `V134FanLatchTests` (**787** tests total, +36 over `v1.3.3`) covering topology parsing/payloads, `0x08` GPU1 readback and `0x09`↔`0x0F` fallback, WMI power-mode status & `30 ms` settle, `Auto` self-heal with 5-retry cap and real-service log deduplication, and manual `Fan Curves -> Auto` grace window.
+
 ## [1.3.3] - 2026-12-21
 
 - **Anti-Throttle & Post-Game Fan Stability:**

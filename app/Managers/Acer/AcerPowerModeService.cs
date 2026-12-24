@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Enums;
@@ -9,21 +10,26 @@ namespace NHelper.Managers.Acer;
 
 internal sealed class AcerPowerModeService
 {
+    internal const int WmiWriteSettleMs = 30;
+
     private readonly IAcerWmiTransport _transport;
     private readonly Func<AcerCapabilities> _getCapabilities;
     private readonly Func<AcerCapabilities> _refreshCapabilities;
     private readonly Action _invalidateCapabilities;
+    private readonly Action<int> _settleSleep;
 
     public AcerPowerModeService(
         IAcerWmiTransport transport,
         Func<AcerCapabilities>? getCapabilities = null,
         Func<AcerCapabilities>? refreshCapabilities = null,
-        Action? invalidateCapabilities = null)
+        Action? invalidateCapabilities = null,
+        Action<int>? settleSleep = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _getCapabilities = getCapabilities ?? (() => AcerCapabilitiesProvider.Current);
         _refreshCapabilities = refreshCapabilities ?? AcerCapabilitiesProvider.Refresh;
         _invalidateCapabilities = invalidateCapabilities ?? AcerCapabilitiesProvider.Invalidate;
+        _settleSleep = settleSleep ?? Thread.Sleep;
     }
 
     /// <summary>
@@ -176,17 +182,30 @@ internal sealed class AcerPowerModeService
         return _transport.ExecuteLocked(() =>
         {
             if (model.RequiresBalancedModeReset && profile != PowerProfile.Balanced &&
-                !_transport.InvokeGaming(
-                    AcerWmiProtocol.SetGamingMiscSetting,
-                    AcerWmiProtocol.PowerModePayload(PowerProfile.Balanced)))
+                !InvokePowerModeLocked(PowerProfile.Balanced))
             {
                 return false;
             }
 
-            return _transport.InvokeGaming(
-                AcerWmiProtocol.SetGamingMiscSetting,
-                AcerWmiProtocol.PowerModePayload(profile));
+            return InvokePowerModeLocked(profile);
         });
+    }
+
+    private bool InvokePowerModeLocked(PowerProfile targetProfile)
+    {
+        var payload = AcerWmiProtocol.PowerModePayload(targetProfile);
+        if (!_transport.TryInvokeGamingRaw(AcerWmiProtocol.SetGamingMiscSetting, payload, out var raw))
+            return false;
+
+        if (raw is { } value && (value & AcerWmiProtocol.ByteMask) != 0)
+        {
+            Logger.Warn(
+                $"WMI: SetGamingMiscSetting({targetProfile}, 0x{payload:X}) rejected by firmware (gmOutput=0x{value:X}).");
+            return false;
+        }
+
+        _settleSleep(WmiWriteSettleMs);
+        return true;
     }
 
     /// <summary>

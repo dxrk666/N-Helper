@@ -22,6 +22,7 @@ internal static class AcerWmiProtocol
     public const string GetBatteryHealthControlStatus = "GetBatteryHealthControlStatus";
 
     // GetGamingSysInfo addresses. The GPU temperature addresses differ between BIOS versions.
+    public const uint FanTopologyQuery = 0x00;
     public const uint CpuTemperature = 0x0101;
     public const uint CpuFanRpm = 0x0201;
     public const uint GpuFanRpm = 0x0601;
@@ -50,21 +51,93 @@ internal static class AcerWmiProtocol
     public static ulong CoolBoostWrite(bool on) => 0x07UL | ((on ? 1UL : 0UL) << 16);
     public const int TurboProfileBit = 5;
 
-    // SetGamingFanBehavior payloads.
+    // SetGamingFanBehavior legacy payloads (used when fan topology is unavailable or rejected).
     public const ulong FanBehaviorAuto = 0x41000F;
     public const ulong FanBehaviorMax = 0x82000F;
     public const ulong FanBehaviorCustom = 0xC3000F;
 
+    // Fan selector bitmasks for SetGamingFanBehavior / GetGamingFanBehavior:
+    //   bit 0 (0x01) = CPU  (Set shift 16, Get shift 8)
+    //   bit 1 (0x02) = SYS1 (Set shift 18, Get shift 10)
+    //   bit 2 (0x04) = SYS2 (Set shift 20, Get shift 12)
+    //   bit 3 (0x08) = GPU1 (Set shift 22, Get shift 14)
+    //   bit 4 (0x10) = GPU2 (Set shift 24, Get shift 16)
+    public const uint FanMaskCpu = 0x01;
+    public const uint FanMaskSys1 = 0x02;
+    public const uint FanMaskSys2 = 0x04;
+    public const uint FanMaskGpu1 = 0x08;
+    public const uint FanMaskGpu2 = 0x10;
+    public const uint FanMaskAllKnown = FanMaskCpu | FanMaskSys1 | FanMaskSys2 | FanMaskGpu1 | FanMaskGpu2;
+
     // GetGamingFanBehavior query bitmasks (never pass 0u).
     public const uint FanBehaviorQueryAll = 0x0F;
+    public const uint FanBehaviorQueryCpuGpu = FanMaskCpu | FanMaskGpu1; // 0x09
     public const uint FanBehaviorQueryCpu = 0x01;
     public const uint FanBehaviorQueryGpuA = 0x02;
     public const uint FanBehaviorQueryGpuB = 0x04;
+    public const uint FanBehaviorQueryGpu1 = 0x08;
+    public const uint FanBehaviorQueryGpu2 = 0x10;
 
     // SetGamingFanSpeed device masks.
     public const ulong CpuFanDevice = 1;
     public const ulong GpuFanDeviceA = 2;
     public const ulong GpuFanDeviceB = 4;
+    public const ulong GpuFanDevice2 = 5;
+
+    // GetGamingSysInfo(0) topology bitmap flags (bits 24..39 of gmOutput).
+    private const uint FanTopologyBitCpu = 0x02;
+    private const uint FanTopologyBitSys1 = 0x08;
+    private const uint FanTopologyBitGpu1 = 0x20;
+    private const uint FanTopologyBitSys2 = 0x80;
+    private const uint FanTopologyBitGpu2 = 0x100;
+
+    /// <summary>
+    /// Parses the fan topology bitmap returned by <c>GetGamingSysInfo(0)</c>.
+    /// Returns <see langword="false"/> when the call failed, status byte is non-zero,
+    /// or no known CPU/GPU/SYS fan bits are advertised.
+    /// </summary>
+    public static bool TryParseFanTopology(ulong? raw, out AcerFanTopology topology)
+    {
+        topology = default;
+        if (raw is not { } value)
+            return false;
+        if ((value & ByteMask) != 0)
+            return false;
+
+        var bitmap = (uint)((value >> 24) & WordMask);
+        var parsed = new AcerFanTopology(
+            HasCpu: (bitmap & FanTopologyBitCpu) != 0,
+            HasGpu1: (bitmap & FanTopologyBitGpu1) != 0,
+            HasGpu2: (bitmap & FanTopologyBitGpu2) != 0,
+            HasSys1: (bitmap & FanTopologyBitSys1) != 0,
+            HasSys2: (bitmap & FanTopologyBitSys2) != 0);
+
+        if (!parsed.HasAnyFan)
+            return false;
+
+        topology = parsed;
+        return true;
+    }
+
+    /// <summary>
+    /// Builds a <c>SetGamingFanBehavior</c> payload setting <paramref name="mode"/>
+    /// for every fan bit present in <paramref name="fanMask"/> (so no selected fan bit
+    /// is ever transmitted with an invalid <c>00</c> mode).
+    /// </summary>
+    public static ulong BuildFanBehaviorPayload(FanBehaviorMode mode, uint fanMask)
+    {
+        var mask = fanMask & FanMaskAllKnown;
+        var modeBits = (ulong)mode & 0x03UL;
+        ulong payload = mask;
+
+        if ((mask & FanMaskCpu) != 0) payload |= modeBits << 16;
+        if ((mask & FanMaskSys1) != 0) payload |= modeBits << 18;
+        if ((mask & FanMaskSys2) != 0) payload |= modeBits << 20;
+        if ((mask & FanMaskGpu1) != 0) payload |= modeBits << 22;
+        if ((mask & FanMaskGpu2) != 0) payload |= modeBits << 24;
+
+        return payload;
+    }
 
     public const ulong PowerModeOpcode = 0x0B;
 
@@ -143,4 +216,33 @@ internal static class AcerWmiProtocol
     public static ulong PowerModePayload(PowerProfile profile) => ((ulong)profile << 8) | PowerModeOpcode;
 
     public static ulong FanSpeedPayload(ulong deviceMask, int percent) => deviceMask | ((ulong)percent << 8);
+}
+
+internal enum FanBehaviorMode : ulong
+{
+    Auto = 1,
+    Max = 2,
+    Custom = 3
+}
+
+internal readonly record struct AcerFanTopology(
+    bool HasCpu,
+    bool HasGpu1,
+    bool HasGpu2,
+    bool HasSys1,
+    bool HasSys2)
+{
+    public uint BehaviorMask =>
+        (HasCpu ? AcerWmiProtocol.FanMaskCpu : 0u) |
+        (HasSys1 ? AcerWmiProtocol.FanMaskSys1 : 0u) |
+        (HasSys2 ? AcerWmiProtocol.FanMaskSys2 : 0u) |
+        (HasGpu1 ? AcerWmiProtocol.FanMaskGpu1 : 0u) |
+        (HasGpu2 ? AcerWmiProtocol.FanMaskGpu2 : 0u);
+
+    public uint CpuGpuMask =>
+        (HasCpu ? AcerWmiProtocol.FanMaskCpu : 0u) |
+        (HasGpu1 ? AcerWmiProtocol.FanMaskGpu1 : 0u) |
+        (HasGpu2 ? AcerWmiProtocol.FanMaskGpu2 : 0u);
+
+    public bool HasAnyFan => BehaviorMask != 0;
 }
