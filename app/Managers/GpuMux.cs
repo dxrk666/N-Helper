@@ -22,7 +22,13 @@ public readonly record struct GpuMuxState(byte Mask, byte Mode)
     /// </summary>
     public bool Supported => (Mask & 3) == 3 && Mode is 1 or 2 or 3;
 
-    public bool Automatic => Supported && (Mask & 4) != 0;
+    /// <summary>
+    /// Whether WMI <c>GetGamingMiscSetting(0x09)</c> advertises bit 2 (<c>0x04</c>, Automatic / NVIDIA DDS).
+    /// Official Acer services suppress the reboot-based BIOS MUX whenever this bit is set.
+    /// </summary>
+    public bool HasAutomaticDds => (Mask & 0x04) != 0;
+
+    public bool Automatic => Supported && HasAutomaticDds;
 
     public GpuMuxMode Current => (GpuMuxMode)Mode;
 }

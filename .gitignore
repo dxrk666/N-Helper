@@ -23,3 +23,7 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 *.tmp
+
+# Local REA audit reports
+docs/local-rea-*.md
+

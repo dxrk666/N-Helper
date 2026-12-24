@@ -146,6 +146,23 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
+    private NHelperEngine(bool hasNvidiaGpu)
+    {
+        _stopToken = _cts.Token;
+        _previewMode = true;
+        _previewProfile = PreviewHardwareProfile.AmdNitroOrange;
+        _inputEvents = new InputEventsCoordinator(this, _stopToken);
+        _appProfiles = new AppProfileCoordinator(this, _stopToken);
+        _antiCheat = new AntiCheatCoordinator(_stopToken, () => StateChanged?.Invoke());
+        _telemetryPoller = new TelemetryPoller(this, _stopToken);
+        AppEvents.SettingsImported += OnSettingsImported;
+        HasNvidiaGpu = hasNvidiaGpu;
+        SkipHostSideEffectsForTest = true;
+    }
+
+    internal static NHelperEngine CreateUninitializedForTest(bool hasNvidiaGpu = true) =>
+        new(hasNvidiaGpu);
+
     public bool IsPreviewMode => _previewMode;
     public IReadOnlyList<AcerServiceManager.AcerServiceInfo> PreviewAcerServices { get; private set; } = Array.Empty<AcerServiceManager.AcerServiceInfo>();
     public string ModelName { get; private set; } = "Acer Nitro";
@@ -169,7 +186,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public int RgbBrightness { get; private set; } = 100;
     public bool CoolBoostSupported { get; private set; }
     public bool CoolBoostEnabled { get; private set; }
-    public bool CalibrationSupported { get; private set; } = true;
+    public bool CalibrationSupported { get; private set; }
 
     public IReadOnlyList<PowerProfile> GetAllowedModes(bool isAc) =>
         _previewMode
@@ -186,8 +203,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public bool WhisperModeEnabled { get; private set; }
     public RefreshMode CurrentRefreshMode { get; private set; } = RefreshMode.Auto;
     public int CurrentRefreshHz { get; private set; } = 165;
-    public bool LcdOverdriveSupported { get; private set; } = true;
-    public bool LcdOverdriveEnabled { get; private set; } = true;
+    public bool LcdOverdriveSupported { get; private set; }
+    public bool LcdOverdriveEnabled { get; private set; }
     public int KeyboardBrightness { get; private set; } = 50;
     public bool KeyboardAutoOff { get; private set; } = true;
     public bool KeyboardAutoOffSupported { get; private set; } = true;
@@ -195,7 +212,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public bool IsKeyboardAutoOffAvailable => KeyboardAutoOffSupported && !KeyboardAutoOffRefused;
     public string CurrentDtsPreset { get; private set; } = "APO4-Automatic";
     public bool DtsAvailable { get; private set; } = true;
-    public bool BatteryLimit80Enabled { get; private set; } = true;
+    public bool BatteryLimit80Supported { get; private set; }
+    public bool BatteryLimit80Enabled { get; private set; }
     public SystemInfoManager.BatteryHealthInfo? BatteryHealth { get; private set; }
     public bool UsbChargingSupported { get; private set; }
     public bool UsbChargingEnabled { get; private set; }
@@ -452,6 +470,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         KeyboardAutoOffRefused = state.KeyboardAutoOffRefused;
         CurrentDtsPreset = state.CurrentDtsPreset;
         DtsAvailable = state.DtsAvailable;
+        BatteryLimit80Supported = state.BatteryLimit80Supported;
         BatteryLimit80Enabled = state.BatteryLimit80Enabled;
         BatteryHealth = state.BatteryHealth;
         UsbChargingSupported = state.UsbChargingSupported;
@@ -604,27 +623,58 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
-    private async Task ProbeSecondaryInitialHardwareStateAsync()
+    internal sealed record SecondaryHardwareProbeDeps(
+        Func<(bool Supported, bool On)?>? GetLcdOverdrive = null,
+        Func<(int Brightness, int TimeoutSeconds)?>? GetKeyboardBacklightState = null,
+        Func<bool?>? GetKeyboardAutoOff = null,
+        Func<BatteryHealthStatus?>? GetBatteryHealthControlStatus = null,
+        Func<bool?>? IsNvidiaDdsSupported = null,
+        Func<Task<GpuMuxState?>>? ReadGpuMuxAsync = null,
+        Func<string?>? ReadDtsCurrentPreset = null,
+        Func<SystemInfoManager.BatteryHealthInfo?>? GetBatteryHealth = null,
+        Func<UsbChargingState?>? GetUsbCharging = null);
+
+    internal Task ProbeSecondaryInitialHardwareStateForTestAsync(SecondaryHardwareProbeDeps deps) =>
+        ProbeSecondaryInitialHardwareStateAsync(deps ?? throw new ArgumentNullException(nameof(deps)));
+
+    private async Task ProbeSecondaryInitialHardwareStateAsync(SecondaryHardwareProbeDeps? testDeps = null)
     {
         if (IsDisposed || _stopToken.IsCancellationRequested) return;
 
+        bool useHostDefaults = testDeps is null;
+
         try
         {
-            var od = AcerWmiManager.GetLcdOverdrive();
+            var od = testDeps?.GetLcdOverdrive != null
+                ? testDeps.GetLcdOverdrive()
+                : useHostDefaults
+                    ? AcerWmiManager.GetLcdOverdrive()
+                    : null;
             if (od.HasValue)
             {
                 LcdOverdriveSupported = od.Value.Supported;
-                LcdOverdriveEnabled = od.Value.On;
+                LcdOverdriveEnabled = od.Value.Supported && od.Value.On;
+            }
+            else
+            {
+                LcdOverdriveSupported = false;
+                LcdOverdriveEnabled = false;
             }
         }
         catch (Exception ex)
         {
+            LcdOverdriveSupported = false;
+            LcdOverdriveEnabled = false;
             Logger.Warn("Engine: initial LCD Overdrive probe failed.", ex);
         }
 
         try
         {
-            var kbd = AcerWmiManager.GetKeyboardBacklightState();
+            var kbd = testDeps?.GetKeyboardBacklightState != null
+                ? testDeps.GetKeyboardBacklightState()
+                : useHostDefaults
+                    ? AcerWmiManager.GetKeyboardBacklightState()
+                    : null;
             if (kbd.HasValue)
             {
                 KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(kbd.Value.Brightness);
@@ -633,7 +683,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             }
             else
             {
-                var autoOff = AcerWmiManager.GetKeyboardAutoOff();
+                var autoOff = testDeps?.GetKeyboardAutoOff != null
+                    ? testDeps.GetKeyboardAutoOff()
+                    : useHostDefaults
+                        ? AcerWmiManager.GetKeyboardAutoOff()
+                        : null;
                 if (autoOff.HasValue)
                 {
                     KeyboardAutoOff = autoOff.Value;
@@ -653,56 +707,118 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         try
         {
-            var cal = AcerWmiManager.GetBatteryCalibration();
-            CalibrationSupported = cal is { Supported: true };
+            var batStatus = testDeps?.GetBatteryHealthControlStatus != null
+                ? testDeps.GetBatteryHealthControlStatus()
+                : useHostDefaults
+                    ? AcerWmiManager.GetBatteryHealthControlStatus()
+                    : null;
+            if (batStatus is { ProbeSucceeded: true } status)
+            {
+                BatteryLimit80Supported = status.Limit80Supported;
+                CalibrationSupported = status.CalibrationSupported;
+            }
+            else
+            {
+                BatteryLimit80Supported = false;
+                CalibrationSupported = false;
+            }
         }
         catch (Exception ex)
         {
+            BatteryLimit80Supported = false;
             CalibrationSupported = false;
-            Logger.Warn("Engine: initial battery calibration probe failed.", ex);
+            Logger.Warn("Engine: initial battery health control probe failed.", ex);
         }
 
         if (HasNvidiaGpu)
         {
             try
             {
-                if (NvidiaDds.IsSupported() == true)
+                var ddsSupported = testDeps?.IsNvidiaDdsSupported != null
+                    ? testDeps.IsNvidiaDdsSupported()
+                    : useHostDefaults
+                        ? NvidiaDds.IsSupported()
+                        : null;
+                if (ddsSupported == true)
                 {
                     IsAdvancedOptimus = true;
                     GpuMuxSupported = false;
                 }
                 else
                 {
-                    var mux = await GpuMux.ReadAsync().ConfigureAwait(false);
+                    var mux = testDeps?.ReadGpuMuxAsync != null
+                        ? await testDeps.ReadGpuMuxAsync().ConfigureAwait(false)
+                        : useHostDefaults
+                            ? await GpuMux.ReadAsync().ConfigureAwait(false)
+                            : null;
                     if (mux.HasValue)
                     {
-                        GpuMuxSupported = mux.Value.Mask != 0;
-                        CurrentMuxMode = (GpuMuxMode)mux.Value.Mode;
+                        bool hasValidMode = mux.Value.Mode is 1 or 2 or 3;
+                        bool wmiDdsFallback = ddsSupported is null && mux.Value.HasAutomaticDds && hasValidMode;
+                        IsAdvancedOptimus = wmiDdsFallback;
+                        GpuMuxSupported = mux.Value.Supported && !mux.Value.HasAutomaticDds;
+                        if (hasValidMode)
+                            CurrentMuxMode = mux.Value.Current;
                     }
                     else
                     {
+                        IsAdvancedOptimus = false;
                         GpuMuxSupported = false;
                     }
                 }
             }
             catch (Exception ex)
             {
+                IsAdvancedOptimus = false;
                 GpuMuxSupported = false;
                 Logger.Warn("Engine: initial GPU MUX / Optimus probe failed.", ex);
             }
         }
         else
         {
+            IsAdvancedOptimus = false;
             GpuMuxSupported = false;
         }
 
         try
         {
-            var dts = DtsTrueHarmony.Read();
-            if (dts != null)
+            var usb = testDeps?.GetUsbCharging != null
+                ? testDeps.GetUsbCharging()
+                : useHostDefaults
+                    ? AcerWmiManager.GetUsbCharging()
+                    : null;
+            if (usb.HasValue)
+            {
+                UsbChargingSupported = true;
+                UsbChargingEnabled = usb.Value.On;
+                if (usb.Value.Floor is > 0) UsbChargingFloor = usb.Value.Floor.Value;
+            }
+            else
+            {
+                UsbChargingSupported = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: initial USB charging probe failed.", ex);
+        }
+
+        if (useHostDefaults && !IsDisposed && !_stopToken.IsCancellationRequested)
+            SafeInvokeStateChanged();
+
+        if (IsDisposed || _stopToken.IsCancellationRequested) return;
+
+        try
+        {
+            var dtsPreset = testDeps?.ReadDtsCurrentPreset != null
+                ? testDeps.ReadDtsCurrentPreset()
+                : useHostDefaults
+                    ? DtsTrueHarmony.Read()?.CurrentBase
+                    : null;
+            if (dtsPreset != null)
             {
                 DtsAvailable = true;
-                CurrentDtsPreset = dts.CurrentBase;
+                CurrentDtsPreset = dtsPreset;
             }
             else
             {
@@ -717,26 +833,15 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         try
         {
-            BatteryHealth = SystemInfoManager.GetBatteryHealth();
+            BatteryHealth = testDeps?.GetBatteryHealth != null
+                ? testDeps.GetBatteryHealth()
+                : useHostDefaults
+                    ? SystemInfoManager.GetBatteryHealth()
+                    : null;
         }
         catch (Exception ex)
         {
             Logger.Warn("Engine: initial battery health probe failed.", ex);
-        }
-
-        try
-        {
-            var usb = AcerWmiManager.GetUsbCharging();
-            if (usb.HasValue)
-            {
-                UsbChargingSupported = true;
-                UsbChargingEnabled = usb.Value.On;
-                if (usb.Value.Floor is > 0) UsbChargingFloor = usb.Value.Floor.Value;
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("Engine: initial USB charging probe failed.", ex);
         }
     }
 
@@ -1895,6 +2000,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public async Task SetBatteryLimit80Async(bool enable)
     {
+        if (!BatteryLimit80Supported && !_previewMode)
+            return;
         BatteryLimit80Enabled = enable;
         SettingsManager.Save(BatteryLimit80Key, enable ? 1 : 0);
         if (!_previewMode)
@@ -2640,7 +2747,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
                 resumeApplied = true;
 
-                if (BatteryLimit80Enabled)
+                if (BatteryLimit80Supported && BatteryLimit80Enabled)
                     await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
 
                 await ApplyEffectiveFanModeLockedAsync(clamped, trigger: "resume", settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);

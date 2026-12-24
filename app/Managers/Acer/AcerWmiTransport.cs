@@ -434,6 +434,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                     using var outParams = instance.InvokeMethod(
                         AcerWmiProtocol.GetBatteryHealthControlStatus, inParams, null);
 
+                    var rawReturn = ReadOutParamValue(outParams, "uReturn");
+                    if (BatteryCalibrationManager.ParseReturnCode(rawReturn) != 0)
+                        return null;
+
                     var list = ReadOutParamValue(outParams, "uFunctionList");
                     if (list == null) return null;
 

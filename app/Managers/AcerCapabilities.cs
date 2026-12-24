@@ -315,6 +315,7 @@ internal static class AcerCapabilitiesProvider
                 AcerWmiProtocol.SupportedProfilesSetting,
                 logFailure: false);
             if (raw is not { } value) return Array.Empty<PowerProfile>();
+            if ((value & AcerWmiProtocol.ByteMask) != 0) return Array.Empty<PowerProfile>();
 
             var mask = (int)((value >> 8) & 0xFF);
             return Enum.GetValues<PowerProfile>()

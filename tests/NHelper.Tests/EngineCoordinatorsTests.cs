@@ -1369,6 +1369,76 @@ public class EngineCoordinatorsTests
         Assert.Equal(1, calls);
     }
 
+    [Fact]
+    public async Task SecondaryProbe_NullLcdOverdrive_LeavesLcdOverdriveUnsupported()
+    {
+        using var engine = NHelperEngine.CreateUninitializedForTest();
+
+        // Fail-closed default before probe completes
+        Assert.False(engine.LcdOverdriveSupported);
+        Assert.False(engine.LcdOverdriveEnabled);
+
+        // Null result from GetLcdOverdrive() keeps LcdOverdriveSupported = false
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(GetLcdOverdrive: () => null));
+
+        Assert.False(engine.LcdOverdriveSupported);
+        Assert.False(engine.LcdOverdriveEnabled);
+
+        // Even if previously supported, a null probe explicitly resets fail-closed
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(GetLcdOverdrive: () => (Supported: true, On: true)));
+        Assert.True(engine.LcdOverdriveSupported);
+        Assert.True(engine.LcdOverdriveEnabled);
+
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(GetLcdOverdrive: () => null));
+        Assert.False(engine.LcdOverdriveSupported);
+        Assert.False(engine.LcdOverdriveEnabled);
+    }
+
+    [Fact]
+    public async Task SecondaryProbe_D3SleepDdsNull_UsesWmiAutomaticBitToSuppressBiosMux()
+    {
+        // Case 1: dGPU asleep in D3 -> NvidiaDds.IsSupported() == null, WMI reports Mask=7 (DDS bit 2 set), Mode=3 (Automatic)
+        using (var ddsEngine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true))
+        {
+            await ddsEngine.ProbeSecondaryInitialHardwareStateForTestAsync(
+                new NHelperEngine.SecondaryHardwareProbeDeps(
+                    IsNvidiaDdsSupported: () => null,
+                    ReadGpuMuxAsync: () => Task.FromResult<GpuMuxState?>(new GpuMuxState(Mask: 7, Mode: 3))));
+
+            Assert.True(ddsEngine.IsAdvancedOptimus);
+            Assert.False(ddsEngine.GpuMuxSupported);
+            Assert.Equal(GpuMuxMode.Automatic, ddsEngine.CurrentMuxMode);
+        }
+
+        // Case 2: ANV15-51 ZYQ reports Mask=7, Mode=0xFF -> GpuMuxSupported is false and does NOT falsely claim Advanced Optimus
+        using (var zyqEngine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true))
+        {
+            await zyqEngine.ProbeSecondaryInitialHardwareStateForTestAsync(
+                new NHelperEngine.SecondaryHardwareProbeDeps(
+                    IsNvidiaDdsSupported: () => null,
+                    ReadGpuMuxAsync: () => Task.FromResult<GpuMuxState?>(new GpuMuxState(Mask: 7, Mode: 0xFF))));
+
+            Assert.False(zyqEngine.GpuMuxSupported);
+            Assert.False(zyqEngine.IsAdvancedOptimus);
+        }
+
+        // Case 3: Real reboot-based BIOS MUX (Mask=3, Mode=2 Discrete, no DDS bit) -> GpuMuxSupported is true
+        using (var muxEngine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true))
+        {
+            await muxEngine.ProbeSecondaryInitialHardwareStateForTestAsync(
+                new NHelperEngine.SecondaryHardwareProbeDeps(
+                    IsNvidiaDdsSupported: () => null,
+                    ReadGpuMuxAsync: () => Task.FromResult<GpuMuxState?>(new GpuMuxState(Mask: 3, Mode: 2))));
+
+            Assert.False(muxEngine.IsAdvancedOptimus);
+            Assert.True(muxEngine.GpuMuxSupported);
+            Assert.Equal(GpuMuxMode.Discrete, muxEngine.CurrentMuxMode);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Test Doubles
     // -------------------------------------------------------------------------

@@ -21,13 +21,13 @@ internal static class AcerWmiProtocol
     public const string SetBatteryHealthControl = "SetBatteryHealthControl";
     public const string GetBatteryHealthControlStatus = "GetBatteryHealthControlStatus";
 
-    // GetGamingSysInfo addresses. The GPU temperature addresses differ between BIOS versions.
+    // GetGamingSysInfo addresses. 0x0901 is GPU2 Fan RPM in AcerAgentService; GPU1/GPU2 temps are 0x0A01/0x0B01.
     public const uint FanTopologyQuery = 0x00;
     public const uint CpuTemperature = 0x0101;
     public const uint CpuFanRpm = 0x0201;
     public const uint GpuFanRpm = 0x0601;
+    public const uint Gpu2FanRpm = 0x0901;
     public const uint GpuTemperaturePrimary = 0x0A01;
-    public const uint GpuTemperatureFallbackA = 0x0901;
     public const uint GpuTemperatureFallbackB = 0x0B01;
 
     public const ulong ByteMask = 0xFF;
@@ -67,6 +67,7 @@ internal static class AcerWmiProtocol
     public const uint FanMaskSys2 = 0x04;
     public const uint FanMaskGpu1 = 0x08;
     public const uint FanMaskGpu2 = 0x10;
+    public const uint FanMaskControllable = FanMaskCpu | FanMaskGpu1 | FanMaskGpu2;
     public const uint FanMaskAllKnown = FanMaskCpu | FanMaskSys1 | FanMaskSys2 | FanMaskGpu1 | FanMaskGpu2;
 
     // GetGamingFanBehavior query bitmasks (never pass 0u).
@@ -121,18 +122,16 @@ internal static class AcerWmiProtocol
 
     /// <summary>
     /// Builds a <c>SetGamingFanBehavior</c> payload setting <paramref name="mode"/>
-    /// for every fan bit present in <paramref name="fanMask"/> (so no selected fan bit
-    /// is ever transmitted with an invalid <c>00</c> mode).
+    /// for every controllable fan bit (<c>CPU | GPU1 | GPU2</c>) present in <paramref name="fanMask"/>
+    /// (excluding <c>SYS1</c>/<c>SYS2</c>, matching official AcerAgentService behavior).
     /// </summary>
     public static ulong BuildFanBehaviorPayload(FanBehaviorMode mode, uint fanMask)
     {
-        var mask = fanMask & FanMaskAllKnown;
+        var mask = fanMask & FanMaskControllable;
         var modeBits = (ulong)mode & 0x03UL;
         ulong payload = mask;
 
         if ((mask & FanMaskCpu) != 0) payload |= modeBits << 16;
-        if ((mask & FanMaskSys1) != 0) payload |= modeBits << 18;
-        if ((mask & FanMaskSys2) != 0) payload |= modeBits << 20;
         if ((mask & FanMaskGpu1) != 0) payload |= modeBits << 22;
         if ((mask & FanMaskGpu2) != 0) payload |= modeBits << 24;
 
@@ -155,14 +154,16 @@ internal static class AcerWmiProtocol
 
     public static ulong LcdOverdrivePayload(bool on) => 0x10UL | ((on ? 1UL : 0UL) << 48);
 
-    /// <summary>1 = on; anything else = off.</summary>
-    public static bool LcdOverdriveOn(ulong output) => ((output >> 48) & 0xFF) == 1;
+    /// <summary>1 = on (with zero status byte); anything else = off.</summary>
+    public static bool LcdOverdriveOn(ulong output) =>
+        (output & ByteMask) == 0 && ((output >> 48) & ByteMask) == 1;
 
     /// <summary>
-    /// Overdrive depends on the panel, not the model: the firmware answers 0 or 1 for panels that
-    /// have it and 0xFF for the others.
+    /// Overdrive depends on the panel, not the model: with a zero status byte, the firmware answers
+    /// 0 or 1 for panels that have it and 0xFF for the others.
     /// </summary>
-    public static bool LcdOverdriveSupported(ulong output) => ((output >> 48) & 0xFF) is 0 or 1;
+    public static bool LcdOverdriveSupported(ulong output) =>
+        (output & ByteMask) == 0 && ((output >> 48) & ByteMask) is 0 or 1;
 
     // Keyboard lighting on the models whose embedded controller owns the LEDs and exposes them
     // through WMI alone - the AN515/AN517 family, with no ENEK HID interface (§23.196). The record
@@ -232,17 +233,20 @@ internal readonly record struct AcerFanTopology(
     bool HasSys1,
     bool HasSys2)
 {
-    public uint BehaviorMask =>
-        (HasCpu ? AcerWmiProtocol.FanMaskCpu : 0u) |
-        (HasSys1 ? AcerWmiProtocol.FanMaskSys1 : 0u) |
-        (HasSys2 ? AcerWmiProtocol.FanMaskSys2 : 0u) |
-        (HasGpu1 ? AcerWmiProtocol.FanMaskGpu1 : 0u) |
-        (HasGpu2 ? AcerWmiProtocol.FanMaskGpu2 : 0u);
-
-    public uint CpuGpuMask =>
+    /// <summary>
+    /// Controllable fan behavior mask (<c>CPU | GPU1 | GPU2</c>). <c>SYS1</c>/<c>SYS2</c> remain
+    /// informational topology flags and are excluded from WMI fan behavior calls.
+    /// </summary>
+    public uint ControlMask =>
         (HasCpu ? AcerWmiProtocol.FanMaskCpu : 0u) |
         (HasGpu1 ? AcerWmiProtocol.FanMaskGpu1 : 0u) |
         (HasGpu2 ? AcerWmiProtocol.FanMaskGpu2 : 0u);
 
-    public bool HasAnyFan => BehaviorMask != 0;
+    public uint BehaviorMask => ControlMask;
+
+    public uint CpuGpuMask => ControlMask;
+
+    public bool HasAnyFan => HasCpu || HasGpu1 || HasGpu2 || HasSys1 || HasSys2;
+
+    public bool HasControllableFan => ControlMask != 0;
 }

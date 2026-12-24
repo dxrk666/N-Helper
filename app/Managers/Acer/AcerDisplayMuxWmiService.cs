@@ -24,6 +24,9 @@ internal sealed class AcerDisplayMuxWmiService
             return null;
         }
 
+        if ((raw & AcerWmiProtocol.ByteMask) != 0)
+            return null;
+
         var supported = AcerWmiProtocol.LcdOverdriveSupported(raw);
         return (supported, supported && AcerWmiProtocol.LcdOverdriveOn(raw));
     }

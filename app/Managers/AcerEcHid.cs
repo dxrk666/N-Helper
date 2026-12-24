@@ -132,6 +132,14 @@ internal sealed class AcerEcHid : IDisposable
     /// <summary>E.g. "0.6"; null when the controller did not answer.</summary>
     public string? Version { get; }
 
+    /// <summary>
+    /// Whether this EC HID firmware supports <c>CommandDevice 0x000A</c> keyboard backlight / 30s auto-off
+    /// control (requires version &gt;= 0.6, matching official AcerAgentService routing).
+    /// </summary>
+    public bool SupportsBacklight => SupportsBacklightControl(Version);
+
+    internal static bool SupportsBacklightControl(string? version) => IsVersionAtLeast(version, 0, 6);
+
     /// <summary>The firmware's mode-capability value; null when it did not answer.</summary>
     public ushort? Capability { get; }
 
@@ -282,10 +290,11 @@ internal sealed class AcerEcHid : IDisposable
 
     /// <summary>
     /// The keyboard backlight's brightness and auto-off, in seconds (0 = never off).
-    /// Null when the controller did not answer.
+    /// Null when the controller did not answer or EC HID version is below 0.6.
     /// </summary>
     public (int Brightness, int TimeoutSeconds)? ReadBacklightTimeout()
     {
+        if (!SupportsBacklight) return null;
         if (Exchange(CommandDevice, FunctionGet, KeyboardBacklight) is not { } reply) return null;
 
         // The reply repeats the device id at data[5], then 1, brightness and timeout.
@@ -296,6 +305,8 @@ internal sealed class AcerEcHid : IDisposable
     /// <summary>Sets both, as one write; the controller takes them together.</summary>
     public bool WriteBacklightTimeout(int brightness, int timeoutSeconds)
     {
+        if (!SupportsBacklight) return false;
+
         var data = new byte[7];
         data[0] = KeyboardBacklight;
         data[1] = 1; // constant, as Acer's software sends it
@@ -339,10 +350,14 @@ internal sealed class AcerEcHid : IDisposable
         return Byte(data, 4) == type ? Word(data, 6) : null;
     }
 
-    private static bool IsVersionAtLeast(string version, int first, int second)
+    internal static bool IsVersionAtLeast(string? version, int first, int second)
     {
-        var parts = version.Split('.');
+        if (string.IsNullOrWhiteSpace(version))
+            return false;
+        var parts = version.Trim().Split('.');
         if (parts.Length != 2 || !int.TryParse(parts[0], out var f) || !int.TryParse(parts[1], out var s))
+            return false;
+        if (f < 0 || s < 0)
             return false;
         return f > first || (f == first && s >= second);
     }

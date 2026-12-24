@@ -41,8 +41,8 @@ public static class EcProbe
         ("cpuTemperature", AcerWmiProtocol.CpuTemperature, AcerWmiProtocol.ByteMask),
         ("cpuFanRpm", AcerWmiProtocol.CpuFanRpm, AcerWmiProtocol.WordMask),
         ("gpuFanRpm", AcerWmiProtocol.GpuFanRpm, AcerWmiProtocol.WordMask),
+        ("gpu2FanRpm", AcerWmiProtocol.Gpu2FanRpm, AcerWmiProtocol.WordMask),
         ("gpuTemperaturePrimary", AcerWmiProtocol.GpuTemperaturePrimary, AcerWmiProtocol.ByteMask),
-        ("gpuTemperatureFallbackA", AcerWmiProtocol.GpuTemperatureFallbackA, AcerWmiProtocol.ByteMask),
         ("gpuTemperatureFallbackB", AcerWmiProtocol.GpuTemperatureFallbackB, AcerWmiProtocol.ByteMask),
     };
 

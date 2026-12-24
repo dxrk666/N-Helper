@@ -133,6 +133,9 @@ public static class AcerWmiManager
     public static Task<bool> SetChargeLimitAsync(bool enable) =>
         Battery.SetChargeLimitAsync(enable);
 
+    public static BatteryHealthStatus? GetBatteryHealthControlStatus() =>
+        Battery.GetBatteryHealthControlStatus();
+
     public static (bool Supported, bool Active)? GetBatteryCalibration() =>
         Battery.GetBatteryCalibration();
 

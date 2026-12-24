@@ -71,6 +71,7 @@ public sealed class MainPopupForm : NForm
         bool ShowOverdrive,
         bool ShowDts,
         bool ShowCoolBoost,
+        bool ShowBatteryLimit80,
         bool ShowCalibrate,
         bool ShowRgbPerZoneToggle,
         bool ShowRgbZonesRow,
@@ -240,6 +241,14 @@ public sealed class MainPopupForm : NForm
             Math.Max(wa.Top + margin, wa.Bottom - Height - margin));
         if (Location != target)
             Location = target;
+    }
+
+    internal static int ComputeAnchoredTop(int currentTop, int prevHeight, int newHeight, Rectangle workingArea, int margin)
+    {
+        int deltaH = newHeight - prevHeight;
+        int minTop = workingArea.Top + margin;
+        int maxTop = Math.Max(minTop, workingArea.Bottom - newHeight - margin);
+        return Math.Clamp(currentTop - deltaH, minTop, maxTop);
     }
 
     internal static double ComputeFadeOpacity(double elapsedMs, double durationMs)
@@ -1067,6 +1076,7 @@ public sealed class MainPopupForm : NForm
         bool showAcerBanner = !_acerBannerDismissedForSession && _acerRunningCount > 0;
         bool showDts = _engine.DtsAvailable;
         bool showCb = _engine.CoolBoostSupported;
+        bool showBatLimit80 = _engine.BatteryLimit80Supported;
         bool showCal = _engine.CalibrationSupported;
         bool showRgbPerZoneToggle = _engine.IsRgbKeyboard && _engine.RgbZoneCount >= 2;
         bool showRgbZonesRow = showRgbPerZoneToggle &&
@@ -1086,6 +1096,7 @@ public sealed class MainPopupForm : NForm
             ShowOverdrive: showOverdrive,
             ShowDts: showDts,
             ShowCoolBoost: showCb,
+            ShowBatteryLimit80: showBatLimit80,
             ShowCalibrate: showCal,
             ShowRgbPerZoneToggle: showRgbPerZoneToggle,
             ShowRgbZonesRow: showRgbZonesRow,
@@ -1332,29 +1343,48 @@ public sealed class MainPopupForm : NForm
                 _secKbdAudio.ResumeLayout(true);
             }
 
-            // Battery card calibrate button visibility
+            // Battery card visibility & layout (80% charge limit and calibration independently gated)
+            bool showBatteryCard = showBatLimit80 || showCal;
+            _secBattery.SuspendLayout();
             _batteryCard.SuspendLayout();
             try
             {
+                _batteryCard.Visible = showBatteryCard;
+                _lblBatLimit.Visible = showBatLimit80;
+                _tglBat80.Visible = showBatLimit80;
+                _tglBat80.Enabled = showBatLimit80;
                 _btnCalibrate.Visible = showCal;
-                if (showCal)
+                _btnCalibrate.Enabled = showCal;
+
+                if (showBatLimit80 && showCal)
                 {
                     int lblW = S(195);
                     int tglL = S(212);
+                    var calBounds = new Rectangle(cw - S(136), S(6), S(128), S(30));
                     if (_lblBatLimit.Width != lblW) _lblBatLimit.Width = lblW;
                     if (_tglBat80.Left != tglL) _tglBat80.Left = tglL;
+                    if (_btnCalibrate.Bounds != calBounds) _btnCalibrate.Bounds = calBounds;
                 }
-                else
+                else if (showBatLimit80)
                 {
                     int lblW = cw - S(70);
                     int tglL = cw - S(52);
                     if (_lblBatLimit.Width != lblW) _lblBatLimit.Width = lblW;
                     if (_tglBat80.Left != tglL) _tglBat80.Left = tglL;
                 }
+                else if (showCal)
+                {
+                    var calBounds = new Rectangle(S(8), S(6), cw - S(16), S(30));
+                    if (_btnCalibrate.Bounds != calBounds) _btnCalibrate.Bounds = calBounds;
+                }
+
+                int batSecH = showBatteryCard ? S(70) : S(24);
+                if (_secBattery.Height != batSecH) _secBattery.Height = batSecH;
             }
             finally
             {
                 _batteryCard.ResumeLayout(true);
+                _secBattery.ResumeLayout(true);
             }
 
             // Stack visible sections cleanly with zero gaps (use explicit booleans because Control.Visible is false before Form.Show())
@@ -1391,7 +1421,17 @@ public sealed class MainPopupForm : NForm
 
             var targetSize = new Size(w, y + S(4));
             if (ClientSize != targetSize)
+            {
+                int prevHeight = Height;
                 ClientSize = targetSize;
+                if (Visible && !IsDisposed && Height != prevHeight && Location.X > -10000 && Location.Y > -10000)
+                {
+                    var wa = Screen.FromControl(this).WorkingArea;
+                    int targetTop = ComputeAnchoredTop(Top, prevHeight, Height, wa, S(10));
+                    if (Top != targetTop)
+                        Top = targetTop;
+                }
+            }
 
             _lastDynamicLayout = next;
         }
@@ -1784,8 +1824,10 @@ public sealed class MainPopupForm : NForm
                 _cmbDts.SelectedIndex = dtsIdx;
 
             // Battery
-            _tglBat80.Checked = _engine.BatteryLimit80Enabled;
-            _btnCalibrate.Active = _engine.Telemetry.CalibrationRunning;
+            _tglBat80.Enabled = _engine.BatteryLimit80Supported;
+            _tglBat80.Checked = _engine.BatteryLimit80Supported && _engine.BatteryLimit80Enabled;
+            _btnCalibrate.Enabled = _engine.CalibrationSupported;
+            _btnCalibrate.Active = _engine.CalibrationSupported && _engine.Telemetry.CalibrationRunning;
             _btnCalibrate.Text = _engine.Telemetry.CalibrationRunning
                 ? Loc.Get("NH_BatteryStopCal")
                 : Loc.Get("NH_BatteryCalibrate");

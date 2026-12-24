@@ -63,6 +63,7 @@ internal sealed record PreviewHardwareState
     public bool KeyboardAutoOffRefused { get; init; }
     public string CurrentDtsPreset { get; init; } = "APO4-Automatic";
     public required bool DtsAvailable { get; init; }
+    public bool BatteryLimit80Supported { get; init; } = true;
     public bool BatteryLimit80Enabled { get; init; } = true;
     public SystemInfoManager.BatteryHealthInfo? BatteryHealth { get; init; } = new(57488, 55820, 38);
     public bool UsbChargingSupported { get; init; } = true;

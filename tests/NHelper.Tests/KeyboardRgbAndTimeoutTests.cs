@@ -456,6 +456,85 @@ public class KeyboardRgbAndTimeoutTests
         Assert.All(transport.ActionReads, r => Assert.Equal(expectedReadInput, r));
     }
 
+    [Theory]
+    [InlineData("0.5")]
+    [InlineData(null)]
+    [InlineData("invalid")]
+    public void KeyboardAutoOff_EcHidBelow06_FallsBackToApGeActionWmi(string? ecHidVersion)
+    {
+        Assert.False(AcerEcHid.SupportsBacklightControl(ecHidVersion));
+        Assert.True(AcerEcHid.SupportsBacklightControl("0.6"));
+        Assert.True(AcerEcHid.SupportsBacklightControl("1.0"));
+
+        int ecHidReadCalls = 0;
+        int ecHidWriteCalls = 0;
+        int wmiBrightness = 75;
+        int wmiTimeout = 0;
+
+        var transport = new FakeBacklightWmiTransport
+        {
+            ActionClassPresent = true,
+            ActionReader = input => input == TestKeyboardReadInput
+                ? ((ulong)wmiBrightness << 32) | ((ulong)wmiTimeout << 40)
+                : null,
+            ActionWriter = cmd =>
+            {
+                wmiBrightness = (int)((cmd >> 32) & 0xFF);
+                wmiTimeout = (int)((cmd >> 40) & 0xFF);
+                return true;
+            }
+        };
+
+        var service = new AcerKeyboardBacklightService(
+            transport,
+            sleep: _ => { },
+            hotkeyProvider: () => TestHotkey,
+            ecHidReadTimeout: () =>
+            {
+                ecHidReadCalls++;
+                return (100, 30);
+            },
+            ecHidWriteTimeout: (_, _) =>
+            {
+                ecHidWriteCalls++;
+                return true;
+            },
+            ecHidVersionProvider: () => ecHidVersion);
+
+        // EC HID below 0.6 (or missing) must NEVER be invoked; all reads/writes route through APGeAction WMI.
+        Assert.Equal(AcerWmiManager.KeyboardBacklightPath.Wmi, service.GetKeyboardBacklightPath());
+        Assert.Equal(false, service.GetKeyboardAutoOff());
+        Assert.Equal(KeyboardAutoOffWriteStatus.Applied, service.SetKeyboardAutoOffDetailed(true));
+        Assert.Equal(true, service.GetKeyboardAutoOff());
+        Assert.Equal(KeyboardAutoOffWriteStatus.Applied, service.SetKeyboardAutoOffDetailed(false));
+        Assert.Equal(false, service.GetKeyboardAutoOff());
+        Assert.Equal(0, ecHidReadCalls);
+        Assert.Equal(0, ecHidWriteCalls);
+        Assert.NotEmpty(transport.ActionReads);
+        Assert.Equal(2, transport.ActionWrites.Count);
+
+        // Non-zero WMI status byte must be rejected (and must not accept guessed 0x84 fallback when SMBIOS/registry lack hotkey).
+        var badStatusTransport = new FakeBacklightWmiTransport
+        {
+            ActionClassPresent = true,
+            ActionReader = input => input == TestKeyboardReadInput
+                ? (100UL << 32) | (30UL << 40) | 0x01UL // status byte = 1 (error)
+                : null
+        };
+        var fallbackService = new AcerKeyboardBacklightService(
+            badStatusTransport,
+            sleep: _ => { },
+            ecHidReadTimeout: () => null,
+            smbiosHotkeyProvider: () => null,
+            ecHidVersionProvider: () => ecHidVersion,
+            registryHotkeyProvider: () => null);
+
+        Assert.Null(fallbackService.GetWmiKeyboardBacklight());
+        Assert.Null(fallbackService.GetKeyboardAutoOff());
+        Assert.Equal(KeyboardAutoOffWriteStatus.TransportUnavailable, fallbackService.SetKeyboardAutoOffDetailed(true));
+        Assert.Empty(badStatusTransport.ActionWrites);
+    }
+
     // -------------------------------------------------------------------------
     // 4. NHelperEngine 4-zone RGB & KbTimeoutRefused latching semantics
     // -------------------------------------------------------------------------

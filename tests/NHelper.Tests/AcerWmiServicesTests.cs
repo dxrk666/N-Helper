@@ -36,7 +36,7 @@ public class AcerWmiServicesTests
         transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0xBEEF_0BB8_07UL;             // (raw >> 8) & 0xFFFF = 0x0BB8 (3000)
         transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = 0xCAFE_0D48_01UL;             // (raw >> 8) & 0xFFFF = 0x0D48 (3400)
         transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = 0xDEAD_0041_03UL; // (raw >> 8) & 0xFF = 0x41 (65)
-        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackA] = 0x0000_0050_00UL;
+        transport.SensorValues[AcerWmiProtocol.Gpu2FanRpm] = 0x0000_0960_00UL;            // 2400 RPM on GPU2 fan
         transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 0x0000_0055_00UL;
 
         var service = new AcerFanTelemetryService(transport);
@@ -44,7 +44,7 @@ public class AcerWmiServicesTests
         var telemetry = service.GetSystemTelemetry();
 
         Assert.Equal((72, 3000, 65, 3400), telemetry);
-        Assert.DoesNotContain(AcerWmiProtocol.GpuTemperatureFallbackA, transport.SensorReads);
+        Assert.DoesNotContain(AcerWmiProtocol.Gpu2FanRpm, transport.SensorReads);
         Assert.DoesNotContain(AcerWmiProtocol.GpuTemperatureFallbackB, transport.SensorReads);
         Assert.Equal(0, transport.InvalidateGamingCalls);
     }
@@ -52,51 +52,54 @@ public class AcerWmiServicesTests
     [Theory]
     [InlineData(null)]
     [InlineData(0x0001_0000_01UL)]
-    public void FanTelemetry_GetSystemTelemetry_PrimaryZeroOrNull_ReadsFallbackAAndSkipsFallbackB(ulong? primaryRaw)
+    public void FanTelemetry_GetSystemTelemetry_PrimaryZeroOrNull_ReadsFallbackBAndSkipsGpu2FanRpm(ulong? primaryRaw)
     {
         var transport = new FakeAcerWmiTransport();
         transport.SensorValues[AcerWmiProtocol.CpuTemperature] = 0x0046_01UL;
         transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0x09C4_01UL;
         transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = 0x0AF0_01UL;
         transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = primaryRaw;
-        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackA] = 0x1234_003E_02UL; // 62
-        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 0x9999_0044_04UL;
+        transport.SensorValues[AcerWmiProtocol.Gpu2FanRpm] = 0x0960_00UL; // 2400 RPM -> must NOT be read as GPU temp
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 0x9999_0044_04UL; // 68
 
         var service = new AcerFanTelemetryService(transport);
 
         var telemetry = service.GetSystemTelemetry();
 
-        Assert.Equal((70, 2500, 62, 2800), telemetry);
+        Assert.Equal((70, 2500, 68, 2800), telemetry);
         Assert.Contains(AcerWmiProtocol.GpuTemperaturePrimary, transport.SensorReads);
-        Assert.Contains(AcerWmiProtocol.GpuTemperatureFallbackA, transport.SensorReads);
-        Assert.DoesNotContain(AcerWmiProtocol.GpuTemperatureFallbackB, transport.SensorReads);
+        Assert.DoesNotContain(AcerWmiProtocol.Gpu2FanRpm, transport.SensorReads);
+        Assert.Contains(AcerWmiProtocol.GpuTemperatureFallbackB, transport.SensorReads);
     }
 
-    [Theory]
-    [InlineData(null, null)]
-    [InlineData(null, 0x0002_0000_01UL)]
-    [InlineData(0x0003_0000_02UL, null)]
-    [InlineData(0x0003_0000_02UL, 0x0004_0000_03UL)]
-    public void FanTelemetry_GetSystemTelemetry_PrimaryAndFallbackAZeroOrNull_ReadsFallbackB(
-        ulong? primaryRaw,
-        ulong? fallbackARaw)
+    [Fact]
+    public void GetSystemTelemetry_ZeroPrimaryGpuTemp_Skips0x0901WhenGpu2Present_OrUses0x0B01()
     {
+        // Case 1: 0x0A01 returns 0, 0x0901 carries GPU2 Fan RPM (2400 << 8, low byte 0x60 = 96), 0x0B01 has GPU2 temp 58 C.
         var transport = new FakeAcerWmiTransport();
-        transport.SensorValues[AcerWmiProtocol.CpuTemperature] = 0x0040_00UL;
-        transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0x07D0_00UL;
-        transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = 0x0898_00UL;
-        transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = primaryRaw;
-        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackA] = fallbackARaw;
-        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 0x5555_0044_09UL; // 68
+        transport.SensorValues[AcerWmiProtocol.CpuTemperature] = 0x0042_00UL;        // 66 C
+        transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0x0898_00UL;             // 2200 RPM
+        transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = 0x0960_00UL;             // 2400 RPM
+        transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = 0x0000_00UL; // 0 C
+        transport.SensorValues[AcerWmiProtocol.Gpu2FanRpm] = 2400UL << 8;            // 0x0901 = GPU2 Fan RPM
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 58UL << 8; // 0x0B01 = 58 C
 
         var service = new AcerFanTelemetryService(transport);
-
         var telemetry = service.GetSystemTelemetry();
 
-        Assert.Equal((64, 2000, 68, 2200), telemetry);
+        Assert.Equal((66, 2200, 58, 2400), telemetry);
         Assert.Contains(AcerWmiProtocol.GpuTemperaturePrimary, transport.SensorReads);
-        Assert.Contains(AcerWmiProtocol.GpuTemperatureFallbackA, transport.SensorReads);
         Assert.Contains(AcerWmiProtocol.GpuTemperatureFallbackB, transport.SensorReads);
+        Assert.DoesNotContain(AcerWmiProtocol.Gpu2FanRpm, transport.SensorReads);
+
+        // Case 2: Both 0x0A01 and 0x0B01 are 0 (e.g. sleeping dGPU) while 0x0901 is non-zero -> GPU temp stays 0, never 96.
+        transport.SensorReads.Clear();
+        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = 0x0000_00UL;
+
+        var sleepingTelemetry = service.GetSystemTelemetry();
+
+        Assert.Equal(0, sleepingTelemetry.GpuTemp);
+        Assert.DoesNotContain(AcerWmiProtocol.Gpu2FanRpm, transport.SensorReads);
     }
 
     [Theory]
@@ -112,7 +115,7 @@ public class AcerWmiServicesTests
         transport.SensorValues[AcerWmiProtocol.CpuFanRpm] = 0x0834_01UL;      // 2100
         transport.SensorValues[AcerWmiProtocol.GpuFanRpm] = gpuRpmRaw;
         transport.SensorValues[AcerWmiProtocol.GpuTemperaturePrimary] = gpuTempRaw;
-        transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackA] = gpuTempRaw;
+        transport.SensorValues[AcerWmiProtocol.Gpu2FanRpm] = 2400UL << 8;
         transport.SensorValues[AcerWmiProtocol.GpuTemperatureFallbackB] = gpuTempRaw;
 
         var service = new AcerFanTelemetryService(transport);
@@ -515,9 +518,9 @@ public class AcerWmiServicesTests
     }
 
     [Theory]
-    [InlineData(0x00UL << 48 | 0x1234UL, true, false)]
-    [InlineData(0x01UL << 48 | 0x1234UL, true, true)]
-    [InlineData(0xFFUL << 48 | 0x1234UL, false, false)]
+    [InlineData(0x00UL << 48 | 0x1200UL, true, false)]
+    [InlineData(0x01UL << 48 | 0x1200UL, true, true)]
+    [InlineData(0xFFUL << 48 | 0x1200UL, false, false)]
     public void DisplayMux_GetLcdOverdrive_DecodesPayload(ulong rawPayload, bool expectedSupported, bool expectedOn)
     {
         var transport = new FakeAcerWmiTransport();
@@ -529,6 +532,48 @@ public class AcerWmiServicesTests
 
         Assert.NotNull(result);
         Assert.Equal((expectedSupported, expectedOn), result!.Value);
+    }
+
+    [Theory]
+    [InlineData(0x0001_0000_0000_0001UL)]
+    [InlineData(0x0000_0000_0000_0001UL)]
+    [InlineData(0xFFFFFFFFUL)]
+    [InlineData(0x0001_0000_0000_00E1UL)]
+    public void GetLcdOverdrive_NonZeroStatusByte_ReturnsNull(ulong rawPayload)
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery)] = rawPayload;
+
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        Assert.Null(service.GetLcdOverdrive());
+        Assert.False(AcerWmiProtocol.LcdOverdriveSupported(rawPayload));
+        Assert.False(AcerWmiProtocol.LcdOverdriveOn(rawPayload));
+    }
+
+    [Fact]
+    public void GpuMuxState_AutomaticDdsBit_SuppressesRebootMux()
+    {
+        // DDS-capable laptop advertising Automatic (bit 2 = 0x04) with stored mode 3 (Automatic)
+        var ddsState = new GpuMuxState(Mask: 7, Mode: 3);
+        Assert.True(ddsState.HasAutomaticDds);
+        Assert.True(ddsState.Supported);
+        Assert.True(ddsState.Automatic);
+        Assert.False(ddsState.Supported && !ddsState.HasAutomaticDds);
+
+        // ANV15-51 ZYQ reports Mask=7 but invalid Mode=0xFF -> Supported is false
+        var anv15Zyq = new GpuMuxState(Mask: 7, Mode: 0xFF);
+        Assert.True(anv15Zyq.HasAutomaticDds);
+        Assert.False(anv15Zyq.Supported);
+        Assert.False(anv15Zyq.Automatic);
+        Assert.False(anv15Zyq.Supported && !anv15Zyq.HasAutomaticDds);
+
+        // Reboot-based BIOS MUX without DDS bit (Mask=3, Mode=1 Hybrid) -> Supported and not suppressed
+        var rebootMux = new GpuMuxState(Mask: 3, Mode: 1);
+        Assert.False(rebootMux.HasAutomaticDds);
+        Assert.True(rebootMux.Supported);
+        Assert.False(rebootMux.Automatic);
+        Assert.True(rebootMux.Supported && !rebootMux.HasAutomaticDds);
     }
 
     [Fact]
@@ -933,6 +978,36 @@ public class AcerWmiServicesTests
             [PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance],
             surface.SupportedProfiles);
         Assert.Equal(AcerActionFunction.Unknown, surface.ActionFunction);
+    }
+
+    [Theory]
+    [InlineData(0xFFFFFFFFUL)]
+    [InlineData(0x00003301UL)]
+    [InlineData(0x00007301UL)]
+    public void ReadSupportedProfiles_NonZeroStatusByte_ReturnsEmptyAndTriggersBaselineFallback(ulong errorRaw)
+    {
+        var transport = new FakeAcerWmiTransport
+        {
+            ActionClassPresent = false
+        };
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] =
+        [
+            AcerWmiProtocol.GetGamingMiscSetting,
+            AcerWmiProtocol.SetGamingMiscSetting
+        ];
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SupportedProfilesSetting)] = errorRaw;
+
+        // Non-zero status byte must NOT decode garbage Turbo/Eco bits from upper bytes.
+        var direct = AcerCapabilitiesProvider.ReadSupportedProfiles(transport);
+        Assert.Empty(direct);
+
+        // ProbeWmi falls back cleanly to the controlled Nitro baseline [Quiet, Balanced, Performance].
+        var surface = AcerCapabilitiesProvider.ProbeWmi(transport);
+        Assert.Equal(
+            [PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance],
+            surface.SupportedProfiles);
+        Assert.DoesNotContain(PowerProfile.Turbo, surface.SupportedProfiles);
+        Assert.DoesNotContain(PowerProfile.Eco, surface.SupportedProfiles);
     }
 
     [Fact]

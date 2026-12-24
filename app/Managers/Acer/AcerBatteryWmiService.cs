@@ -56,32 +56,43 @@ internal sealed class AcerBatteryWmiService
     }
 
     /// <summary>
-    /// Whether the first battery can calibrate and whether it is doing so now, or null when the
-    /// model does not answer. The function list carries one bit per feature: bit 0 is the 80 %
-    /// charge limit and bit 1 is calibration. Calibration itself runs in the embedded controller:
-    /// enabling it drains the pack to empty and charges it back to full, which relearns capacity.
+    /// Reads both the 80% battery charge limit (bit 0, slot 0) and battery calibration (bit 1, slot 1)
+    /// capabilities and active states from a single <c>GetBatteryHealthControlStatus</c> WMI call,
+    /// or returns <see langword="null"/> when <c>BatteryControl</c> is absent or fails.
     /// </summary>
-    public (bool Supported, bool Active)? GetBatteryCalibration()
+    public BatteryHealthStatus? GetBatteryHealthControlStatus()
     {
-        return _transport.ExecuteLocked<(bool Supported, bool Active)?>(() =>
+        return _transport.ExecuteLocked<BatteryHealthStatus?>(() =>
         {
             try
             {
                 var status = _transport.GetBatteryHealthControlStatus(AcerWmiProtocol.BatteryNumber, 1);
                 if (status is not { } raw) return null;
 
-                var supported = (raw.FunctionList & AcerWmiProtocol.BatteryCalibrationMask) != 0;
-                var active = raw.FunctionStatuses is { Length: > 1 } && raw.FunctionStatuses[1] == 1;
-                return (supported, active);
+                return BatteryCalibrationManager.ParseBatteryHealthStatus(
+                    rawReturn: null,
+                    rawList: raw.FunctionList,
+                    rawStatus: raw.FunctionStatuses);
             }
             catch (Exception ex)
             {
-                Logger.Warn("WMI: could not read the battery calibration state.", ex);
+                Logger.Warn("WMI: could not read the battery health control status.", ex);
                 _transport.InvalidateBattery();
                 return null;
             }
         });
     }
+
+    /// <summary>
+    /// Whether the first battery can calibrate and whether it is doing so now, or null when the
+    /// model does not answer. The function list carries one bit per feature: bit 0 is the 80 %
+    /// charge limit and bit 1 is calibration. Calibration itself runs in the embedded controller:
+    /// enabling it drains the pack to empty and charges it back to full, which relearns capacity.
+    /// </summary>
+    public (bool Supported, bool Active)? GetBatteryCalibration() =>
+        GetBatteryHealthControlStatus() is { ProbeSucceeded: true } status
+            ? (status.CalibrationSupported, status.CalibrationRunning)
+            : null;
 
     /// <summary>Starts or stops the controller's own calibration. The write is the same call as the
     /// charge limit, with the calibration bit instead of the health bit.</summary>

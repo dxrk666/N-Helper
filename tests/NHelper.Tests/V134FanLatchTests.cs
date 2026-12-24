@@ -60,6 +60,57 @@ public class V134FanLatchTests
     }
 
     [Fact]
+    public async Task FanTopology_SysFansReported_ExcludedFromBehaviorControlMask()
+    {
+        // CPU (0x02) | SYS1 (0x08) | GPU1 (0x20) | SYS2 (0x80) = 0xAA in bits 24..39
+        const ulong sysAndCpuGpuRaw = 0xAA000000UL;
+        Assert.True(AcerWmiProtocol.TryParseFanTopology(sysAndCpuGpuRaw, out var topo));
+
+        // Informational SYS1/SYS2 flags remain parsed on AcerFanTopology
+        Assert.True(topo.HasCpu);
+        Assert.True(topo.HasGpu1);
+        Assert.False(topo.HasGpu2);
+        Assert.True(topo.HasSys1);
+        Assert.True(topo.HasSys2);
+        Assert.True(topo.HasAnyFan);
+        Assert.True(topo.HasControllableFan);
+
+        // Behavior control mask excludes SYS1 (0x02) and SYS2 (0x04), keeping only CPU | GPU1 = 0x09
+        Assert.Equal(0x09u, topo.ControlMask);
+        Assert.Equal(0x09u, topo.BehaviorMask);
+        Assert.Equal(0x410009UL, AcerWmiProtocol.BuildFanBehaviorPayload(FanBehaviorMode.Auto, topo.BehaviorMask));
+        Assert.Equal(0x410009UL, AcerWmiProtocol.BuildFanBehaviorPayload(FanBehaviorMode.Auto, AcerWmiProtocol.FanMaskAllKnown & ~AcerWmiProtocol.FanMaskGpu2));
+
+        // TryInterpretAutoReadback ignores zero or arbitrary SYS1/SYS2 bits (bits 10..13)
+        Assert.Equal(true, AcerFanTelemetryService.TryInterpretAutoReadback(0x4100UL, topo.BehaviorMask)); // SYS1=0, SYS2=0
+        Assert.Equal(true, AcerFanTelemetryService.TryInterpretAutoReadback(0x4500UL, topo.BehaviorMask)); // SYS1=1, SYS2=0
+        Assert.Equal(true, AcerFanTelemetryService.TryInterpretAutoReadback(0x5500UL, topo.BehaviorMask)); // SYS1=1, SYS2=1
+        Assert.Equal(true, AcerFanTelemetryService.TryInterpretAutoReadback(0x7D00UL, topo.BehaviorMask)); // SYS1=3, SYS2=3
+        Assert.Equal(true, AcerFanTelemetryService.TryInterpretAutoReadback(0x7D00UL, AcerWmiProtocol.FanBehaviorQueryAll));
+        Assert.Equal(false, AcerFanTelemetryService.TryInterpretAutoReadback(0xC500UL, topo.BehaviorMask)); // GPU1=3 mismatch still caught
+
+        // End-to-end SetFansAsync(Auto) writes 0x410009, queries 0x09, and accepts arbitrary SYS bits on readback without retrying
+        var transport = new FakeWmiTransport();
+        transport.SensorValues[AcerWmiProtocol.FanTopologyQuery] = sysAndCpuGpuRaw;
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] =
+        [
+            AcerWmiProtocol.SetGamingFanBehavior,
+            AcerWmiProtocol.GetGamingFanBehavior
+        ];
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingFanBehavior, 0x09u)] = 0x7D00UL;
+
+        var service = new AcerFanTelemetryService(transport, delayAsync: (_, _) => Task.CompletedTask);
+        Assert.True(await service.SetFansAsync(FanProfile.Auto));
+
+        Assert.Equal(
+            new[] { (AcerWmiProtocol.SetGamingFanBehavior, 0x410009UL) },
+            transport.GamingInvocations);
+        Assert.Equal(
+            new[] { (AcerWmiProtocol.GetGamingFanBehavior, 0x09u, false) },
+            transport.GamingMethodReadCalls);
+    }
+
+    [Fact]
     public async Task Case1_Anv1641Topology_Writes09BehaviorPayloads_AndWritesSpeedsOnlyToCpuAndGpuBWith30msSettleOutsideGate()
     {
         var transport = new FakeWmiTransport();

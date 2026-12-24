@@ -238,7 +238,9 @@ internal sealed class AcerFanTelemetryService
         if ((value & AcerWmiProtocol.ByteMask) != 0)
             return null;
 
-        var mask = queryMask & AcerWmiProtocol.FanMaskAllKnown;
+        // Only CPU (0x01), GPU1 (0x08), and GPU2 (0x10) are controllable fan channels;
+        // SYS1/SYS2 bits (0x02/0x04 in mask, bits 10..13 in output) are ignored.
+        var mask = queryMask & AcerWmiProtocol.FanMaskControllable;
         if (mask == 0)
             return null;
 
@@ -247,57 +249,16 @@ internal sealed class AcerFanTelemetryService
             return null;
 
         var cpuMode = (int)((value >> 8) & 0x03);
-        var sys1Mode = (int)((value >> 10) & 0x03);
-        var sys2Mode = (int)((value >> 12) & 0x03);
         var gpu1Mode = (int)((value >> 14) & 0x03);
         var gpu2Mode = (int)((value >> 16) & 0x03);
 
-        // Legacy combined query 0x0F is used on both 2-fan (CPU+GPU1, where SYS1/SYS2 read 0)
-        // and 4-fan (CPU+SYS1+SYS2+GPU1) models. Require both CPU and GPU1 to confirm Auto,
-        // while treating any active Max/Custom (2 or 3) bit as a mismatch.
-        if (mask == AcerWmiProtocol.FanBehaviorQueryAll)
-        {
-            if (cpuMode is 2 or 3 || gpu1Mode is 2 or 3)
-                return false;
-
-            if (cpuMode == 1 && gpu1Mode == 1)
-            {
-                if (sys1Mode is 2 or 3 || sys2Mode is 2 or 3)
-                    return false;
-                return true;
-            }
-
-            return null;
-        }
-
         bool anyMismatch = false;
         bool allAuto = true;
-        bool unexpectedSysBits = false;
 
         if ((mask & AcerWmiProtocol.FanMaskCpu) != 0)
         {
             if (cpuMode is 2 or 3) anyMismatch = true;
             else if (cpuMode != 1) allAuto = false;
-        }
-
-        if ((mask & AcerWmiProtocol.FanMaskSys1) != 0)
-        {
-            if (sys1Mode is 2 or 3) anyMismatch = true;
-            else if (sys1Mode != 1) allAuto = false;
-        }
-        else if (sys1Mode != 0)
-        {
-            unexpectedSysBits = true;
-        }
-
-        if ((mask & AcerWmiProtocol.FanMaskSys2) != 0)
-        {
-            if (sys2Mode is 2 or 3) anyMismatch = true;
-            else if (sys2Mode != 1) allAuto = false;
-        }
-        else if (sys2Mode != 0)
-        {
-            unexpectedSysBits = true;
         }
 
         if ((mask & AcerWmiProtocol.FanMaskGpu1) != 0)
@@ -314,8 +275,6 @@ internal sealed class AcerFanTelemetryService
 
         if (anyMismatch)
             return false;
-        if (unexpectedSysBits)
-            return null;
 
         return allAuto ? true : null;
     }
@@ -373,10 +332,10 @@ internal sealed class AcerFanTelemetryService
 
     private static ulong? GetAlternateAutoPayload(AcerFanTopology? topology, ulong appliedPayload)
     {
-        if (topology is not { } topo)
+        if (topology is not { HasControllableFan: true } topo)
             return null;
 
-        var topologyPayload = AcerWmiProtocol.BuildFanBehaviorPayload(FanBehaviorMode.Auto, topo.BehaviorMask);
+        var topologyPayload = AcerWmiProtocol.BuildFanBehaviorPayload(FanBehaviorMode.Auto, topo.ControlMask);
         if (topologyPayload == AcerWmiProtocol.FanBehaviorAuto)
             return null;
 
@@ -417,8 +376,8 @@ internal sealed class AcerFanTelemetryService
         AcerFanTopology? topology)
     {
         var legacyPayload = LegacyBehaviorPayload(mode);
-        var primaryPayload = topology is { } topo
-            ? AcerWmiProtocol.BuildFanBehaviorPayload(mode, topo.BehaviorMask)
+        var primaryPayload = topology is { HasControllableFan: true } topo
+            ? AcerWmiProtocol.BuildFanBehaviorPayload(mode, topo.ControlMask)
             : legacyPayload;
 
         var primaryStatus = InvokeFanBehaviorDetailedLocked(primaryPayload);
@@ -526,7 +485,7 @@ internal sealed class AcerFanTelemetryService
 
     private AutoReadbackOutcome ReadAutoFanBehaviorLocked(AcerFanTopology? topology)
     {
-        if (topology is { } topo)
+        if (topology is { HasControllableFan: true } topo)
             return ReadAutoFanBehaviorWithTopologyLocked(topo);
 
         var allRaw = _transport.ReadGamingMethod(
@@ -778,7 +737,9 @@ internal sealed class AcerFanTelemetryService
 
         if (shouldLog)
         {
-            var primaryQuery = topology?.BehaviorMask ?? AcerWmiProtocol.FanBehaviorQueryAll;
+            var primaryQuery = topology is { HasControllableFan: true } topo
+                ? topo.ControlMask
+                : AcerWmiProtocol.FanBehaviorQueryAll;
             Logger.Info(
                 $"WMI: GetGamingFanBehavior(0x{primaryQuery:X}) failed and fallback " +
                 $"0x{AcerWmiProtocol.FanBehaviorQueryCpu:X} returned {(cpuRaw is { } r ? $"0x{r:X}" : "null")} " +
@@ -801,7 +762,6 @@ internal sealed class AcerFanTelemetryService
                     var gpuRpm = ReadSensor(AcerWmiProtocol.GpuFanRpm, AcerWmiProtocol.WordMask);
 
                     var gpuTemp = ReadSensor(AcerWmiProtocol.GpuTemperaturePrimary, AcerWmiProtocol.ByteMask);
-                    if (gpuTemp is null or 0) gpuTemp = ReadSensor(AcerWmiProtocol.GpuTemperatureFallbackA, AcerWmiProtocol.ByteMask);
                     if (gpuTemp is null or 0) gpuTemp = ReadSensor(AcerWmiProtocol.GpuTemperatureFallbackB, AcerWmiProtocol.ByteMask);
 
                     if (cpuTemp == null && cpuRpm == null && gpuTemp == null && gpuRpm == null)
@@ -877,12 +837,12 @@ internal sealed class AcerFanTelemetryService
                         AcerWmiProtocol.CpuFanRpm, AcerWmiProtocol.WordMask);
                     AddSensorProbe(probes, "gpuTemperaturePrimary",
                         AcerWmiProtocol.GpuTemperaturePrimary, AcerWmiProtocol.ByteMask);
-                    AddSensorProbe(probes, "gpuTemperatureFallbackA",
-                        AcerWmiProtocol.GpuTemperatureFallbackA, AcerWmiProtocol.ByteMask);
                     AddSensorProbe(probes, "gpuTemperatureFallbackB",
                         AcerWmiProtocol.GpuTemperatureFallbackB, AcerWmiProtocol.ByteMask);
                     AddSensorProbe(probes, "gpuFanRpm",
                         AcerWmiProtocol.GpuFanRpm, AcerWmiProtocol.WordMask);
+                    AddSensorProbe(probes, "gpu2FanRpm",
+                        AcerWmiProtocol.Gpu2FanRpm, AcerWmiProtocol.WordMask);
                     result["sensorProbes"] = probes;
                 }
             }
@@ -927,13 +887,15 @@ internal sealed class AcerFanTelemetryService
                 logFailure: false);
             if (rawValue is not { } raw) return null;
 
-            var bitmap = (int)((raw >> 8) & 0xFF);
+            var statusOk = (raw & AcerWmiProtocol.ByteMask) == 0;
+            var bitmap = statusOk ? (int)((raw >> 8) & 0xFF) : 0;
             return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["raw"] = raw,
+                ["statusOk"] = statusOk,
                 ["bitmap"] = bitmap,
                 ["turboBit"] = AcerWmiProtocol.TurboProfileBit,
-                ["turboSupported"] = (bitmap & (1 << AcerWmiProtocol.TurboProfileBit)) != 0
+                ["turboSupported"] = statusOk && (bitmap & (1 << AcerWmiProtocol.TurboProfileBit)) != 0
             };
         }
         catch (Exception ex)

@@ -1,3 +1,5 @@
+using System.Threading.Tasks;
+using NHelper.Engine;
 using NHelper.Managers;
 using Xunit;
 
@@ -119,5 +121,58 @@ public class BatteryCalibrationTests
         // Two consecutive confirmed stopped reads complete the session.
         Assert.False(BatteryCalibrationManager.ShouldCompleteSession(stopped, ref consecutive));
         Assert.True(BatteryCalibrationManager.ShouldCompleteSession(stopped, ref consecutive));
+    }
+
+    [Fact]
+    public async Task SecondaryProbe_BatteryLimit80Unsupported_ExposesFlagFalse()
+    {
+        using var engine = NHelperEngine.CreateUninitializedForTest();
+
+        // Fail-closed from the very start before async secondary probe completes (no true window).
+        Assert.False(engine.BatteryLimit80Supported);
+        Assert.False(engine.CalibrationSupported);
+
+        // Case 1: uFunctionList == 0 -> both BatteryLimit80Supported and CalibrationSupported stay false.
+        var emptyMaskStatus = BatteryCalibrationManager.ParseBatteryHealthStatus(
+            rawReturn: new byte[] { 0, 0 },
+            rawList: (byte)0x00,
+            rawStatus: new byte[] { 0, 0, 0, 0, 0 });
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(
+                GetBatteryHealthControlStatus: () => emptyMaskStatus));
+
+        Assert.False(engine.BatteryLimit80Supported);
+        Assert.False(engine.CalibrationSupported);
+
+        // Case 2: uFunctionList == 0x03 -> both supported, then BatteryControl failure (null) resets both to false.
+        var bothSupported = BatteryCalibrationManager.ParseBatteryHealthStatus(
+            rawReturn: new byte[] { 0, 0 },
+            rawList: (byte)0x03,
+            rawStatus: new byte[] { 1, 0, 0, 0, 0 });
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(
+                GetBatteryHealthControlStatus: () => bothSupported));
+
+        Assert.True(engine.BatteryLimit80Supported);
+        Assert.True(engine.CalibrationSupported);
+
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(
+                GetBatteryHealthControlStatus: () => null));
+
+        Assert.False(engine.BatteryLimit80Supported);
+        Assert.False(engine.CalibrationSupported);
+
+        // Case 3: uFunctionList == 0x01 (only 80% charge limit advertised, no calibration).
+        var limitOnly = BatteryCalibrationManager.ParseBatteryHealthStatus(
+            rawReturn: new byte[] { 0, 0 },
+            rawList: (byte)0x01,
+            rawStatus: new byte[] { 1, 0, 0, 0, 0 });
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(
+                GetBatteryHealthControlStatus: () => limitOnly));
+
+        Assert.True(engine.BatteryLimit80Supported);
+        Assert.False(engine.CalibrationSupported);
     }
 }

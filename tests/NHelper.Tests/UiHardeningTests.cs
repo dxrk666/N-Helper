@@ -782,6 +782,263 @@ public class UiHardeningTests
     }
 
     [Fact]
+    public void MainPopupForm_BatteryLimit80Unsupported_GatesToggleAndCardCleanly()
+    {
+        RunOnSta(() =>
+        {
+            using var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: false);
+            Assert.False(engine.BatteryLimit80Supported);
+            Assert.False(engine.CalibrationSupported);
+
+            using var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false);
+            popup.ShowInTaskbar = false;
+            popup.StartPosition = FormStartPosition.Manual;
+            popup.Location = new Point(-32000, -32000);
+            popup.Show();
+            var secBattery = GetPrivateField<Panel>(popup, "_secBattery");
+            var batteryCard = GetPrivateField<Panel>(popup, "_batteryCard");
+            var lblBatLimit = GetPrivateField<Label>(popup, "_lblBatLimit");
+            var tglBat80 = GetPrivateField<NToggle>(popup, "_tglBat80");
+            var btnCalibrate = GetPrivateField<NTileButton>(popup, "_btnCalibrate");
+
+            // Neither 80% limit nor calibration supported -> card hidden, toggle/calibrate hidden & disabled, header kept
+            Assert.False(batteryCard.Visible);
+            Assert.False(lblBatLimit.Visible);
+            Assert.False(tglBat80.Visible);
+            Assert.False(tglBat80.Enabled);
+            Assert.False(btnCalibrate.Visible);
+            Assert.False(btnCalibrate.Enabled);
+            int collapsedHeight = secBattery.Height;
+
+            // Calibration only -> card shown, 80% toggle still hidden/disabled, calibrate button expanded cleanly inside card
+            engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+                new NHelperEngine.SecondaryHardwareProbeDeps(
+                    GetBatteryHealthControlStatus: () => BatteryCalibrationManager.ParseBatteryHealthStatus(
+                        new byte[] { 0, 0 }, (byte)0x02, new byte[] { 0, 0, 0, 0, 0 })))
+                .GetAwaiter().GetResult();
+            popup.RefreshFromEngine();
+
+            Assert.True(batteryCard.Visible);
+            Assert.False(lblBatLimit.Visible);
+            Assert.False(tglBat80.Visible);
+            Assert.False(tglBat80.Enabled);
+            Assert.True(btnCalibrate.Visible);
+            Assert.True(btnCalibrate.Enabled);
+            Assert.True(secBattery.Height > collapsedHeight);
+            Assert.True(btnCalibrate.Right <= batteryCard.ClientSize.Width);
+
+            // Both 80% limit and calibration supported -> both visible and non-overlapping
+            engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+                new NHelperEngine.SecondaryHardwareProbeDeps(
+                    GetBatteryHealthControlStatus: () => BatteryCalibrationManager.ParseBatteryHealthStatus(
+                        new byte[] { 0, 0 }, (byte)0x03, new byte[] { 1, 0, 0, 0, 0 })))
+                .GetAwaiter().GetResult();
+            popup.RefreshFromEngine();
+
+            Assert.True(batteryCard.Visible);
+            Assert.True(lblBatLimit.Visible);
+            Assert.True(tglBat80.Visible);
+            Assert.True(tglBat80.Enabled);
+            Assert.True(btnCalibrate.Visible);
+            Assert.True(btnCalibrate.Enabled);
+            Assert.True(tglBat80.Right <= btnCalibrate.Left);
+        });
+    }
+
+    [Fact]
+    public void MainPopupForm_ComputeAnchoredTop_PinsBottomOnExpandCollapseAndClampsAtTop()
+    {
+        var wa = new Rectangle(0, 0, 1920, 1140);
+        const int margin = 12;
+
+        // 1) Expansion (+58px): bottom stays pinned at wa.Bottom - margin.
+        int prevHeight = 600;
+        int initialTop = wa.Bottom - prevHeight - margin;
+        int expandedHeight = prevHeight + 58;
+        int expandedTop = MainPopupForm.ComputeAnchoredTop(initialTop, prevHeight, expandedHeight, wa, margin);
+        Assert.Equal(initialTop - 58, expandedTop);
+        Assert.Equal(wa.Bottom - margin, expandedTop + expandedHeight);
+
+        // 2) Collapse (-45px): bottom stays pinned at wa.Bottom - margin.
+        int collapsedHeight = expandedHeight - 45;
+        int collapsedTop = MainPopupForm.ComputeAnchoredTop(expandedTop, expandedHeight, collapsedHeight, wa, margin);
+        Assert.Equal(expandedTop + 45, collapsedTop);
+        Assert.Equal(wa.Bottom - margin, collapsedTop + collapsedHeight);
+
+        // 3) Tall-window top clamping: never rises above wa.Top + margin (including non-zero wa.Top).
+        var shortWa = new Rectangle(0, 48, 1920, 680);
+        int oversizedTop = MainPopupForm.ComputeAnchoredTop(currentTop: 72, prevHeight: 620, newHeight: 710, shortWa, margin);
+        Assert.Equal(shortWa.Top + margin, oversizedTop);
+
+        int topClampedFit = MainPopupForm.ComputeAnchoredTop(currentTop: 70, prevHeight: 600, newHeight: 650, shortWa, margin);
+        Assert.Equal(shortWa.Top + margin, topClampedFit);
+
+        // 4) Zero-delta no-op: leaves an in-bounds top unchanged.
+        int sameTop = MainPopupForm.ComputeAnchoredTop(collapsedTop, collapsedHeight, collapsedHeight, wa, margin);
+        Assert.Equal(collapsedTop, sameTop);
+    }
+
+    [Fact]
+    public void MainPopupForm_AsyncBatteryCardExpansionViaStateChanged_ShiftsTopUpWithoutOverflowAndKeepsOffscreenParked()
+    {
+        RunOnSta(() =>
+        {
+            static void PumpUntil(Func<bool> condition, int timeoutMs = 5000)
+            {
+                var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                while (!condition() && DateTime.UtcNow < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(10);
+                }
+                Assert.True(condition(), "Timed out waiting for async UI state update.");
+            }
+
+            static NHelperEngine.SecondaryHardwareProbeDeps MakeDeps(bool batterySupported) =>
+                new(
+                    GetLcdOverdrive: () => (Supported: false, On: false),
+                    GetKeyboardBacklightState: () => (Brightness: 50, TimeoutSeconds: 30),
+                    GetBatteryHealthControlStatus: () => batterySupported
+                        ? BatteryCalibrationManager.ParseBatteryHealthStatus(
+                            new byte[] { 0, 0 }, (byte)0x03, new byte[] { 1, 0, 0, 0, 0 })
+                        : BatteryCalibrationManager.ParseBatteryHealthStatus(
+                            new byte[] { 0, 0 }, (byte)0x00, new byte[] { 0, 0, 0, 0, 0 }),
+                    IsNvidiaDdsSupported: () => true,
+                    ReadDtsCurrentPreset: () => "APO4-Automatic");
+
+            // Part 1: Real visible on-screen popup anchored above the taskbar shifts Top upward when _batteryCard expands.
+            using (var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true))
+            using (var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false))
+            {
+                var batteryCard = GetPrivateField<Panel>(popup, "_batteryCard");
+                var primaryWa = Screen.PrimaryScreen!.WorkingArea;
+
+                popup.ShowInTaskbar = false;
+                popup.StartPosition = FormStartPosition.Manual;
+                popup.Opacity = 0.0;
+                popup.Location = new Point(primaryWa.Left + 40, primaryWa.Top + 40);
+                popup.Show();
+                try
+                {
+                    var wa = Screen.FromControl(popup).WorkingArea;
+                    int margin = (int)Math.Round(10 * (popup.DeviceDpi > 0 ? popup.DeviceDpi / 96f : 1f));
+                    popup.Location = new Point(
+                        Math.Max(wa.Left + margin, wa.Right - popup.Width - margin),
+                        Math.Max(wa.Top + margin, wa.Bottom - popup.Height - margin));
+
+                    Assert.False(batteryCard.Visible);
+                    int initialHeight = popup.Height;
+                    int initialTop = popup.Top;
+                    int initialBottom = popup.Bottom;
+
+                    var expandTask = Task.Run(async () =>
+                    {
+                        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(MakeDeps(batterySupported: true));
+                        ((IAppProfileHost)engine).NotifyStateChanged();
+                    });
+                    PumpUntilCompleted(expandTask);
+                    PumpUntil(() => batteryCard.Visible);
+
+                    Assert.True(popup.Height > initialHeight);
+                    int expectedExpandedTop = MainPopupForm.ComputeAnchoredTop(initialTop, initialHeight, popup.Height, wa, margin);
+                    Assert.Equal(expectedExpandedTop, popup.Top);
+                    if (initialTop > wa.Top + margin)
+                        Assert.True(popup.Top < initialTop);
+                    if (popup.Height <= wa.Height - 2 * margin)
+                    {
+                        Assert.Equal(initialBottom, popup.Bottom);
+                        Assert.True(popup.Bottom <= wa.Bottom);
+                    }
+
+                    // Collapsing back restores exact bottom anchor and height.
+                    var collapseTask = Task.Run(async () =>
+                    {
+                        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(MakeDeps(batterySupported: false));
+                        ((IAppProfileHost)engine).NotifyStateChanged();
+                    });
+                    PumpUntilCompleted(collapseTask);
+                    PumpUntil(() => !batteryCard.Visible);
+
+                    Assert.Equal(initialHeight, popup.Height);
+                    Assert.Equal(initialTop, popup.Top);
+                    Assert.Equal(initialBottom, popup.Bottom);
+                }
+                finally
+                {
+                    popup.Hide();
+                }
+            }
+
+            // Part 2: Offscreen test forms parked at (-32000, -32000) stay parked and never jump onto the screen.
+            using (var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true))
+            using (var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false))
+            {
+                var batteryCard = GetPrivateField<Panel>(popup, "_batteryCard");
+                var offscreen = new Point(-32000, -32000);
+
+                popup.ShowInTaskbar = false;
+                popup.StartPosition = FormStartPosition.Manual;
+                popup.Location = offscreen;
+                popup.Show();
+                try
+                {
+                    Assert.False(batteryCard.Visible);
+                    int initialHeight = popup.Height;
+
+                    var expandTask = Task.Run(async () =>
+                    {
+                        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(MakeDeps(batterySupported: true));
+                        ((IAppProfileHost)engine).NotifyStateChanged();
+                    });
+                    PumpUntilCompleted(expandTask);
+                    PumpUntil(() => batteryCard.Visible);
+
+                    Assert.True(popup.Height > initialHeight);
+                    Assert.Equal(offscreen, popup.Location);
+                }
+                finally
+                {
+                    popup.Hide();
+                }
+            }
+        });
+    }
+
+    [Fact]
+    public async Task NHelperEngine_SecondaryProbe_RunsFastUsbChargingBeforeSlowDtsAndBatteryHealth()
+    {
+        using var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true);
+        var order = new List<string>();
+
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(
+                GetLcdOverdrive: () => { order.Add("Overdrive"); return (Supported: true, On: false); },
+                GetKeyboardBacklightState: () => { order.Add("Keyboard"); return (Brightness: 50, TimeoutSeconds: 30); },
+                GetBatteryHealthControlStatus: () =>
+                {
+                    order.Add("BatteryControl");
+                    return BatteryCalibrationManager.ParseBatteryHealthStatus(
+                        new byte[] { 0, 0 }, (byte)0x03, new byte[] { 1, 0, 0, 0, 0 });
+                },
+                IsNvidiaDdsSupported: () => { order.Add("Dds"); return true; },
+                GetUsbCharging: () => { order.Add("UsbCharging"); return new UsbChargingState(true, 30); },
+                ReadDtsCurrentPreset: () => { order.Add("Dts"); return "APO4-Automatic"; },
+                GetBatteryHealth: () => { order.Add("BatteryHealth"); return null; }));
+
+        int usbIdx = order.IndexOf("UsbCharging");
+        int ddsIdx = order.IndexOf("Dds");
+        int dtsIdx = order.IndexOf("Dts");
+        int batHealthIdx = order.IndexOf("BatteryHealth");
+
+        Assert.True(ddsIdx >= 0 && usbIdx > ddsIdx, $"Expected UsbCharging after Dds: {string.Join(" -> ", order)}");
+        Assert.True(dtsIdx > usbIdx, $"Expected UsbCharging before Dts: {string.Join(" -> ", order)}");
+        Assert.True(batHealthIdx > usbIdx, $"Expected UsbCharging before BatteryHealth: {string.Join(" -> ", order)}");
+        Assert.True(engine.UsbChargingSupported);
+        Assert.True(engine.UsbChargingEnabled);
+        Assert.Equal(30, engine.UsbChargingFloor);
+    }
+
+    [Fact]
     public void MainPopupForm_RefreshAcerServicesStatusAsync_CoalescesOverlappingCallsOnUiThread()
     {
         Loc.SetCaptureOverride(Loc.English);
