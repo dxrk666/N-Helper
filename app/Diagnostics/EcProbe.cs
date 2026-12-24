@@ -180,18 +180,26 @@ public static class EcProbe
             var capabilities = AcerCapabilitiesProvider.Refresh();
 
             result["model"] = capabilities.Model;
+            result["systemFamily"] = capabilities.SystemFamily;
             result["manufacturer"] = capabilities.Manufacturer;
             result["biosVersion"] = capabilities.BiosVersion;
             result["powerModeChannel"] = capabilities.PowerModeChannel.ToString();
             result["canSetPowerMode"] = capabilities.CanSetPowerMode;
+            result["isPowerLimitedOnAc"] = capabilities.IsPowerLimitedOnAc;
             result["wmiGamingClassPresent"] = capabilities.Wmi.GamingClassPresent;
             result["wmiActionClassPresent"] = capabilities.Wmi.ActionClassPresent;
             result["wmiGamingMethods"] = capabilities.Wmi.GamingMethods.ToArray();
             result["wmiSupportedProfiles"] = capabilities.Wmi.SupportedProfiles
                 .Select(profile => profile.ToString()).ToArray();
             result["apgeActionFunction"] = capabilities.Wmi.ActionFunction.ToString();
+            result["wmiAcStatusByte"] = capabilities.WmiPowerLimits?.AcStatusByte;
+            result["wmiAcSufficient"] = capabilities.WmiPowerLimits?.AcSufficient;
+            result["wmiBatteryBoostReady"] = capabilities.WmiPowerLimits?.BatteryBoostReady;
             result["smbiosGamingVersion"] = capabilities.Smbios.GamingVersion;
             result["smbiosOperatingModesListed"] = capabilities.Smbios.OperatingModesListed;
+            result["smbiosAcSupport"] = capabilities.Smbios.AcSupport;
+            result["smbiosTwoAcSupport"] = capabilities.Smbios.TwoAcSupport;
+            result["smbiosPdSupport"] = capabilities.Smbios.PdSupport;
             result["smbiosKeyboardColor"] = capabilities.Smbios.KeyboardColor;
             result["smbiosEcLightBars"] = capabilities.Smbios.HasEcLightBars;
             result["smbiosLedArrayLength"] = capabilities.Smbios.LedArrayLength;

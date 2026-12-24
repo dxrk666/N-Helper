@@ -875,7 +875,7 @@ public static class CpuPowerManager
 
             // The user may have disabled the feature while this request was queued. Never
             // re-apply after that point: the restore may already have run.
-            if (SettingsManager.Get("ManageCpuPower", 0) != 1)
+            if (store.GetInt("ManageCpuPower", 0) != 1)
             {
                 Logger.Info("CPU power: feature is disabled; skipping queued apply.");
                 return;

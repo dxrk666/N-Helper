@@ -48,6 +48,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal const int PowerModeSmuPollingSuppressMs = 1500;
     internal const int AntiThrottleModeSwitchGraceMs = 8000;
     internal const int MaxAutoFanReassertRetries = 5;
+    internal const int DefaultDynamicPowerLimitCoalesceMs = 80;
 
     public const int HotkeyIdDashboard = 1;
     public const int HotkeyIdOverlay = 2;
@@ -81,6 +82,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private bool _hasSavedPowerProfile;
     private bool _hasSavedCoolBoost;
     private int _resumeResetPending;
+    private int _dynamicPowerLimitRunning;
+    private volatile string? _pendingDynamicPowerLimitSource;
+    private int _powerSourceTransitionDepth;
     private (AppFanMode EffectiveMode, bool AntiThrottleActive, bool FansLocked)? _lastLoggedFanState;
     private bool _fanWriteFailureLogged;
     private CancellationTokenSource? _lightingReapplyCts;
@@ -249,6 +253,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<PowerProfile?>? GetEcPowerModeOverrideForTest { get; set; }
     internal Func<bool?>? GetCoolBoostOverrideForTest { get; set; }
     internal Func<PowerProfile, bool, PowerProfile>? ClampModeOverrideForTest { get; set; }
+    internal Func<DynamicPowerLimitsRefreshResult>? RefreshDynamicPowerLimitsOverrideForTest { get; set; }
+    internal Func<PowerProfile, Task<bool>>? EnsureGpuClocksOverrideForTest { get; set; }
+    internal int DynamicPowerLimitCoalesceMsForTest { get; set; } = DefaultDynamicPowerLimitCoalesceMs;
     internal bool HasSavedPowerProfileForTest
     {
         get => _hasSavedPowerProfile;
@@ -1159,17 +1166,24 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
-    private async Task SetPowerModeCoreAsync(
+    private async Task<bool> SetPowerModeCoreAsync(
         PowerProfile requested,
         bool showOsd,
         string trigger,
         bool notifyStateChanged,
         AppFanMode? targetFanMode = null,
-        bool deferAmdSmuReapply = false)
+        bool deferAmdSmuReapply = false,
+        PowerProfile? expectedCurrentProfile = null,
+        bool? expectedAcPower = null,
+        bool abortIfPowerSourceTransitioning = false)
     {
         if (_previewMode && !SkipHostSideEffectsForTest)
         {
-            if (IsDisposed || _stopToken.IsCancellationRequested) return;
+            if (IsDisposed || _stopToken.IsCancellationRequested) return false;
+            if (abortIfPowerSourceTransitioning && Volatile.Read(ref _powerSourceTransitionDepth) > 0) return false;
+            if (expectedAcPower is { } previewExpectedAc && IsAcPower != previewExpectedAc) return false;
+            if (expectedCurrentProfile is { } previewExpectedProfile && CurrentProfile != previewExpectedProfile) return false;
+
             var previewAllowed = GetAllowedModes(IsAcPower);
             var previewClamped = previewAllowed.Contains(requested)
                 ? requested
@@ -1180,7 +1194,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             if (!HasNvidiaGpu) WhisperModeEnabled = false;
             if (notifyStateChanged) StateChanged?.Invoke();
             if (showOsd) ModeOsdRequested?.Invoke(previewClamped, null);
-            return;
+            return true;
         }
 
         var clamped = SkipHostSideEffectsForTest
@@ -1193,7 +1207,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
         catch (OperationCanceledException)
         {
-            return;
+            return false;
         }
 
         bool modeApplied = false;
@@ -1201,7 +1215,11 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         bool onBattery = !IsAcPower;
         try
         {
-            if (IsDisposed || _stopToken.IsCancellationRequested) return;
+            if (IsDisposed || _stopToken.IsCancellationRequested) return false;
+            if (abortIfPowerSourceTransitioning && Volatile.Read(ref _powerSourceTransitionDepth) > 0) return false;
+            if (expectedAcPower is { } expectedAc && IsAcPower != expectedAc) return false;
+            if (expectedCurrentProfile is { } expectedProfile && CurrentProfile != expectedProfile) return false;
+
             onBattery = !IsAcPower;
             CurrentProfile = clamped;
             _hasSavedPowerProfile = true;
@@ -1226,7 +1244,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         catch (OperationCanceledException)
         {
             canceled = true;
-            return;
+            return false;
         }
         catch (Exception ex)
         {
@@ -1250,6 +1268,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         if (notifyStateChanged) StateChanged?.Invoke();
         if (showOsd && OsdToastsEnabled)
             ModeOsdRequested?.Invoke(clamped, null);
+        return true;
     }
 
     public async Task CyclePowerModeAsync()
@@ -2336,8 +2355,48 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     void ITelemetryHost.UpdateAcPower(bool isAcPower) => IsAcPower = isAcPower;
 
+    Task<bool> ITelemetryHost.TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
+        TryRunGpuClockWatchdogAsync(cancellationToken);
+
     Task ITelemetryHost.HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken) =>
         HandleTelemetrySnapshotAsync(snapshot, cancellationToken);
+
+    internal async Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken = default)
+    {
+        if ((IsPreviewMode && EnsureGpuClocksOverrideForTest == null) ||
+            IsDisposed ||
+            cancellationToken.IsCancellationRequested ||
+            _stopToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        if (EnsureGpuClocksOverrideForTest == null && _gpuManager == null)
+            return false;
+
+        if (!await _powerGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            return false;
+
+        try
+        {
+            if (IsDisposed || cancellationToken.IsCancellationRequested || _stopToken.IsCancellationRequested)
+                return false;
+
+            var profile = CurrentProfile;
+            if (EnsureGpuClocksOverrideForTest != null)
+                return await EnsureGpuClocksOverrideForTest(profile).ConfigureAwait(false);
+
+            var gpuManager = _gpuManager;
+            if (gpuManager == null || gpuManager.IsGpuSleeping)
+                return false;
+
+            return await gpuManager.EnsureClocksAppliedAsync(profile).ConfigureAwait(false);
+        }
+        finally
+        {
+            _powerGate.Release();
+        }
+    }
 
     private async Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken ct)
     {
@@ -2694,6 +2753,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     void IInputEventsHost.HandlePowerSourceChanged(bool acOnline) => HandlePowerSourceChanged(acOnline);
 
+    void IInputEventsHost.HandleDynamicPowerLimitChanged(string source) => HandleDynamicPowerLimitChanged(source);
+
     private void HandleSystemResume()
     {
         if (IsDisposed || _cts.IsCancellationRequested) return;
@@ -2802,13 +2863,150 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
+    private DynamicPowerLimitsRefreshResult RefreshDynamicPowerLimitsCore() =>
+        RefreshDynamicPowerLimitsOverrideForTest != null
+            ? RefreshDynamicPowerLimitsOverrideForTest()
+            : AcerCapabilitiesProvider.RefreshDynamicPowerLimits();
+
+    internal void HandleDynamicPowerLimitChanged(string source)
+    {
+        if (IsDisposed || _cts.IsCancellationRequested) return;
+
+        _pendingDynamicPowerLimitSource = source;
+        if (Interlocked.Exchange(ref _dynamicPowerLimitRunning, 1) != 0)
+            return;
+
+        var token = _stopToken;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!IsDisposed && !token.IsCancellationRequested)
+                {
+                    if (_pendingDynamicPowerLimitSource is null)
+                        break;
+
+                    int coalesceMs = DynamicPowerLimitCoalesceMsForTest;
+                    if (coalesceMs > 0)
+                        await Task.Delay(coalesceMs, token).ConfigureAwait(false);
+
+                    var nextSource = Interlocked.Exchange(ref _pendingDynamicPowerLimitSource, null);
+                    if (nextSource is null)
+                        break;
+
+                    await HandleDynamicPowerLimitChangedAsync(nextSource, token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                Interlocked.Exchange(ref _dynamicPowerLimitRunning, 0);
+                var trailing = Interlocked.Exchange(ref _pendingDynamicPowerLimitSource, null);
+                if (trailing != null && !IsDisposed && !token.IsCancellationRequested)
+                    HandleDynamicPowerLimitChanged(trailing);
+            }
+        });
+    }
+
+    internal async Task HandleDynamicPowerLimitChangedAsync(string source, CancellationToken token = default)
+    {
+        try
+        {
+            if (IsDisposed || token.IsCancellationRequested || _stopToken.IsCancellationRequested)
+                return;
+
+            var refresh = RefreshDynamicPowerLimitsCore();
+
+            if (Volatile.Read(ref _powerSourceTransitionDepth) > 0)
+            {
+                if (refresh.PowerLimitChanged)
+                    SafeInvokeStateChanged();
+                return;
+            }
+
+            bool acOnline = IsAcPower;
+            var current = CurrentProfile;
+            var clamped = current;
+
+            if (ClampModeOverrideForTest != null)
+            {
+                clamped = ClampModeOverrideForTest(current, acOnline);
+            }
+            else if (refresh.Current.CanSetPowerMode)
+            {
+                if (RefreshDynamicPowerLimitsOverrideForTest != null)
+                {
+                    var allowed = refresh.Current.AllowedModes(acOnline);
+                    if (allowed.Count > 0 && !allowed.Contains(current))
+                        clamped = allowed.Contains(PowerProfile.Balanced) ? PowerProfile.Balanced : PowerProfile.Quiet;
+                }
+                else
+                {
+                    clamped = AcerWmiManager.ClampModeForSource(current, acOnline);
+                }
+            }
+
+            if (clamped != current)
+            {
+                Logger.Info(
+                    $"Engine: dynamic power-limit update ({source}) clamped mode {current} -> {clamped} " +
+                    $"(ac={acOnline}, limitedOnAc={refresh.Current.IsPowerLimitedOnAc}).");
+                bool applied = await SetPowerModeCoreAsync(
+                    clamped,
+                    showOsd: true,
+                    trigger: $"power-limit:{source}",
+                    notifyStateChanged: true,
+                    expectedCurrentProfile: current,
+                    expectedAcPower: acOnline,
+                    abortIfPowerSourceTransitioning: true).ConfigureAwait(false);
+                if (refresh.PowerLimitChanged && (!applied || CurrentProfile != clamped))
+                    SafeInvokeStateChanged();
+            }
+            else if (refresh.PowerLimitChanged)
+            {
+                Logger.Info(
+                    $"Engine: AC power-limit state changed ({refresh.Previous.IsPowerLimitedOnAc} -> " +
+                    $"{refresh.Current.IsPowerLimitedOnAc}, source={source}); notifying UI.");
+                SafeInvokeStateChanged();
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Engine: dynamic power-limit refresh failed (source={source}).", ex);
+        }
+    }
+
     private void HandlePowerSourceChanged(bool acOnline)
     {
         if (IsDisposed || _cts.IsCancellationRequested) return;
 
         IsAcPower = acOnline;
         var statusToken = _stopToken;
-        _ = Task.Run(() => HandlePowerSourceChangedAsync(acOnline, statusToken), statusToken);
+        Interlocked.Increment(ref _powerSourceTransitionDepth);
+        bool scheduled = false;
+        try
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (IsDisposed || statusToken.IsCancellationRequested)
+                        return;
+                    await HandlePowerSourceChangedAsync(acOnline, statusToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _powerSourceTransitionDepth);
+                }
+            });
+            scheduled = true;
+        }
+        finally
+        {
+            if (!scheduled)
+                Interlocked.Decrement(ref _powerSourceTransitionDepth);
+        }
     }
 
     private async Task HandlePowerSourceChangedAsync(bool acOnline, CancellationToken token)
@@ -2816,6 +3014,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         try
         {
             Logger.Info($"Engine: power source changed -> {(acOnline ? "AC" : "Battery")}.");
+            if (!SkipHostSideEffectsForTest || RefreshDynamicPowerLimitsOverrideForTest != null)
+                RefreshDynamicPowerLimitsCore();
+
             DisplayManager.Apply(acOnline);
             CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
 

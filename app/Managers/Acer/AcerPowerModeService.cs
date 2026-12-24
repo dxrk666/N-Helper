@@ -17,19 +17,22 @@ internal sealed class AcerPowerModeService
     private readonly Func<AcerCapabilities> _refreshCapabilities;
     private readonly Action _invalidateCapabilities;
     private readonly Action<int> _settleSleep;
+    private readonly Func<PowerProfile, EcHidInfo, bool> _setPowerModeViaEcHid;
 
     public AcerPowerModeService(
         IAcerWmiTransport transport,
         Func<AcerCapabilities>? getCapabilities = null,
         Func<AcerCapabilities>? refreshCapabilities = null,
         Action? invalidateCapabilities = null,
-        Action<int>? settleSleep = null)
+        Action<int>? settleSleep = null,
+        Func<PowerProfile, EcHidInfo, bool>? setPowerModeViaEcHid = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _getCapabilities = getCapabilities ?? (() => AcerCapabilitiesProvider.Current);
         _refreshCapabilities = refreshCapabilities ?? AcerCapabilitiesProvider.Refresh;
         _invalidateCapabilities = invalidateCapabilities ?? AcerCapabilitiesProvider.Invalidate;
         _settleSleep = settleSleep ?? Thread.Sleep;
+        _setPowerModeViaEcHid = setPowerModeViaEcHid ?? TrySetPowerModeViaEcHid;
     }
 
     /// <summary>
@@ -138,36 +141,41 @@ internal sealed class AcerPowerModeService
     public bool FansLockedForMode(PowerProfile profile) =>
         profile is PowerProfile.Quiet or PowerProfile.Eco;
 
-    public Task SetPowerModeAsync(PowerProfile profile)
+    public Task<bool> SetPowerModeAsync(PowerProfile profile)
     {
         return Task.Run(() =>
         {
             var capabilities = _getCapabilities();
-            var applied = false;
 
-            if (capabilities.PowerModeChannel == PowerModeChannel.EcHid &&
-                capabilities.EcHid is { Modes.Count: > 0 } ecHid &&
-                TrySetPowerModeViaEcHid(profile, ecHid))
+            switch (capabilities.PowerModeChannel)
             {
-                applied = true;
-            }
-            else
-            {
-                applied = SetPowerModeViaWmi(profile, capabilities.Profile);
-            }
+                case PowerModeChannel.EcHid:
+                    if (capabilities.EcHid is { Modes.Count: > 0 } ecHid &&
+                        _setPowerModeViaEcHid(profile, ecHid))
+                    {
+                        return true;
+                    }
 
-            if (!applied)
-            {
-                if (capabilities.PowerModeChannel == PowerModeChannel.ActionFunction7)
-                {
+                    Logger.Warn($"EC HID: failed to set power mode {profile}; skipping WMI 0x0B fallback.");
+                    return false;
+
+                case PowerModeChannel.ActionFunction7:
                     Logger.Warn(
                         $"Power mode {profile} was not applied: this model keeps the mode on APGeAction " +
                         "function 7, which N-Helper does not write yet.");
-                    return;
-                }
+                    return false;
 
-                Logger.Warn($"WMI: failed to set power mode {profile}.");
-                return;
+                case PowerModeChannel.None:
+                    Logger.Warn($"Power mode {profile} was not applied: no writable power mode channel was detected.");
+                    return false;
+
+                case PowerModeChannel.Wmi:
+                default:
+                    if (SetPowerModeViaWmi(profile, capabilities.Profile))
+                        return true;
+
+                    Logger.Warn($"WMI: failed to set power mode {profile}.");
+                    return false;
             }
         });
     }
@@ -283,7 +291,6 @@ internal sealed class AcerPowerModeService
             if (!hid.WriteMode(profile))
             {
                 Logger.Warn($"EC HID: the controller refused power mode {profile}.");
-                _invalidateCapabilities();
                 return false;
             }
 
@@ -301,7 +308,6 @@ internal sealed class AcerPowerModeService
         catch (Exception ex)
         {
             Logger.Warn("EC HID: power mode write failed.", ex);
-            _invalidateCapabilities();
             return false;
         }
     }

@@ -2309,6 +2309,7 @@ public class V132FixesTests
             Telemetry = initialSnapshot;
         }
 
+        public bool IsPreviewMode => false;
         public bool IsAmdCpu => true;
         public bool IsIntelCpu => false;
         public bool HasNvidiaGpu => false;
@@ -2318,6 +2319,9 @@ public class V132FixesTests
         public string? ActiveAppProfileName => null;
 
         public void UpdateAcPower(bool isAcPower) { }
+
+        public Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(false);
 
         public Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken)
         {

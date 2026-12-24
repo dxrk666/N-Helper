@@ -26,8 +26,10 @@ internal static class FirmwareEvents
 {
     private const string Namespace = @"\\.\root\WMI";
     private const string EventClass = "APGeEvent";
-    private const byte ModeKeyKind = 7;
     internal const byte HotKeyEventKind = 1;
+    internal const byte ModeKeyKind = 7;
+    internal const byte AdapterStatusKind = 8;
+    internal const byte BatteryBoostKind = 9;
     private static readonly TimeSpan RestartDelay = TimeSpan.FromSeconds(5);
 
     private static readonly object Gate = new();
@@ -40,6 +42,12 @@ internal static class FirmwareEvents
 
     /// <summary>Raised on a worker thread when the firmware reports a hardware Fn+Touchpad toggle.</summary>
     public static event Action<bool>? TouchpadToggled;
+
+    /// <summary>Raised on a worker thread when the firmware reports an AC/adapter status change (<c>APGeEvent</c> kind 8).</summary>
+    public static event Action<byte>? AdapterStatusChanged;
+
+    /// <summary>Raised on a worker thread when the firmware reports a Battery Boost status change (<c>APGeEvent</c> kind 9).</summary>
+    public static event Action<byte>? BatteryBoostChanged;
 
     private static byte? CurrentTouchpadHotkey
     {
@@ -137,32 +145,13 @@ internal static class FirmwareEvents
         try
         {
             var detail = e.NewEvent?["EventDetail"] as byte[];
-            if (IsModeKey(detail))
-            {
-                Logger.Info("Firmware event: mode key pressed.");
-                try
-                {
-                    ModeKeyPressed?.Invoke();
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warn("Firmware event: ModeKeyPressed handler failed.", ex);
-                }
-                return;
-            }
-
-            if (TryParseTouchpadEvent(detail, CurrentTouchpadHotkey, out bool enabled))
-            {
-                Logger.Info($"Firmware event: touchpad {(enabled ? "enabled" : "disabled")}.");
-                try
-                {
-                    TouchpadToggled?.Invoke(enabled);
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warn("Firmware event: TouchpadToggled handler failed.", ex);
-                }
-            }
+            DispatchEventDetail(
+                detail,
+                CurrentTouchpadHotkey,
+                () => ModeKeyPressed?.Invoke(),
+                enabled => TouchpadToggled?.Invoke(enabled),
+                status => AdapterStatusChanged?.Invoke(status),
+                status => BatteryBoostChanged?.Invoke(status));
         }
         catch (Exception ex)
         {
@@ -175,9 +164,107 @@ internal static class FirmwareEvents
         }
     }
 
+    internal enum FirmwareEventKind
+    {
+        None = 0,
+        ModeKey = 1,
+        Touchpad = 2,
+        AdapterStatus = 3,
+        BatteryBoost = 4
+    }
+
+    internal static FirmwareEventKind DispatchEventDetail(
+        byte[]? detail,
+        byte? touchpadHotkey,
+        Action? onModeKey,
+        Action<bool>? onTouchpad,
+        Action<byte>? onAdapterStatus,
+        Action<byte>? onBatteryBoost)
+    {
+        if (IsModeKey(detail))
+        {
+            Logger.Info("Firmware event: mode key pressed.");
+            try
+            {
+                onModeKey?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Firmware event: ModeKeyPressed handler failed.", ex);
+            }
+            return FirmwareEventKind.ModeKey;
+        }
+
+        if (TryParseAdapterStatusEvent(detail, out byte adapterStatus))
+        {
+            Logger.Info($"Firmware event: adapter status changed (payload=0x{adapterStatus:X2}).");
+            try
+            {
+                onAdapterStatus?.Invoke(adapterStatus);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Firmware event: AdapterStatusChanged handler failed.", ex);
+            }
+            return FirmwareEventKind.AdapterStatus;
+        }
+
+        if (TryParseBatteryBoostEvent(detail, out byte boostStatus))
+        {
+            Logger.Info($"Firmware event: battery boost status changed (payload=0x{boostStatus:X2}).");
+            try
+            {
+                onBatteryBoost?.Invoke(boostStatus);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Firmware event: BatteryBoostChanged handler failed.", ex);
+            }
+            return FirmwareEventKind.BatteryBoost;
+        }
+
+        if (TryParseTouchpadEvent(detail, touchpadHotkey, out bool enabled))
+        {
+            Logger.Info($"Firmware event: touchpad {(enabled ? "enabled" : "disabled")}.");
+            try
+            {
+                onTouchpad?.Invoke(enabled);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Firmware event: TouchpadToggled handler failed.", ex);
+            }
+            return FirmwareEventKind.Touchpad;
+        }
+
+        return FirmwareEventKind.None;
+    }
+
     /// <summary>Kind 7 with value 4 or 5 is the Mode key; anything else is another event.</summary>
     internal static bool IsModeKey(byte[]? detail) =>
         detail is { Length: >= 2 } && detail[0] == ModeKeyKind && detail[1] is 4 or 5;
+
+    /// <summary>Kind 8 is an AC/adapter status notification (<c>WmiEvent::AC_Status</c>).</summary>
+    internal static bool TryParseAdapterStatusEvent(byte[]? detail, out byte status)
+    {
+        status = 0;
+        if (detail is not { Length: >= 1 } || detail[0] != AdapterStatusKind)
+            return false;
+
+        status = detail.Length > 1 ? detail[1] : (byte)0;
+        return true;
+    }
+
+    /// <summary>Kind 9 is a Battery Boost status notification (<c>WmiEvent::Battery_Boost</c>).</summary>
+    internal static bool TryParseBatteryBoostEvent(byte[]? detail, out byte status)
+    {
+        status = 0;
+        if (detail is not { Length: >= 1 } || detail[0] != BatteryBoostKind)
+            return false;
+
+        status = detail.Length > 1 ? detail[1] : (byte)0;
+        return true;
+    }
 
     /// <summary>
     /// Kind 1 (hotkey event) with <c>detail[1] == touchpadHotkey</c> carries the new touchpad state

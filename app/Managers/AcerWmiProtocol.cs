@@ -23,6 +23,7 @@ internal static class AcerWmiProtocol
 
     // GetGamingSysInfo addresses. 0x0901 is GPU2 Fan RPM in AcerAgentService; GPU1/GPU2 temps are 0x0A01/0x0B01.
     public const uint FanTopologyQuery = 0x00;
+    public const uint SysInfoBatteryBoost = 0x02;
     public const uint CpuTemperature = 0x0101;
     public const uint CpuFanRpm = 0x0201;
     public const uint GpuFanRpm = 0x0601;
@@ -194,11 +195,53 @@ internal static class AcerWmiProtocol
     public static (byte R, byte G, byte B) KeyboardZoneAnswer(ulong output) =>
         ((byte)(output >> 8), (byte)(output >> 16), (byte)(output >> 24));
 
-    // APGeAction: power-off USB charging (function 4).
+    // APGeAction: power-off USB charging (function 4) and AC adapter status (function 0x0A).
     public const string ActionClass = "APGeAction";
     public const uint UsbChargingQuery = 0x04;
+    public const uint ActionFunctionAcStatus = 0x0A;
     public const byte UsbChargingOn = 0x0F;
     public const byte UsbChargingOff = 0x1F;
+
+    /// <summary>
+    /// Decodes <c>APGeAction.GetFunction(0x0A)</c> AC adapter status.
+    /// Requires status low byte <c>(raw &amp; 0xFF) == 0</c>. When <paramref name="twoAcSupport"/> is
+    /// true, bit 9 (primary full-wattage AC) determines sufficiency; otherwise bit 8 (any AC).
+    /// </summary>
+    public static bool TryDecodeApGeAcStatus(
+        ulong raw,
+        bool twoAcSupport,
+        out bool acSufficient,
+        out byte statusByte)
+    {
+        if ((raw & ByteMask) != 0)
+        {
+            acSufficient = false;
+            statusByte = 0;
+            return false;
+        }
+
+        statusByte = (byte)((raw >> 8) & ByteMask);
+        acSufficient = twoAcSupport
+            ? ((raw >> 9) & 1UL) != 0
+            : ((raw >> 8) & 1UL) != 0;
+        return true;
+    }
+
+    /// <summary>
+    /// Decodes <c>AcerGamingFunction.GetGamingSysInfo(0x02)</c> Battery Boost readiness.
+    /// Requires status low byte <c>(raw &amp; 0xFF) == 0</c>; byte 5 == 1 means ready.
+    /// </summary>
+    public static bool TryDecodeBatteryBoost(ulong raw, out bool boostReady)
+    {
+        if ((raw & ByteMask) != 0)
+        {
+            boostReady = false;
+            return false;
+        }
+
+        boostReady = ((raw >> 40) & ByteMask) == 1;
+        return true;
+    }
 
     /// <summary>The battery levels the firmware offers for stopping USB charging.</summary>
     public static readonly int[] UsbChargingFloors = { 10, 20, 30 };

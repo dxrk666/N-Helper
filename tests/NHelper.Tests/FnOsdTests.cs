@@ -1042,6 +1042,7 @@ public class FnOsdTests
 
         public void HandleSystemResume() { }
         public void HandlePowerSourceChanged(bool acOnline) { }
+        public void HandleDynamicPowerLimitChanged(string source) { }
     }
 
     private sealed class FakeActionTransport : IAcerWmiTransport

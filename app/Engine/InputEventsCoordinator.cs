@@ -37,6 +37,7 @@ internal interface IInputEventsHost
     void RequestStatusOsd(string title, string? subtitle, OsdBadgeKind badge);
     void HandleSystemResume();
     void HandlePowerSourceChanged(bool acOnline);
+    void HandleDynamicPowerLimitChanged(string source);
 }
 
 internal sealed class InputEventsCoordinator : IDisposable
@@ -133,11 +134,13 @@ internal sealed class InputEventsCoordinator : IDisposable
 
         _touchpadOsdTracker.ResetBaseline(TouchpadDeviceKey, firmwareTouchpadInitial ?? registryTouchpadInitial);
 
-        // Watch Acer WMI APGeEvent for the physical Mode key and Fn+Touchpad (ANV16-41 / AN515 WMI transport)
+        // Watch Acer WMI APGeEvent for the physical Mode key, Fn+Touchpad, AC status (8), and Battery Boost (9)
         try
         {
             FirmwareEvents.ModeKeyPressed += OnFirmwareModeKeyPressed;
             FirmwareEvents.TouchpadToggled += HandleFirmwareTouchpadToggled;
+            FirmwareEvents.AdapterStatusChanged += OnFirmwareAdapterStatusChanged;
+            FirmwareEvents.BatteryBoostChanged += OnFirmwareBatteryBoostChanged;
             FirmwareEvents.Start(touchpadHotkey);
         }
         catch (Exception ex)
@@ -280,19 +283,48 @@ internal sealed class InputEventsCoordinator : IDisposable
 
     private void OnSystemPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
+        bool acOnline = e.Mode == PowerModes.StatusChange &&
+            SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
+        HandleSystemPowerModeChange(e.Mode, acOnline);
+    }
+
+    internal void HandleSystemPowerModeChange(PowerModes mode, bool acOnline)
+    {
         if (IsDisposed || _stopToken.IsCancellationRequested) return;
 
-        if (e.Mode == PowerModes.Resume)
+        if (mode == PowerModes.Resume)
         {
             _host.HandleSystemResume();
             return;
         }
 
-        if (e.Mode != PowerModes.StatusChange) return;
-        bool acOnline = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
-        if (acOnline == _lastAcOnline) return;
+        if (mode != PowerModes.StatusChange) return;
+        if (acOnline == _lastAcOnline)
+        {
+            // Switching between USB-C PD and barrel AC keeps PowerLineStatus == Online, and
+            // charging across the Battery Boost threshold on AC also fires StatusChange.
+            // Refresh dynamic power limits without re-firing Auto-Switch scenes.
+            if (acOnline)
+                _host.HandleDynamicPowerLimitChanged("power-status-change");
+            return;
+        }
+
         _lastAcOnline = acOnline;
         _host.HandlePowerSourceChanged(acOnline);
+    }
+
+    private void OnFirmwareAdapterStatusChanged(byte status) =>
+        HandleFirmwareDynamicPowerEvent($"wmi-ac-status:0x{status:X2}");
+
+    private void OnFirmwareBatteryBoostChanged(byte status) =>
+        HandleFirmwareDynamicPowerEvent($"wmi-battery-boost:0x{status:X2}");
+
+    internal void HandleFirmwareDynamicPowerEvent(string source)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        _host.HandleDynamicPowerLimitChanged(source);
     }
 
     private void OnNitroKeyPressed(object? sender, EventArgs e) => HandleNitroKeyPress();
@@ -491,6 +523,8 @@ internal sealed class InputEventsCoordinator : IDisposable
 
         FirmwareEvents.ModeKeyPressed -= OnFirmwareModeKeyPressed;
         FirmwareEvents.TouchpadToggled -= HandleFirmwareTouchpadToggled;
+        FirmwareEvents.AdapterStatusChanged -= OnFirmwareAdapterStatusChanged;
+        FirmwareEvents.BatteryBoostChanged -= OnFirmwareBatteryBoostChanged;
         FirmwareEvents.Stop();
         SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
         AppEvents.HotkeysChanged -= RegisterHotkeys;

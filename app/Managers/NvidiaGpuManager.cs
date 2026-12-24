@@ -1167,41 +1167,89 @@ public class NvidiaGpuManager : IDisposable
     }
 
     /// <summary>
-    /// Idempotent watchdog used after resume and on a timer. It only writes when a successful
-    /// read shows the offsets drifted; a failed read is left alone so a sleeping dGPU is not woken.
+    /// Idempotent D3-safe watchdog used after resume and on a 30-second timer.
+    /// Runs whenever clock management is enabled OR N-Helper still owns a non-zero offset
+    /// (so a deferred 0/0 stock reset after unplugging/switching while the dGPU slept in D3
+    /// is applied once the dGPU wakes). Never wakes a D3-sleeping dGPU.
     /// </summary>
-    public Task<bool> EnsureClocksAppliedAsync(PowerProfile profile)
+    public Task<bool> EnsureClocksAppliedAsync(PowerProfile profile) =>
+        EnsureClocksAppliedCoreAsync(
+            profile,
+            isClockManagementEnabled: IsClockManagementEnabled,
+            hasOwnedOffsets: HasOwnedOffsets,
+            savedCoreOffset: SavedCoreOffset,
+            savedMemoryOffset: SavedMemoryOffset,
+            clampOffsets: (core, memory) =>
+            {
+                var clampedCore = ClampOffsets(core, memory, out var clampedMemory);
+                return (clampedCore, clampedMemory);
+            },
+            isGpuSleeping: () => IsGpuSleeping,
+            tryGetClocks: () => TryGetClocks(out var c, out var m, out var err) ? (true, c, m, err) : (false, 0, 0, err),
+            trySetClocks: (c, m, source) => (TrySetClocksCore(c, m, out var err, source), err),
+            clearOwnedRecord: () => RecordAppliedOffsets(0, 0),
+            runOffThread: true);
+
+    internal static Task<bool> EnsureClocksAppliedCoreAsync(
+        PowerProfile profile,
+        Func<bool> isClockManagementEnabled,
+        Func<bool> hasOwnedOffsets,
+        Func<PowerProfile, int> savedCoreOffset,
+        Func<PowerProfile, int> savedMemoryOffset,
+        Func<int, int, (int Core, int Memory)> clampOffsets,
+        Func<bool> isGpuSleeping,
+        Func<(bool Ok, int Core, int Memory, string? Error)> tryGetClocks,
+        Func<int, int, string, (bool Ok, string? Error)> trySetClocks,
+        Action clearOwnedRecord,
+        bool runOffThread = false)
     {
-        if (!IsClockManagementEnabled())
+        bool managingClocks = isClockManagementEnabled();
+        bool ownsOffsets = hasOwnedOffsets();
+
+        if (!managingClocks && !ownsOffsets)
             return Task.FromResult(true);
 
-        var core = SavedCoreOffset(profile);
-        var memory = SavedMemoryOffset(profile);
-
-        core = ClampOffsets(core, memory, out memory);
-
-        // The tray is a separate process from the dashboard, so the ownership switch is read
-        // above on every tick. When it is on, a 0/0 profile is a real instruction to keep the
-        // GPU at stock, not a "leave whatever is there" placeholder.
+        int core = 0;
+        int memory = 0;
+        if (managingClocks)
+        {
+            (core, memory) = clampOffsets(savedCoreOffset(profile), savedMemoryOffset(profile));
+        }
 
         // Nothing to enforce: the profile is stock and N-Helper does not own an offset from an
         // earlier AC profile or a manual apply. The only thing a probe could achieve here is to
         // wake a sleeping dGPU, so skip it entirely.
-        if (core == 0 && memory == 0 && !HasOwnedOffsets())
+        if (core == 0 && memory == 0 && !ownsOffsets)
             return Task.FromResult(true);
 
-        return Task.Run(() =>
+        // Strictly honor D3 sleep before invoking any NVAPI read/write.
+        if (isGpuSleeping())
+            return Task.FromResult(false);
+
+        bool Execute()
         {
-            if (!TryGetClocks(out var currentCore, out var currentMemory, out _))
+            if (isGpuSleeping())
+                return false;
+
+            var (readOk, currentCore, currentMemory, _) = tryGetClocks();
+            if (!readOk)
                 return false;
 
             if (currentCore == core && currentMemory == memory)
+            {
+                if (core == 0 && memory == 0 && ownsOffsets)
+                    clearOwnedRecord();
                 return true;
+            }
 
-            Logger.Warn($"GPU OC: watchdog: offsets drifted from {core:+#;-#;0}/{memory:+#;-#;0} " +
+            string source = managingClocks ? "watchdog" : "watchdog-reset";
+            Logger.Warn($"GPU OC: {source}: offsets drifted from {core:+#;-#;0}/{memory:+#;-#;0} " +
                         $"to {currentCore:+#;-#;0}/{currentMemory:+#;-#;0}; reapplying.");
-            return TrySetClocks(core, memory, out var error, "watchdog") || LogEnsureFailure(error);
-        });
+            var (writeOk, error) = trySetClocks(core, memory, source);
+            return writeOk || LogEnsureFailure(error);
+        }
+
+        return runOffThread ? Task.Run(Execute) : Task.FromResult(Execute());
     }
 
     private static bool LogEnsureFailure(string? error)

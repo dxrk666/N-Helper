@@ -38,6 +38,7 @@ public class CpuPowerManagerTests
         public List<(Guid Scheme, Guid Subgroup, Guid Setting, bool IsAc, uint Value)> WriteCalls { get; } = new();
         public List<Guid> SetActiveCalls { get; } = new();
         public List<string> PowerCfgCalls { get; } = new();
+        public int GetActiveSchemeCallCount { get; private set; }
         public int ReadCallCount { get; private set; }
 
         public Func<string, (int ExitCode, string StdOut, string StdErr)>? PowerCfgHandler { get; set; }
@@ -50,6 +51,7 @@ public class CpuPowerManagerTests
 
         public uint GetActiveScheme(out Guid schemeGuid)
         {
+            GetActiveSchemeCallCount++;
             schemeGuid = GetActiveSchemeResult == 0 ? ActiveScheme : Guid.Empty;
             return GetActiveSchemeResult;
         }
@@ -1125,6 +1127,36 @@ public class CpuPowerManagerTests
                 return null; // Simulate lock timeout without touching Windows power settings.
             });
             Assert.Equal(1, lockAcquireAttempts);
+        }
+        finally
+        {
+            CpuPowerManager.SetLastAppliedVersionForTests(previousLastApplied);
+        }
+    }
+
+    [Fact]
+    public async Task ApplyProfileLimitsAsync_ManageCpuPowerDisabled_IsNoOp()
+    {
+        var backend = new FakePowerSchemeBackend();
+        var store = new CpuPowerManager.InMemoryPowerBackupStore();
+        using var scope = CpuPowerManager.UseBackendForTests(backend, store);
+        long previousLastApplied = CpuPowerManager.GetLastAppliedVersionForTests();
+
+        try
+        {
+            // Default ManageCpuPower == 0 (opt-in disabled): switching Scenario Mode must not touch powrprof or powercfg.
+            await CpuPowerManager.ApplyProfileLimitsAsync(PowerProfile.Turbo, isOnline: true);
+            await CpuPowerManager.ApplyProfileLimitsAsync(PowerProfile.Quiet, isOnline: false);
+
+            // Explicitly saved 0 also remains a complete no-op.
+            store.TrySaveInt("ManageCpuPower", 0);
+            await CpuPowerManager.ApplyProfileLimitsAsync(PowerProfile.Performance, isOnline: true);
+
+            Assert.Equal(0, backend.GetActiveSchemeCallCount);
+            Assert.Equal(0, backend.ReadCallCount);
+            Assert.Empty(backend.WriteCalls);
+            Assert.Empty(backend.SetActiveCalls);
+            Assert.Empty(backend.PowerCfgCalls);
         }
         finally
         {

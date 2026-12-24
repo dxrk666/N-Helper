@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 using NHelper.Engine;
 using NHelper.Enums;
 using NHelper.Helpers;
 using NHelper.Managers;
+using NHelper.Managers.Acer;
 using NHelper.Ui;
 using Xunit;
 
@@ -1440,6 +1442,402 @@ public class EngineCoordinatorsTests
     }
 
     // -------------------------------------------------------------------------
+    // Dynamic AC Power Limits (EC HID / WMI) & APGeEvent 8/9 Routing
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Capabilities_IsPowerLimitedOnAc_RefreshesOnAdapterChangeAndBatteryBoost()
+    {
+        var initialEc = new EcHidInfo(
+            DevicePath: @"\\?\hid#vid_1025&pid_174b",
+            VendorId: 0x1025,
+            ProductId: 0x174B,
+            UsagePage: 0xFF05,
+            Usage: 0x0001,
+            FeatureLength: 65,
+            Version: "0.6",
+            Capability: 4,
+            Modes: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+            BatteryBoost: 1,
+            Adapter: 1,
+            OverclockProfiles: 4,
+            ModeLimit: 0,
+            UsbCAdapter: 0);
+
+        // Verify SystemFamily fallback for IsPredator and EC HID IsPowerLimitedOnAc on non-Predator models too
+        var familyPredator = new AcerCapabilities(
+            Manufacturer: "Acer",
+            Model: "PHN16-72",
+            BiosVersion: "V1.08",
+            Smbios: AcerSmbios.Empty,
+            Wmi: AcerWmiSurface.Empty,
+            EcHid: initialEc,
+            Profile: AcerModelProfile.Unknown,
+            SystemFamily: "Predator Helios Neo 16");
+        Assert.True(familyPredator.IsPredator);
+        Assert.True(familyPredator.EmbeddedControllerRules);
+
+        var nitroEcHid = new AcerCapabilities(
+            Manufacturer: "Acer",
+            Model: "Nitro AN16S-61",
+            BiosVersion: "V1.05",
+            Smbios: AcerSmbios.Empty,
+            Wmi: AcerWmiSurface.Empty,
+            EcHid: initialEc,
+            Profile: AcerModelProfile.Unknown,
+            SystemFamily: "Nitro");
+        Assert.False(nitroEcHid.IsPredator);
+        Assert.False(nitroEcHid.EmbeddedControllerRules);
+        Assert.False(nitroEcHid.IsPowerLimitedOnAc);
+        Assert.Equal(
+            new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+            nitroEcHid.AllowedModes(isOnline: true));
+
+        var transport = new DummyWmiTransport();
+        var liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 1, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+
+        using var cachedScope = AcerCapabilitiesProvider.OverrideCachedForTests(nitroEcHid);
+
+        // 1. Switch from barrel AC to weak USB-C PD (Adapter=0, UsbCAdapter=0) -> limited to [Quiet, Balanced]
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 0, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        var weakPd = AcerCapabilitiesProvider.RefreshDynamicPowerLimits(transport, _ => liveStatus);
+        Assert.True(weakPd.PowerLimitChanged);
+        Assert.True(weakPd.Current.IsPowerLimitedOnAc);
+        Assert.Equal(new[] { PowerProfile.Quiet, PowerProfile.Balanced }, weakPd.Current.AllowedModes(isOnline: true));
+        Assert.Same(weakPd.Current, AcerCapabilitiesProvider.Current);
+
+        // 2. Barrel AC returned, but EC asserts ModeLimit=1 -> stays limited to [Quiet, Balanced]
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 1, OverclockProfiles: 4, ModeLimit: 1, UsbCAdapter: 0);
+        var modeLimited = AcerCapabilitiesProvider.RefreshDynamicPowerLimits(transport, _ => liveStatus);
+        Assert.False(modeLimited.PowerLimitChanged);
+        Assert.True(modeLimited.Current.IsPowerLimitedOnAc);
+        Assert.Equal(new[] { PowerProfile.Quiet, PowerProfile.Balanced }, modeLimited.Current.AllowedModes(isOnline: true));
+
+        // 3. ModeLimit clears, but BatteryBoost=0 -> stays limited to [Quiet, Balanced]
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 0, Adapter: 1, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        var lowBoost = AcerCapabilitiesProvider.RefreshDynamicPowerLimits(transport, _ => liveStatus);
+        Assert.False(lowBoost.PowerLimitChanged);
+        Assert.True(lowBoost.Current.IsPowerLimitedOnAc);
+        Assert.Equal(new[] { PowerProfile.Quiet, PowerProfile.Balanced }, lowBoost.Current.AllowedModes(isOnline: true));
+
+        // 4. Full barrel AC + BatteryBoost=1 restored -> unlocks [Quiet, Balanced, Performance, Turbo]
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 1, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        var restored = AcerCapabilitiesProvider.RefreshDynamicPowerLimits(transport, _ => liveStatus);
+        Assert.True(restored.PowerLimitChanged);
+        Assert.False(restored.Current.IsPowerLimitedOnAc);
+        Assert.Equal(
+            new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+            restored.Current.AllowedModes(isOnline: true));
+
+        // 5. Engine handler clamps Turbo -> Balanced when weak USB-C PD triggers, and notifies StateChanged on unlock
+        var appliedModes = new List<PowerProfile>();
+        int stateChangedCount = 0;
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            SetPowerModeOverrideForTest = p => { appliedModes.Add(p); return Task.CompletedTask; },
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true),
+            RefreshDynamicPowerLimitsOverrideForTest = () =>
+                AcerCapabilitiesProvider.RefreshDynamicPowerLimits(transport, _ => liveStatus)
+        };
+        engine.StateChanged += () => stateChangedCount++;
+
+        await engine.SetPowerModeAsync(PowerProfile.Turbo, showOsd: false, trigger: "test");
+        appliedModes.Clear();
+        stateChangedCount = 0;
+
+        // Drop to weak USB-C PD while in Turbo -> clamps to Balanced
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 0, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        await engine.HandleDynamicPowerLimitChangedAsync("wmi-ac-status:0x01");
+        Assert.Equal(PowerProfile.Balanced, engine.CurrentProfile);
+        Assert.Equal(new[] { PowerProfile.Balanced }, appliedModes);
+        Assert.Equal(1, stateChangedCount);
+
+        // Return to barrel AC while in Balanced -> no redundant mode write, but StateChanged fires so UI unlocks Turbo
+        appliedModes.Clear();
+        stateChangedCount = 0;
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 1, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        await engine.HandleDynamicPowerLimitChangedAsync("power-status-change");
+        Assert.Equal(PowerProfile.Balanced, engine.CurrentProfile);
+        Assert.Empty(appliedModes);
+        Assert.Equal(1, stateChangedCount);
+
+        // 6. InputEventsCoordinator StatusChange with acOnline unchanged (Online -> Online) triggers dynamic refresh, NOT HandlePowerSourceChanged
+        var fakeInputHost = new FakeDynamicPowerInputHost();
+        using var inputCts = new CancellationTokenSource();
+        using var inputCoord = new InputEventsCoordinator(fakeInputHost, inputCts.Token);
+        inputCoord.SyncAcOnline(true);
+
+        inputCoord.HandleSystemPowerModeChange(PowerModes.StatusChange, acOnline: true);
+        Assert.Empty(fakeInputHost.PowerSourceChanges);
+        Assert.Equal(new[] { "power-status-change" }, fakeInputHost.DynamicPowerLimitSources);
+
+        inputCoord.HandleSystemPowerModeChange(PowerModes.StatusChange, acOnline: false);
+        Assert.Equal(new[] { false }, fakeInputHost.PowerSourceChanges);
+        Assert.Single(fakeInputHost.DynamicPowerLimitSources);
+    }
+
+    [Fact]
+    public async Task DynamicPowerLimit_BurstCoalesces_AndNeverOverwritesNewerModeOrDeadlocks()
+    {
+        var initialEc = new EcHidInfo(
+            DevicePath: @"\\?\hid#vid_1025&pid_174b",
+            VendorId: 0x1025,
+            ProductId: 0x174B,
+            UsagePage: 0xFF05,
+            Usage: 0x0001,
+            FeatureLength: 65,
+            Version: "0.6",
+            Capability: 4,
+            Modes: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+            BatteryBoost: 1,
+            Adapter: 1,
+            OverclockProfiles: 4,
+            ModeLimit: 0,
+            UsbCAdapter: 0);
+
+        var nitroEcHid = new AcerCapabilities(
+            Manufacturer: "Acer",
+            Model: "Nitro AN16S-61",
+            BiosVersion: "V1.05",
+            Smbios: AcerSmbios.Empty,
+            Wmi: AcerWmiSurface.Empty,
+            EcHid: initialEc,
+            Profile: AcerModelProfile.Unknown,
+            SystemFamily: "Nitro");
+
+        var transport = new DummyWmiTransport();
+        var liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 1, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        using var cachedScope = AcerCapabilitiesProvider.OverrideCachedForTests(nitroEcHid);
+
+        // 1. Burst of 12 rapid dynamic power-limit events over ~20ms coalesces inside 50ms window
+        var appliedModes = new List<PowerProfile>();
+        var osdModes = new List<PowerProfile>();
+        int refreshCount = 0;
+        var burstClampDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            DynamicPowerLimitCoalesceMsForTest = 50,
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true),
+            SetPowerModeOverrideForTest = profile =>
+            {
+                lock (appliedModes) appliedModes.Add(profile);
+                if (profile == PowerProfile.Balanced)
+                    burstClampDone.TrySetResult();
+                return Task.CompletedTask;
+            },
+            RefreshDynamicPowerLimitsOverrideForTest = () =>
+            {
+                Interlocked.Increment(ref refreshCount);
+                return AcerCapabilitiesProvider.RefreshDynamicPowerLimits(transport, _ => liveStatus);
+            }
+        };
+        engine.ModeOsdRequested += (p, _) => { lock (osdModes) osdModes.Add(p); };
+
+        await engine.SetPowerModeAsync(PowerProfile.Turbo, showOsd: false, trigger: "test");
+        lock (appliedModes) appliedModes.Clear();
+        lock (osdModes) osdModes.Clear();
+        Volatile.Write(ref refreshCount, 0);
+
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 0, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        string[] burstSources =
+        {
+            "wmi-ac-status:0x01",
+            "wmi-battery-boost:0x00",
+            "power-status-change"
+        };
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < 12; i++)
+        {
+            engine.HandleDynamicPowerLimitChanged(burstSources[i % burstSources.Length]);
+            long targetMs = (i + 1) * 20L / 12L;
+            while (sw.ElapsedMilliseconds < targetMs)
+                Thread.Yield();
+        }
+
+        await burstClampDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(120);
+
+        int observedRefreshes = Volatile.Read(ref refreshCount);
+        Assert.InRange(observedRefreshes, 1, 2);
+        Assert.Equal(PowerProfile.Balanced, engine.CurrentProfile);
+        lock (appliedModes)
+        {
+            Assert.Equal(new[] { PowerProfile.Balanced }, appliedModes);
+        }
+
+        // 2. Stale-overwrite race: dynamic clamp computed for Turbo must NEVER overwrite a newer switch to Quiet
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 1, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        AcerCapabilitiesProvider.RefreshDynamicPowerLimits(transport, _ => liveStatus);
+        await engine.SetPowerModeAsync(PowerProfile.Turbo, showOsd: false, trigger: "test");
+        Assert.Equal(PowerProfile.Turbo, engine.CurrentProfile);
+
+        lock (appliedModes) appliedModes.Clear();
+        lock (osdModes) osdModes.Clear();
+        int stateChangedCount = 0;
+        engine.StateChanged += () => Interlocked.Increment(ref stateChangedCount);
+
+        liveStatus = new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 0, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+        var refreshEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRefresh = new ManualResetEventSlim(false);
+        var clampComputed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        engine.RefreshDynamicPowerLimitsOverrideForTest = () =>
+        {
+            refreshEntered.TrySetResult();
+            releaseRefresh.Wait(TimeSpan.FromSeconds(5));
+            return AcerCapabilitiesProvider.RefreshDynamicPowerLimits(transport, _ => liveStatus);
+        };
+        engine.ClampModeOverrideForTest = (profile, ac) =>
+        {
+            var allowed = AcerCapabilitiesProvider.Current.AllowedModes(ac);
+            var clamped = allowed.Contains(profile)
+                ? profile
+                : (allowed.Contains(PowerProfile.Balanced) ? PowerProfile.Balanced : PowerProfile.Quiet);
+            clampComputed.TrySetResult();
+            return clamped;
+        };
+
+        await engine.PowerGateForTest.WaitAsync(TimeSpan.FromSeconds(5));
+        bool gateHeld = true;
+        Task? dynamicTask = null;
+        Task? quietTask = null;
+        try
+        {
+            dynamicTask = Task.Run(() => engine.HandleDynamicPowerLimitChangedAsync("wmi-ac-status:0x01"));
+            await refreshEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Queue user switch to Quiet ahead of dynamicTask on _powerGate while CurrentProfile is still Turbo
+            quietTask = engine.SetPowerModeAsync(PowerProfile.Quiet, showOsd: false, trigger: "user");
+
+            // Release refresh -> dynamicTask sees Turbo, computes Balanced, and queues behind quietTask
+            releaseRefresh.Set();
+            await clampComputed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(25);
+
+            gateHeld = false;
+            engine.PowerGateForTest.Release();
+        }
+        finally
+        {
+            releaseRefresh.Set();
+            if (gateHeld)
+                engine.PowerGateForTest.Release();
+        }
+
+        await Task.WhenAll(quietTask!, dynamicTask!).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(PowerProfile.Quiet, engine.CurrentProfile);
+        lock (appliedModes)
+        {
+            Assert.Equal(new[] { PowerProfile.Quiet }, appliedModes);
+            Assert.DoesNotContain(PowerProfile.Balanced, appliedModes);
+        }
+        lock (osdModes)
+        {
+            Assert.Empty(osdModes);
+        }
+        Assert.True(Volatile.Read(ref stateChangedCount) >= 2);
+
+        // 3. Concurrent AcerCapabilitiesProvider.RefreshDynamicPowerLimits calls serialize without lost updates
+        using var concurrentScope = AcerCapabilitiesProvider.OverrideCachedForTests(nitroEcHid);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseFirst = new ManualResetEventSlim(false);
+        int firstActive = 0;
+        int overlapCount = 0;
+
+        var firstRefresh = Task.Run(() => AcerCapabilitiesProvider.RefreshDynamicPowerLimits(
+            transport,
+            _ =>
+            {
+                Volatile.Write(ref firstActive, 1);
+                firstEntered.TrySetResult();
+                releaseFirst.Wait(TimeSpan.FromSeconds(5));
+                Volatile.Write(ref firstActive, 0);
+                return new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 0, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+            }));
+
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var secondRefresh = Task.Run(() => AcerCapabilitiesProvider.RefreshDynamicPowerLimits(
+            transport,
+            _ =>
+            {
+                if (Volatile.Read(ref firstActive) != 0)
+                    Interlocked.Increment(ref overlapCount);
+                return new EcHidDynamicPowerStatus(BatteryBoost: 1, Adapter: 1, OverclockProfiles: 4, ModeLimit: 0, UsbCAdapter: 0);
+            }));
+
+        await Task.Delay(30);
+        Assert.False(secondRefresh.IsCompleted);
+
+        releaseFirst.Set();
+        var firstResult = await firstRefresh.WaitAsync(TimeSpan.FromSeconds(5));
+        var secondResult = await secondRefresh.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, overlapCount);
+        Assert.True(firstResult.PowerLimitChanged);
+        Assert.True(firstResult.Current.IsPowerLimitedOnAc);
+        Assert.Same(firstResult.Current, secondResult.Previous);
+        Assert.True(secondResult.PowerLimitChanged);
+        Assert.False(secondResult.Current.IsPowerLimitedOnAc);
+        Assert.Same(secondResult.Current, AcerCapabilitiesProvider.Current);
+    }
+
+    [Fact]
+    public void FirmwareEvents_DispatchesApGeEvent8And9_AlongsideModeKey7()
+    {
+        int modeKeys = 0;
+        var touchpadStates = new List<bool>();
+        var adapterPayloads = new List<byte>();
+        var boostPayloads = new List<byte>();
+
+        FirmwareEvents.FirmwareEventKind Dispatch(byte[]? detail, byte? touchpadHotkey = 0x83) =>
+            FirmwareEvents.DispatchEventDetail(
+                detail,
+                touchpadHotkey,
+                onModeKey: () => modeKeys++,
+                onTouchpad: enabled => touchpadStates.Add(enabled),
+                onAdapterStatus: status => adapterPayloads.Add(status),
+                onBatteryBoost: status => boostPayloads.Add(status));
+
+        // Kind 7 with 4 or 5 -> Mode key
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.ModeKey, Dispatch(new byte[] { 0x07, 0x04, 0x01 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.ModeKey, Dispatch(new byte[] { 0x07, 0x05 }));
+        Assert.Equal(2, modeKeys);
+        Assert.Empty(adapterPayloads);
+        Assert.Empty(boostPayloads);
+        Assert.Empty(touchpadStates);
+
+        // Kind 8 -> AdapterStatusChanged (payload byte 1, or 0 if 1-byte event)
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.AdapterStatus, Dispatch(new byte[] { 0x08, 0x02 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.AdapterStatus, Dispatch(new byte[] { 0x08 }));
+        Assert.Equal(new byte[] { 0x02, 0x00 }, adapterPayloads);
+
+        // Kind 9 -> BatteryBoostChanged (payload byte 1, or 0 if 1-byte event)
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.BatteryBoost, Dispatch(new byte[] { 0x09, 0x00 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.BatteryBoost, Dispatch(new byte[] { 0x09, 0x01 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.BatteryBoost, Dispatch(new byte[] { 0x09 }));
+        Assert.Equal(new byte[] { 0x00, 0x01, 0x00 }, boostPayloads);
+
+        // Kind 1 touchpad event still routes cleanly alongside 7/8/9
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.Touchpad, Dispatch(new byte[] { 0x01, 0x83, 0x00, 0x00 }));
+        Assert.Equal(new[] { false }, touchpadStates);
+
+        // Unknown / empty / null events are ignored
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.None, Dispatch(null));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.None, Dispatch(Array.Empty<byte>()));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.None, Dispatch(new byte[] { 0x07, 0x03 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.None, Dispatch(new byte[] { 0x0A, 0x01 }));
+        Assert.Equal(2, modeKeys);
+        Assert.Equal(2, adapterPayloads.Count);
+        Assert.Equal(3, boostPayloads.Count);
+        Assert.Single(touchpadStates);
+    }
+
+    // -------------------------------------------------------------------------
     // Test Doubles
     // -------------------------------------------------------------------------
 
@@ -1664,5 +2062,57 @@ public class EngineCoordinatorsTests
         }
 
         public void NotifyStateChanged() => NotifyStateChangedCalls++;
+    }
+
+    private sealed class FakeDynamicPowerInputHost : IInputEventsHost
+    {
+        public List<bool> PowerSourceChanges { get; } = new();
+        public List<string> DynamicPowerLimitSources { get; } = new();
+
+        public bool IsPreviewMode => false;
+        public bool OverlayEnabled => false;
+        public bool WinKeyLocked => false;
+        public bool OsdToastsEnabled => false;
+        public bool FnOsdEnabled => false;
+
+        public Task CyclePowerModeAsync() => Task.CompletedTask;
+        public void SetOverlayEnabled(bool enabled) { }
+        public void SetWinKeyLock(bool locked, bool showOsd) { }
+        public void RequestToggleMainPopup() { }
+        public void RequestStatusOsd(string title, string? subtitle) { }
+        public void RequestStatusOsd(string title, string? subtitle, OsdBadgeKind badge) { }
+        public void HandleSystemResume() { }
+        public void HandlePowerSourceChanged(bool acOnline) => PowerSourceChanges.Add(acOnline);
+        public void HandleDynamicPowerLimitChanged(string source) => DynamicPowerLimitSources.Add(source);
+    }
+
+    private sealed class DummyWmiTransport : IAcerWmiTransport
+    {
+        public bool IsHardwareSupported() => false;
+        public void InvalidateConnections() { }
+        public void InvalidateGaming() { }
+        public void InvalidateBattery() { }
+        public T ExecuteLocked<T>(Func<T> action) => action();
+        public bool IsGamingAvailable() => false;
+        public bool InvokeGaming(string methodName, ulong input) => false;
+        public ulong? InvokeGamingRaw(string methodName, ulong input) => null;
+        public bool TryInvokeGamingRaw(string methodName, ulong input, out ulong? output) { output = null; return false; }
+        public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true) => null;
+        public ulong? ReadGamingSensorRaw(uint address) => null;
+        public ulong? ReadGamingScalar(string methodName, ulong input) => null;
+        public bool WriteGamingScalar(string methodName, ulong input) => false;
+        public bool WriteGamingArray(string methodName, byte[] input) => false;
+        public byte[]? ReadGamingArray(string methodName) => null;
+        public bool GamingInputIsArray(string methodName) => false;
+        public string GamingInputShape(string methodName) => string.Empty;
+        public bool TryReadActionFunction(uint input, out ulong value) { value = 0; return false; }
+        public bool TryWriteActionFunction(ulong value) => false;
+        public BatteryWriteResult TrySetBatteryHealthControl(byte batteryNo, byte functionMask, byte functionStatus) => new(false, false, null);
+        public BatteryCalibrationStatusRaw? GetBatteryHealthControlStatus(byte batteryNo, byte functionQuery) => null;
+        public WmiClassInfo ProbeGamingClass() => new(false, null, Array.Empty<string>());
+        public WmiClassInfo ProbeBatteryClass() => new(false, null, Array.Empty<string>());
+        public bool TryGetClassMethods(string className, out string[] methods) { methods = Array.Empty<string>(); return false; }
+        public bool IsActionClassPresent() => false;
+        public string[] GetClassMethods(string className) => Array.Empty<string>();
     }
 }

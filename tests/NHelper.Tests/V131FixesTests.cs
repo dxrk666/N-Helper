@@ -2,6 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using NHelper.Engine;
+using NHelper.Enums;
 using NHelper.Localization;
 using NHelper.Managers;
 using NHelper.Ui;
@@ -768,6 +772,268 @@ public class V131FixesTests
         finally
         {
             Loc.SetCaptureOverride(null);
+        }
+    }
+
+    [Fact]
+    public async Task NvidiaGpuManager_EnsureClocksAppliedAsync_AppliesDeferredResetAfterD3Wake()
+    {
+        bool managingClocks = true;
+        bool hasOwnedOffsets = true;
+        bool gpuSleeping = true;
+        int currentCore = 100;
+        int currentMem = 200;
+        int readCalls = 0;
+        var writes = new List<(int Core, int Mem, string Source)>();
+        int clearOwnedCalls = 0;
+
+        var savedOffsets = new Dictionary<PowerProfile, (int Core, int Mem)>
+        {
+            [PowerProfile.Balanced] = (0, 0),
+            [PowerProfile.Turbo] = (100, 200)
+        };
+
+        Task<bool> RunWatchdog(PowerProfile profile) =>
+            NvidiaGpuManager.EnsureClocksAppliedCoreAsync(
+                profile,
+                isClockManagementEnabled: () => managingClocks,
+                hasOwnedOffsets: () => hasOwnedOffsets,
+                savedCoreOffset: p => savedOffsets.TryGetValue(p, out var pair) ? pair.Core : 0,
+                savedMemoryOffset: p => savedOffsets.TryGetValue(p, out var pair) ? pair.Mem : 0,
+                clampOffsets: (c, m) => (Math.Clamp(c, 0, 300), Math.Clamp(m, 0, 1000)),
+                isGpuSleeping: () => gpuSleeping,
+                tryGetClocks: () =>
+                {
+                    readCalls++;
+                    return (true, currentCore, currentMem, null);
+                },
+                trySetClocks: (c, m, src) =>
+                {
+                    writes.Add((c, m, src));
+                    currentCore = c;
+                    currentMem = m;
+                    hasOwnedOffsets = c != 0 || m != 0;
+                    return (true, null);
+                },
+                clearOwnedRecord: () =>
+                {
+                    clearOwnedCalls++;
+                    hasOwnedOffsets = false;
+                });
+
+        // 1. User switched to Balanced / battery (target 0/0) while dGPU sleeps in D3 -> must NOT touch or wake GPU
+        Assert.False(await RunWatchdog(PowerProfile.Balanced));
+        Assert.Equal(0, readCalls);
+        Assert.Empty(writes);
+        Assert.True(hasOwnedOffsets);
+
+        // 2. dGPU wakes from D3 -> watchdog reads clocks and applies deferred stock 0/0 reset
+        gpuSleeping = false;
+        Assert.True(await RunWatchdog(PowerProfile.Balanced));
+        Assert.Equal(1, readCalls);
+        Assert.Equal(new[] { (0, 0, "watchdog") }, writes);
+        Assert.False(hasOwnedOffsets);
+        Assert.Equal(0, currentCore);
+        Assert.Equal(0, currentMem);
+
+        // 3. Subsequent tick while stock & no owned offsets -> skips GPU read/write completely
+        Assert.True(await RunWatchdog(PowerProfile.Balanced));
+        Assert.Equal(1, readCalls);
+        Assert.Single(writes);
+
+        // 4. ManageGpuClocks disabled (0) while owned offsets remain from earlier AC session -> deferred 0/0 reset after D3 wake
+        managingClocks = false;
+        hasOwnedOffsets = true;
+        currentCore = 100;
+        currentMem = 200;
+        gpuSleeping = true;
+
+        Assert.False(await RunWatchdog(PowerProfile.Turbo));
+        Assert.Equal(1, readCalls);
+        Assert.Single(writes);
+
+        gpuSleeping = false;
+        Assert.True(await RunWatchdog(PowerProfile.Turbo));
+        Assert.Equal(2, readCalls);
+        Assert.Equal((0, 0, "watchdog-reset"), writes[^1]);
+        Assert.False(hasOwnedOffsets);
+
+        // 5. If GPU already reset itself to 0/0 during D3, clear owned record without a redundant write
+        hasOwnedOffsets = true;
+        currentCore = 0;
+        currentMem = 0;
+        int writesBefore = writes.Count;
+        Assert.True(await RunWatchdog(PowerProfile.Balanced));
+        Assert.Equal(writesBefore, writes.Count);
+        Assert.Equal(1, clearOwnedCalls);
+        Assert.False(hasOwnedOffsets);
+
+        // 6. TelemetryPoller 30-second D3-safe watchdog integration
+        long nowMs = 10_000;
+        bool pollerGpuSleeping = true;
+        var pollerCalls = new List<PowerProfile>();
+        var pollerHost = new FakeWatchdogTelemetryHost(PowerProfile.Balanced);
+        using var cts = new CancellationTokenSource();
+        using var poller = new TelemetryPoller(pollerHost, cts.Token)
+        {
+            SkipExternalProbesForTest = true,
+            TickCountMsProviderForTest = () => nowMs,
+            IsGpuSleepingOverrideForTest = () => pollerGpuSleeping,
+            IsGpuClockWatchdogNeededOverrideForTest = () => true,
+            EnsureGpuClocksOverrideForTest = p =>
+            {
+                pollerCalls.Add(p);
+                return Task.FromResult(true);
+            }
+        };
+
+        // While sleeping in D3 -> never invokes watchdog
+        await poller.PollHardwareOnceAsync();
+        Assert.Empty(pollerCalls);
+
+        // Wakes from D3 -> invokes watchdog promptly
+        pollerGpuSleeping = false;
+        nowMs += 1_500;
+        await poller.PollHardwareOnceAsync();
+        Assert.Equal(new[] { PowerProfile.Balanced }, pollerCalls);
+
+        // Within 30s interval -> throttled
+        nowMs += TelemetryPoller.GpuClockWatchdogIntervalMs - 1;
+        await poller.PollHardwareOnceAsync();
+        Assert.Single(pollerCalls);
+
+        // At >= 30s interval -> invokes watchdog again
+        nowMs += 1;
+        pollerHost.CurrentProfile = PowerProfile.Turbo;
+        await poller.PollHardwareOnceAsync();
+        Assert.Equal(new[] { PowerProfile.Balanced, PowerProfile.Turbo }, pollerCalls);
+    }
+
+    [Fact]
+    public async Task TelemetryPoller_GpuClockWatchdog_SkipsWhenPowerGateBusy_AndReadsAuthoritativeProfile()
+    {
+        var switchEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSwitch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool blockBalancedSwitch = false;
+        var watchdogCalls = new List<PowerProfile>();
+        bool watchdogResult = true;
+
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true),
+            SetPowerModeOverrideForTest = async profile =>
+            {
+                if (blockBalancedSwitch && profile == PowerProfile.Balanced)
+                {
+                    switchEntered.TrySetResult();
+                    await releaseSwitch.Task.ConfigureAwait(false);
+                }
+            },
+            EnsureGpuClocksOverrideForTest = profile =>
+            {
+                watchdogCalls.Add(profile);
+                return Task.FromResult(watchdogResult);
+            }
+        };
+
+        await engine.SetPowerModeAsync(PowerProfile.Turbo, showOsd: false, trigger: "test");
+        Assert.Equal(PowerProfile.Turbo, engine.CurrentProfile);
+
+        long nowMs = 10_000;
+        using var cts = new CancellationTokenSource();
+        using var poller = new TelemetryPoller(engine, cts.Token)
+        {
+            SkipExternalProbesForTest = true,
+            UseHostGpuWatchdogForTest = true,
+            TickCountMsProviderForTest = () => nowMs,
+            IsGpuSleepingOverrideForTest = () => false,
+            IsGpuClockWatchdogNeededOverrideForTest = () => true
+        };
+
+        // Hold _powerGate via an in-progress SetPowerModeAsync(Balanced) while switching from Turbo
+        blockBalancedSwitch = true;
+        var switchTask = engine.SetPowerModeAsync(PowerProfile.Balanced, showOsd: false, trigger: "test");
+        await switchEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            // Direct TryRunGpuClockWatchdogAsync returns false immediately without blocking or deadlocking
+            var directTask = engine.TryRunGpuClockWatchdogAsync(cts.Token);
+            Assert.Same(directTask, await Task.WhenAny(directTask, Task.Delay(250)));
+            Assert.False(await directTask);
+            Assert.Empty(watchdogCalls);
+
+            // TelemetryPoller tick skips while _powerGate is held and must NOT advance the 30s throttle timestamp
+            await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(watchdogCalls);
+        }
+        finally
+        {
+            releaseSwitch.TrySetResult();
+        }
+
+        await switchTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PowerProfile.Balanced, engine.CurrentProfile);
+
+        // Next tick only 1.5s later runs IMMEDIATELY with authoritative Balanced (never stale Turbo)
+        nowMs += 1_500;
+        await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new[] { PowerProfile.Balanced }, watchdogCalls);
+
+        // Respects the 30s throttle once a watchdog run succeeded
+        nowMs += TelemetryPoller.GpuClockWatchdogIntervalMs - 1;
+        await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(watchdogCalls);
+
+        // If a due watchdog run returns false (e.g. dGPU dipped back into D3), do not advance the 30s timestamp
+        watchdogResult = false;
+        nowMs += 1;
+        await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new[] { PowerProfile.Balanced, PowerProfile.Balanced }, watchdogCalls);
+
+        // Retries immediately on the next tick (+1.5s) and resumes throttling after returning true
+        watchdogResult = true;
+        nowMs += 1_500;
+        await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new[] { PowerProfile.Balanced, PowerProfile.Balanced, PowerProfile.Balanced }, watchdogCalls);
+
+        nowMs += TelemetryPoller.GpuClockWatchdogIntervalMs - 1;
+        await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, watchdogCalls.Count);
+    }
+
+    private sealed class FakeWatchdogTelemetryHost : ITelemetryHost
+    {
+        public FakeWatchdogTelemetryHost(PowerProfile initialProfile)
+        {
+            CurrentProfile = initialProfile;
+            Telemetry = new NTelemetrySnapshot(
+                CpuTempC: 50, CpuWatts: null, CpuClockMhz: null, CpuRpm: 2000,
+                GpuTempC: 0, GpuRpm: 0, GpuSleepingD3: true, GpuWatts: null, GpuLoadPct: null, GpuClockMhz: null,
+                IgpuLoadPct: null, BatteryPct: 80, IsAcPower: false, IsCharging: false, BatteryRateW: null,
+                PawnState: PawnIoDriverState.NotInstalled, ActiveAppProfileName: null,
+                CalibrationRunning: false, CalibrationStatusText: null);
+        }
+
+        public bool IsPreviewMode => false;
+        public bool IsAmdCpu => false;
+        public bool IsIntelCpu => false;
+        public bool HasNvidiaGpu => true;
+        public NvidiaGpuManager? GpuManager => null;
+        public PowerProfile CurrentProfile { get; set; }
+        public NTelemetrySnapshot Telemetry { get; private set; }
+        public string? ActiveAppProfileName => null;
+
+        public void UpdateAcPower(bool isAcPower) { }
+
+        public Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(false);
+
+        public Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken)
+        {
+            Telemetry = snapshot;
+            return Task.CompletedTask;
         }
     }
 }

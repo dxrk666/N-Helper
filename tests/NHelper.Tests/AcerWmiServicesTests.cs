@@ -854,6 +854,216 @@ public class AcerWmiServicesTests
     }
 
     [Fact]
+    public async Task SetPowerModeAsync_EcHidFailure_DoesNotFallThroughToWmi0x0B()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var ecHid = new EcHidInfo(
+            DevicePath: @"\\?\hid#vid_1025&pid_174b",
+            VendorId: 0x1025,
+            ProductId: 0x174B,
+            UsagePage: 0xFF05,
+            Usage: 0x0001,
+            FeatureLength: 65,
+            Version: "0.6",
+            Capability: 4,
+            Modes: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+            BatteryBoost: 1,
+            Adapter: 1,
+            OverclockProfiles: 4,
+            ModeLimit: 0,
+            UsbCAdapter: 0);
+
+        var caps = new AcerCapabilities(
+            Manufacturer: "Acer",
+            Model: "Nitro AN16S-61",
+            BiosVersion: "V1.05",
+            Smbios: AcerSmbios.Empty,
+            Wmi: new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[] { AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SetGamingMiscSetting },
+                SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+                ActionFunction: AcerActionFunction.Unknown),
+            EcHid: ecHid,
+            Profile: AcerModelProfile.Unknown);
+
+        Assert.Equal(PowerModeChannel.EcHid, caps.PowerModeChannel);
+
+        int ecHidAttempts = 0;
+        int invalidateCalls = 0;
+        var service = new AcerPowerModeService(
+            transport,
+            getCapabilities: () => caps,
+            invalidateCapabilities: () => invalidateCalls++,
+            settleSleep: _ => { },
+            setPowerModeViaEcHid: (_, _) =>
+            {
+                ecHidAttempts++;
+                return false;
+            });
+
+        var applied = await service.SetPowerModeAsync(PowerProfile.Performance);
+
+        Assert.False(applied);
+        Assert.Equal(1, ecHidAttempts);
+        Assert.Empty(transport.GamingInvocations);
+        Assert.Equal(0, invalidateCalls);
+    }
+
+    [Fact]
+    public async Task SetPowerModeAsync_ActionFunction7_DoesNotInvokeWmi0x0B()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var caps = new AcerCapabilities(
+            Manufacturer: "Acer",
+            Model: "Predator PHN16-73",
+            BiosVersion: "V1.00",
+            Smbios: AcerSmbios.Empty,
+            Wmi: new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[] { AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SetGamingMiscSetting },
+                SupportedProfiles: Array.Empty<PowerProfile>(),
+                ActionFunction: AcerActionFunction.OperatingMode),
+            EcHid: null,
+            Profile: AcerModelProfile.Unknown);
+
+        Assert.Equal(PowerModeChannel.ActionFunction7, caps.PowerModeChannel);
+
+        var service = new AcerPowerModeService(
+            transport,
+            getCapabilities: () => caps,
+            settleSleep: _ => { });
+
+        var applied = await service.SetPowerModeAsync(PowerProfile.Performance);
+
+        Assert.False(applied);
+        Assert.Empty(transport.GamingInvocations);
+    }
+
+    [Fact]
+    public void WmiPowerLimit_TwoAcSupport_ChecksBit9_OtherwiseBit8_AndBatteryBoostByte5()
+    {
+        // 1. SMBIOS Type 0xAC record 0x0E parsing: AcSupport = val & 0x0F, TwoAcSupport = bit 1, PdSupport = bits 2..3
+        static byte[] BuildSmbios0xAc(ushort? record0x0EValue)
+        {
+            if (record0x0EValue is { } val)
+            {
+                return new byte[]
+                {
+                    0xAC, 0x09, 0x00, 0x00, // type 0xAC, formatted length 9, handle 0
+                    0x02, 0x5B,             // gaming version 2.91
+                    0x0E, (byte)(val & 0xFF), (byte)(val >> 8),
+                    0x00, 0x00,             // double-NUL string terminator
+                    0x7F, 0x04, 0x00, 0x00, 0x00, 0x00
+                };
+            }
+
+            return new byte[]
+            {
+                0xAC, 0x06, 0x00, 0x00,
+                0x02, 0x53,
+                0x00, 0x00,
+                0x7F, 0x04, 0x00, 0x00, 0x00, 0x00
+            };
+        }
+
+        var smbiosAbsent = AcerSmbios.Parse(BuildSmbios0xAc(null));
+        Assert.Null(smbiosAbsent.AcSupport);
+        Assert.False(smbiosAbsent.TwoAcSupport);
+        Assert.False(smbiosAbsent.PdSupport);
+
+        var smbiosTwoAcOnly = AcerSmbios.Parse(BuildSmbios0xAc(0x0002));
+        Assert.Equal((byte)0x02, smbiosTwoAcOnly.AcSupport);
+        Assert.True(smbiosTwoAcOnly.TwoAcSupport);
+        Assert.False(smbiosTwoAcOnly.PdSupport);
+
+        var smbiosPdOnly = AcerSmbios.Parse(BuildSmbios0xAc(0x0004));
+        Assert.Equal((byte)0x04, smbiosPdOnly.AcSupport);
+        Assert.False(smbiosPdOnly.TwoAcSupport);
+        Assert.True(smbiosPdOnly.PdSupport);
+
+        var smbiosBoth = AcerSmbios.Parse(BuildSmbios0xAc(0x001E)); // high nibble masked off -> 0x0E
+        Assert.Equal((byte)0x0E, smbiosBoth.AcSupport);
+        Assert.True(smbiosBoth.TwoAcSupport);
+        Assert.True(smbiosBoth.PdSupport);
+
+        // 2. APGeAction(0x0A) decoding: bit 9 when TwoAcSupport==true, bit 8 when false, status byte == 0 required
+        Assert.True(AcerWmiProtocol.TryDecodeApGeAcStatus(0x0100UL, twoAcSupport: true, out var weakOnTwoAc, out var status01));
+        Assert.False(weakOnTwoAc);
+        Assert.Equal((byte)0x01, status01);
+
+        Assert.True(AcerWmiProtocol.TryDecodeApGeAcStatus(0x0100UL, twoAcSupport: false, out var okOnSingleAc, out _));
+        Assert.True(okOnSingleAc);
+
+        Assert.True(AcerWmiProtocol.TryDecodeApGeAcStatus(0x0200UL, twoAcSupport: true, out var barrelOnTwoAc, out var status02));
+        Assert.True(barrelOnTwoAc);
+        Assert.Equal((byte)0x02, status02);
+
+        Assert.True(AcerWmiProtocol.TryDecodeApGeAcStatus(0x0200UL, twoAcSupport: false, out var bit8ZeroOnSingleAc, out _));
+        Assert.False(bit8ZeroOnSingleAc);
+
+        Assert.True(AcerWmiProtocol.TryDecodeApGeAcStatus(0x0300UL, twoAcSupport: true, out var bothBitsSet, out var status03));
+        Assert.True(bothBitsSet);
+        Assert.Equal((byte)0x03, status03);
+
+        Assert.False(AcerWmiProtocol.TryDecodeApGeAcStatus(0x0301UL, twoAcSupport: true, out _, out _));
+
+        // 3. GetGamingSysInfo(0x02) Battery Boost decoding: status byte == 0 required, byte 5 == 1 -> ready
+        Assert.True(AcerWmiProtocol.TryDecodeBatteryBoost(1UL << 40, out var boostOn));
+        Assert.True(boostOn);
+
+        Assert.True(AcerWmiProtocol.TryDecodeBatteryBoost(0UL, out var boostOff));
+        Assert.False(boostOff);
+
+        Assert.False(AcerWmiProtocol.TryDecodeBatteryBoost((1UL << 40) | 1UL, out _));
+
+        // 4. WMI soft-gating in AcerCapabilities.IsPowerLimitedOnAc (zero regressions on legacy BIOS)
+        var wmiSurface = new AcerWmiSurface(
+            GamingClassPresent: true,
+            ActionClassPresent: true,
+            GamingMethods: new[] { AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SetGamingMiscSetting, AcerWmiProtocol.GetGamingSysInfo },
+            SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+            ActionFunction: AcerActionFunction.Unknown);
+
+        // Legacy BIOS without SMBIOS 0x0E returning all-zeros must NOT falsely lock out Performance/Turbo
+        var legacyTransport = new FakeAcerWmiTransport();
+        legacyTransport.ActionReadValues[AcerWmiProtocol.ActionFunctionAcStatus] = 0x0000UL;
+        legacyTransport.GamingMethodReads[(AcerWmiProtocol.GetGamingSysInfo, AcerWmiProtocol.SysInfoBatteryBoost)] = 0x0000UL;
+        var legacyLimits = AcerCapabilitiesProvider.ReadWmiPowerLimits(legacyTransport, smbiosAbsent);
+        var legacyCaps = new AcerCapabilities("Acer", "Nitro AN515-55", "V1.00", smbiosAbsent, wmiSurface, null, AcerModelProfile.Unknown, WmiPowerLimits: legacyLimits);
+        Assert.Null(legacyLimits.BatteryBoostReady);
+        Assert.False(legacyCaps.IsPowerLimitedOnAc);
+        Assert.Contains(PowerProfile.Turbo, legacyCaps.AllowedModes(isOnline: true));
+
+        // Modern TwoAcSupport BIOS with weak USB-C PD (statusByte 0x01: bit 0=1, bit 1=0) -> limited on AC
+        var modernTransport = new FakeAcerWmiTransport();
+        modernTransport.ActionReadValues[AcerWmiProtocol.ActionFunctionAcStatus] = 0x0100UL;
+        modernTransport.GamingMethodReads[(AcerWmiProtocol.GetGamingSysInfo, AcerWmiProtocol.SysInfoBatteryBoost)] = 1UL << 40;
+        var weakPdLimits = AcerCapabilitiesProvider.ReadWmiPowerLimits(modernTransport, smbiosBoth);
+        var weakPdCaps = new AcerCapabilities("Acer", "Nitro ANV16-41", "V1.10", smbiosBoth, wmiSurface, null, AcerModelProfile.Unknown, WmiPowerLimits: weakPdLimits);
+        Assert.True(weakPdCaps.IsPowerLimitedOnAc);
+        Assert.Equal(new[] { PowerProfile.Quiet, PowerProfile.Balanced }, weakPdCaps.AllowedModes(isOnline: true));
+
+        // Modern TwoAcSupport BIOS with full barrel AC (statusByte 0x03) and BatteryBoost ready -> full modes
+        modernTransport.ActionReadValues[AcerWmiProtocol.ActionFunctionAcStatus] = 0x0300UL;
+        var fullAcLimits = AcerCapabilitiesProvider.ReadWmiPowerLimits(modernTransport, smbiosBoth);
+        var fullAcCaps = weakPdCaps with { WmiPowerLimits = fullAcLimits };
+        Assert.False(fullAcCaps.IsPowerLimitedOnAc);
+        Assert.Equal(
+            new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+            fullAcCaps.AllowedModes(isOnline: true));
+
+        // Modern TwoAcSupport BIOS with full barrel AC but BatteryBoost=0 (raw 0 with SMBIOS 0x0E present) -> limited on AC
+        modernTransport.GamingMethodReads[(AcerWmiProtocol.GetGamingSysInfo, AcerWmiProtocol.SysInfoBatteryBoost)] = 0UL;
+        var lowBoostLimits = AcerCapabilitiesProvider.ReadWmiPowerLimits(modernTransport, smbiosBoth);
+        var lowBoostCaps = fullAcCaps with { WmiPowerLimits = lowBoostLimits };
+        Assert.Equal(false, lowBoostLimits.BatteryBoostReady);
+        Assert.True(lowBoostCaps.IsPowerLimitedOnAc);
+        Assert.Equal(new[] { PowerProfile.Quiet, PowerProfile.Balanced }, lowBoostCaps.AllowedModes(isOnline: true));
+    }
+
+    [Fact]
     public void KeyboardBacklight_SetWmiKeyboardBrightness_Target50_ForceNudgeTrue_Nudges25Sleeps60Writes50()
     {
         var (transport, service, sleeps) = CreateBacklightHarness(initialBrightness: 100, timeoutSeconds: 30);

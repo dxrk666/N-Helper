@@ -23,6 +23,9 @@ public enum AcerGamingRecord : byte
     /// <summary>1: the firmware shows a custom boot logo from the EFI system partition.</summary>
     CustomBootLogo = 0x0D,
 
+    /// <summary>AC adapter / USB-C PD support flags (low nibble: bit 1 = Two_AC_Support, bits 2-3 = PD_Support).</summary>
+    AcSupport = 0x0E,
+
     /// <summary>1: operating-mode controls are supported.</summary>
     OperatingModes = 0x0F,
 
@@ -77,6 +80,16 @@ public sealed record AcerSmbios(
     /// <summary>1, 3 or 4: a keyboard driven by the embedded controller; null when absent.</summary>
     public ushort? KeyboardType => Gaming(AcerGamingRecord.KeyboardType);
 
+    /// <summary>Low nibble of Type 0xAC record 0x0E (AC/PD support flags); null when the record is absent.</summary>
+    public byte? AcSupport =>
+        Gaming(AcerGamingRecord.AcSupport) is { } value ? (byte)(value & 0x0F) : null;
+
+    /// <summary>Bit 1 of record 0x0E: dual-adapter support (full-wattage barrel AC vs secondary/USB-C PD).</summary>
+    public bool TwoAcSupport => AcSupport is { } value && (value & 0x02) != 0;
+
+    /// <summary>Bits 2..3 of record 0x0E: USB-C Power Delivery support.</summary>
+    public bool PdSupport => AcSupport is { } value && (value & 0x0C) != 0;
+
     /// <summary>A record's value; null when it is missing or reads 0xFF ("not present").</summary>
     public ushort? Gaming(AcerGamingRecord record) =>
         GamingRecords.Where(r => r.Id == (byte)record)
@@ -109,11 +122,14 @@ public sealed record AcerSmbios(
     public string Describe()
     {
         var version = GamingVersion is { } v ? v.ToString("0.00") : "unknown";
+        var acInfo = AcSupport is { } ac
+            ? $"; ac support 0x{ac:X} (twoAc={(TwoAcSupport ? "yes" : "no")}, pd={(PdSupport ? "yes" : "no")})"
+            : "";
         return $"gaming interface {version}; " +
                $"operating modes {(OperatingModesListed ? "listed" : "not listed")}; " +
                $"keyboard colour {KeyboardColor?.ToString() ?? "unknown"}; " +
                $"ec light bars {(HasEcLightBars ? "yes" : "no")}; " +
-               $"hotkey functions {HotkeyFunctions.Count}";
+               $"hotkey functions {HotkeyFunctions.Count}{acInfo}";
     }
 
     /// <summary>Reads the tables Windows was given at boot; empty when they are unavailable.</summary>

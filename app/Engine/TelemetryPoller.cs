@@ -41,6 +41,7 @@ public sealed record NTelemetrySnapshot(
 
 internal interface ITelemetryHost
 {
+    bool IsPreviewMode { get; }
     bool IsAmdCpu { get; }
     bool IsIntelCpu { get; }
     bool HasNvidiaGpu { get; }
@@ -50,22 +51,31 @@ internal interface ITelemetryHost
     string? ActiveAppProfileName { get; }
 
     void UpdateAcPower(bool isAcPower);
+    Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken);
     Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken);
 }
 
 internal sealed class TelemetryPoller : IDisposable
 {
+    internal const long GpuClockWatchdogIntervalMs = 30_000;
+
     private readonly ITelemetryHost _host;
     private readonly CancellationToken _stopToken;
     private readonly object _timerGate = new();
     private System.Threading.Timer? _pollTimer;
     private int _pollRunning;
     private int _tickCount;
+    private long _lastGpuClockWatchdogTickMs = long.MinValue;
     private int _disposed;
 
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     internal Func<AmdExtendedTelemetry>? ReadAmdExtendedTelemetryOverrideForTest { get; set; }
+    internal Func<long>? TickCountMsProviderForTest { get; set; }
+    internal Func<PowerProfile, Task<bool>>? EnsureGpuClocksOverrideForTest { get; set; }
+    internal Func<bool>? IsGpuClockWatchdogNeededOverrideForTest { get; set; }
+    internal Func<bool>? IsGpuSleepingOverrideForTest { get; set; }
+    internal bool UseHostGpuWatchdogForTest { get; set; }
     internal bool SkipExternalProbesForTest { get; set; }
 
     public TelemetryPoller(ITelemetryHost host, CancellationToken stopToken)
@@ -231,6 +241,43 @@ internal sealed class TelemetryPoller : IDisposable
         {
             try { CpuPowerCap.Reassert(_host.CurrentProfile, CpuPowerCap.TuningProfile(), modeChanged: false); }
             catch { }
+        }
+
+        // D3-safe 30-second GPU OC watchdog: applies deferred offsets or stock 0/0 resets once the dGPU wakes.
+        bool effectiveGpuSleeping = IsGpuSleepingOverrideForTest != null
+            ? IsGpuSleepingOverrideForTest()
+            : gpuSleeping;
+        bool allowWatchdogInPreview = UseHostGpuWatchdogForTest || EnsureGpuClocksOverrideForTest != null;
+        bool hasWatchdogTarget = EnsureGpuClocksOverrideForTest != null ||
+            UseHostGpuWatchdogForTest ||
+            (!SkipExternalProbesForTest && gpuManager != null);
+        if ((!_host.IsPreviewMode || allowWatchdogInPreview) && !effectiveGpuSleeping && hasWatchdogTarget)
+        {
+            bool watchdogNeeded = IsGpuClockWatchdogNeededOverrideForTest != null
+                ? IsGpuClockWatchdogNeededOverrideForTest()
+                : (NvidiaGpuManager.IsClockManagementEnabled() || (gpuManager?.HasOwnedOffsets() == true));
+
+            if (watchdogNeeded)
+            {
+                long nowMs = TickCountMsProviderForTest?.Invoke() ?? Environment.TickCount64;
+                long lastMs = Volatile.Read(ref _lastGpuClockWatchdogTickMs);
+                if (lastMs == long.MinValue || (nowMs - lastMs) >= GpuClockWatchdogIntervalMs)
+                {
+                    try
+                    {
+                        bool applied = EnsureGpuClocksOverrideForTest != null
+                            ? await EnsureGpuClocksOverrideForTest(_host.CurrentProfile).ConfigureAwait(false)
+                            : await _host.TryRunGpuClockWatchdogAsync(_stopToken).ConfigureAwait(false);
+                        if (applied)
+                            Volatile.Write(ref _lastGpuClockWatchdogTickMs, nowMs);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn("Engine: GPU clock watchdog failed.", ex);
+                    }
+                }
+            }
         }
 
         double? batRateW = prev.BatteryRateW;

@@ -24,6 +24,14 @@ internal sealed record EcHidInfo(
     ushort? ModeLimit,
     ushort? UsbCAdapter);
 
+/// <summary>Dynamic AC/battery/mode-limit status snapshot read from an existing EC HID interface.</summary>
+internal readonly record struct EcHidDynamicPowerStatus(
+    ushort? BatteryBoost,
+    ushort? Adapter,
+    ushort? OverclockProfiles,
+    ushort? ModeLimit,
+    ushort? UsbCAdapter);
+
 /// <summary>
 /// The embedded controller's HID feature-report interface: how Acer's own software, and OpenSense,
 /// actually change the operating mode on 2024+ Nitro/Predator models.
@@ -46,29 +54,29 @@ internal sealed class AcerEcHid : IDisposable
     /// <summary>Acer's gaming HID page, where the Nitro key arrives on some models.</summary>
     private const ushort GamingUsagePage = 0x0088;
 
-    private const byte ReportId = 0xA0;
-    private const ushort RequestHeader = 0xA000;
-    private const ushort StatusDone = 0xE000;
-    private const ushort StatusUnsupported = 0xE001;
-    private const ushort CommandStatus = 0x0000;
-    private const ushort CommandMode = 0x0001;
+    internal const byte ReportId = 0xA0;
+    internal const ushort RequestHeader = 0xA000;
+    internal const ushort StatusDone = 0xE000;
+    internal const ushort StatusUnsupported = 0xE001;
+    internal const ushort CommandStatus = 0x0000;
+    internal const ushort CommandMode = 0x0001;
 
     /// <summary>Device settings; device 2 is the keyboard backlight (brightness and auto-off).</summary>
     private const ushort CommandDevice = 0x000A;
     private const byte KeyboardBacklight = 2;
-    private const byte FunctionSet = 1;
-    private const byte FunctionGet = 2;
-    private const int MinimumReportLength = 65;
+    internal const byte FunctionSet = 1;
+    internal const byte FunctionGet = 2;
+    internal const int MinimumReportLength = 65;
     private const int Attempts = 5;
 
     /// <summary>Status query for the operating-mode capability.</summary>
-    private const byte StatusModeCapability = 5;
+    internal const byte StatusModeCapability = 5;
 
-    private const byte StatusBatteryBoost = 2;
-    private const byte StatusAdapter = 3;
-    private const byte StatusOverclockProfiles = 4;
-    private const byte StatusModeLimit = 6;
-    private const byte StatusUsbCAdapter = 7;
+    internal const byte StatusBatteryBoost = 2;
+    internal const byte StatusAdapter = 3;
+    internal const byte StatusOverclockProfiles = 4;
+    internal const byte StatusModeLimit = 6;
+    internal const byte StatusUsbCAdapter = 7;
 
     /// <summary>The mutex Acer's services and OpenSense take around each exchange.</summary>
     private const string MachineLockName = @"Global\ECHIDFeatureVID_1025&PID_174B";
@@ -83,17 +91,20 @@ internal sealed class AcerEcHid : IDisposable
 
     private readonly SafeFileHandle _handle;
     private readonly Mutex? _lock;
+    private readonly int _reportLength;
     private readonly byte[] _reply;
 
     private AcerEcHid(
         SafeFileHandle handle,
         Mutex? machineLock,
         EcHidInterface info,
-        IReadOnlyList<PowerProfile>? knownModes)
+        IReadOnlyList<PowerProfile>? knownModes,
+        string? knownVersion = null)
     {
         _handle = handle;
         _lock = machineLock;
-        _reply = new byte[Math.Max(info.FeatureLength, MinimumReportLength)];
+        _reportLength = Math.Max(info.FeatureLength, MinimumReportLength);
+        _reply = new byte[_reportLength];
 
         DevicePath = info.Path;
         VendorId = info.VendorId;
@@ -105,20 +116,21 @@ internal sealed class AcerEcHid : IDisposable
         if (knownModes is { Count: > 0 })
         {
             // The capability probe already read the mode list; do not pay for it on every write.
+            Version = knownVersion;
             Modes = knownModes;
         }
         else
         {
             Version = ReadVersion();
-            Capability = ReadStatus(StatusModeCapability);
+            Capability = ReadStatus(StatusModeCapability, Version);
             Modes = ModesFor(Capability);
 
             // The rest of what the controller says about power and modes; read once, at probe time.
-            BatteryBoost = ReadStatus(StatusBatteryBoost);
-            Adapter = ReadStatus(StatusAdapter);
-            OverclockProfiles = ReadStatus(StatusOverclockProfiles);
-            ModeLimit = ReadStatus(StatusModeLimit);
-            UsbCAdapter = ReadStatus(StatusUsbCAdapter);
+            BatteryBoost = ReadStatus(StatusBatteryBoost, Version);
+            Adapter = ReadStatus(StatusAdapter, Version);
+            OverclockProfiles = ReadStatus(StatusOverclockProfiles, Version);
+            ModeLimit = ReadStatus(StatusModeLimit, Version);
+            UsbCAdapter = ReadStatus(StatusUsbCAdapter, Version);
         }
     }
 
@@ -169,6 +181,25 @@ internal sealed class AcerEcHid : IDisposable
     /// exchanges on every mode change.
     /// </summary>
     public static AcerEcHid? OpenWith(IReadOnlyList<PowerProfile> modes) => OpenInternal(modes);
+
+    /// <summary>
+    /// Re-reads only the dynamic AC/battery/mode-limit statuses (2, 3, 4, 6, 7) using the already
+    /// discovered mode list and version, avoiding a full static capability re-probe.
+    /// </summary>
+    public static EcHidDynamicPowerStatus? ReadDynamicPowerStatuses(EcHidInfo existing)
+    {
+        ArgumentNullException.ThrowIfNull(existing);
+        using var hid = OpenInternal(existing.Modes, existing.Version);
+        if (hid is null) return null;
+
+        var version = hid.Version ?? hid.ReadVersion();
+        return new EcHidDynamicPowerStatus(
+            BatteryBoost: hid.ReadStatus(StatusBatteryBoost, version),
+            Adapter: hid.ReadStatus(StatusAdapter, version),
+            OverclockProfiles: hid.ReadStatus(StatusOverclockProfiles, version),
+            ModeLimit: hid.ReadStatus(StatusModeLimit, version),
+            UsbCAdapter: hid.ReadStatus(StatusUsbCAdapter, version));
+    }
 
     /// <summary>Reads what the interface offers and closes it; null when this model has none.</summary>
     public static EcHidInfo? Probe()
@@ -241,7 +272,9 @@ internal sealed class AcerEcHid : IDisposable
         return devices;
     }
 
-    private static AcerEcHid? OpenInternal(IReadOnlyList<PowerProfile>? knownModes)
+    private static AcerEcHid? OpenInternal(
+        IReadOnlyList<PowerProfile>? knownModes,
+        string? knownVersion = null)
     {
         foreach (var path in HidInterop.DevicePaths())
         {
@@ -262,7 +295,7 @@ internal sealed class AcerEcHid : IDisposable
                 continue;
             }
 
-            return new AcerEcHid(handle, OpenMachineLock(), info, knownModes);
+            return new AcerEcHid(handle, OpenMachineLock(), info, knownModes, knownVersion);
         }
 
         return null;
@@ -339,13 +372,20 @@ internal sealed class AcerEcHid : IDisposable
         return Byte(data, 4) == 0 ? $"{Byte(data, 6)}.{Byte(data, 7)}" : null;
     }
 
-    private ushort? ReadStatus(byte type)
+    private ushort? ReadStatus(byte type, string? version)
     {
         if (Exchange(CommandStatus, type) is not { } reply) return null;
+        return DecodeStatusReply(reply.Data, type, version);
+    }
 
-        // From version 0.6 the answer repeats the type at 4 and carries the value two bytes later.
-        var echoesType = Version != null && IsVersionAtLeast(Version, 0, 6);
-        var data = reply.Data;
+    /// <summary>
+    /// Decodes a <c>CommandStatus</c> reply payload according to EC HID version:
+    /// pre-0.6 puts the 16-bit value at offset 4..5; version &gt;= 0.6 echoes <paramref name="type"/>
+    /// at offset 4 and puts the 16-bit value at offset 6..7.
+    /// </summary>
+    internal static ushort? DecodeStatusReply(byte[] data, byte type, string? version)
+    {
+        var echoesType = version != null && IsVersionAtLeast(version, 0, 6);
         if (!echoesType) return Word(data, 4);
         return Byte(data, 4) == type ? Word(data, 6) : null;
     }
@@ -362,7 +402,7 @@ internal sealed class AcerEcHid : IDisposable
         return f > first || (f == first && s >= second);
     }
 
-    private static IReadOnlyList<PowerProfile> ModesFor(ushort? capability) => capability switch
+    internal static IReadOnlyList<PowerProfile> ModesFor(ushort? capability) => capability switch
     {
         // Acer's capability value is how many modes there are; Eco only exists in the five-mode list.
         1 or 2 => new[] { PowerProfile.Balanced },
@@ -372,14 +412,23 @@ internal sealed class AcerEcHid : IDisposable
         _ => Array.Empty<PowerProfile>()
     };
 
-    private byte? ValueFor(PowerProfile mode)
+    private byte? ValueFor(PowerProfile mode) => ValueFor(Modes, mode);
+
+    internal static byte? ValueFor(IReadOnlyList<PowerProfile> modes, PowerProfile mode)
     {
-        var index = Array.IndexOf(Modes.ToArray(), mode);
-        return index < 0 ? null : (byte)(Modes.Count - 1 - index);
+        for (var i = 0; i < modes.Count; i++)
+        {
+            if (modes[i] == mode)
+                return (byte)(modes.Count - 1 - i);
+        }
+
+        return null;
     }
 
-    private PowerProfile? ModeFromValue(byte value) =>
-        value < Modes.Count ? Modes[Modes.Count - 1 - value] : null;
+    private PowerProfile? ModeFromValue(byte value) => ModeFromValue(Modes, value);
+
+    internal static PowerProfile? ModeFromValue(IReadOnlyList<PowerProfile> modes, byte value) =>
+        value < modes.Count ? modes[modes.Count - 1 - value] : null;
 
     /// <summary>
     /// One request/answer exchange. The controller answers a feature report a few milliseconds
@@ -387,7 +436,7 @@ internal sealed class AcerEcHid : IDisposable
     /// </summary>
     private Reply? Exchange(ushort command, byte function, params byte[] data)
     {
-        var request = BuildRequest(command, function, data);
+        var request = BuildRequest(command, function, data, _reportLength);
 
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
@@ -426,9 +475,14 @@ internal sealed class AcerEcHid : IDisposable
         return null;
     }
 
-    private static byte[] BuildRequest(ushort command, byte function, byte[] data)
+    internal static byte[] BuildRequest(
+        ushort command,
+        byte function,
+        byte[] data,
+        int reportLength = MinimumReportLength)
     {
-        var report = new byte[MinimumReportLength];
+        var length = Math.Max(reportLength, MinimumReportLength);
+        var report = new byte[length];
         report[0] = ReportId;
         report[1] = (byte)(RequestHeader & 0xFF);
         report[2] = (byte)(RequestHeader >> 8);
@@ -436,11 +490,11 @@ internal sealed class AcerEcHid : IDisposable
         report[4] = (byte)(command >> 8);
         report[5] = function;
         if (data.Length > 0)
-            Array.Copy(data, 0, report, 6, Math.Min(data.Length, MinimumReportLength - 6));
+            Array.Copy(data, 0, report, 6, Math.Min(data.Length, length - 6));
         return report;
     }
 
-    private static Reply? Decode(byte[] report)
+    internal static Reply? Decode(byte[] report)
     {
         if (report.Length < 6 || report[0] != ReportId) return null;
 
@@ -474,7 +528,7 @@ internal sealed class AcerEcHid : IDisposable
         _lock?.Dispose();
     }
 
-    private readonly record struct Reply(ushort Status, ushort Command, byte[] Data);
+    internal readonly record struct Reply(ushort Status, ushort Command, byte[] Data);
 
     private sealed record EcHidInterface(
         string Path, ushort VendorId, ushort ProductId, ushort UsagePage, ushort Usage, int FeatureLength);

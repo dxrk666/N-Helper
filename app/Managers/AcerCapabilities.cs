@@ -48,6 +48,23 @@ internal sealed record AcerWmiSurface(
         false, false, Array.Empty<string>(), Array.Empty<PowerProfile>(), AcerActionFunction.Unknown);
 }
 
+/// <summary>Dynamic AC / Battery Boost status probed over WMI (<c>APGeAction(0x0A)</c> &amp; <c>GetGamingSysInfo(0x02)</c>).</summary>
+internal sealed record AcerWmiPowerLimits(
+    byte? AcStatusByte,
+    bool? AcSufficient,
+    bool? BatteryBoostReady,
+    bool TwoAcSupport,
+    bool PdSupport)
+{
+    public static AcerWmiPowerLimits Empty { get; } = new(null, null, null, false, false);
+}
+
+/// <summary>Result of a lightweight dynamic power-limit refresh without re-running full hardware discovery.</summary>
+internal readonly record struct DynamicPowerLimitsRefreshResult(
+    AcerCapabilities Previous,
+    AcerCapabilities Current,
+    bool PowerLimitChanged);
+
 /// <summary>
 /// Everything N-Helper knows about this machine's Acer interfaces, probed once and cached.
 ///
@@ -62,7 +79,9 @@ internal sealed record AcerCapabilities(
     AcerSmbios Smbios,
     AcerWmiSurface Wmi,
     EcHidInfo? EcHid,
-    AcerModelProfile Profile)
+    AcerModelProfile Profile,
+    string? SystemFamily = null,
+    AcerWmiPowerLimits? WmiPowerLimits = null)
 {
     public PowerModeChannel PowerModeChannel =>
         EcHid is { Modes.Count: > 0 } ? PowerModeChannel.EcHid
@@ -102,24 +121,50 @@ internal sealed record AcerCapabilities(
     /// NitroSense rules even where the controller answers the same statuses.
     /// </summary>
     public bool IsPredator =>
-        Model?.Contains("Predator", StringComparison.OrdinalIgnoreCase) == true;
+        Model?.Contains("Predator", StringComparison.OrdinalIgnoreCase) == true ||
+        SystemFamily?.Contains("Predator", StringComparison.OrdinalIgnoreCase) == true;
 
     /// <summary>
     /// 2024+ Predators whose EC HID sets the mode and carries per-mode GPU overclock profiles.
+    /// Governs Predator battery rules (Quiet/Balanced only, without Eco).
     /// </summary>
     public bool EmbeddedControllerRules =>
         IsPredator && PowerModeChannel == PowerModeChannel.EcHid &&
         EcHid is { Modes.Count: > 0, OverclockProfiles: > 0 };
 
     /// <summary>
-    /// The Predator controller holds the mode list back on AC: its own mode limit, or a USB-C
-    /// adapter it does not call strong enough. Then only Quiet and Balanced. Nitro models do not
-    /// use this rule (their firmware answers the same statuses without meaning them as a limit).
+    /// Whether firmware currently restricts AC power modes to Quiet and Balanced (weak USB-C PD
+    /// adapter, EC mode limit, or Battery Boost below threshold).
     /// </summary>
-    public bool IsPowerLimitedOnAc =>
-        EmbeddedControllerRules && EcHid is { } ec &&
-        (ec.ModeLimit is > 0 ||
-         (ec.Adapter is { } adapter && (adapter & 1) == 0 && ec.UsbCAdapter is { } usbC && usbC != 1));
+    public bool IsPowerLimitedOnAc
+    {
+        get
+        {
+            if (PowerModeChannel == PowerModeChannel.EcHid)
+            {
+                return EcHid is { Modes.Count: > 0, OverclockProfiles: > 0 } ec &&
+                    (ec.ModeLimit is > 0 ||
+                     ec.BatteryBoost is 0 ||
+                     (ec.Adapter is { } adapter && (adapter & 1) == 0 && ec.UsbCAdapter is { } usbC && usbC != 1));
+            }
+
+            if (PowerModeChannel == PowerModeChannel.Wmi && WmiPowerLimits is { } wmiLimits)
+            {
+                // Soft-gate on APGeAction(0x0A) only when TwoAcSupport is confirmed and statusByte
+                // explicitly reports secondary/weak AC (bit 0 = 1, primary full-wattage bit 1 = 0).
+                bool weakSecondaryAc = wmiLimits.TwoAcSupport &&
+                    wmiLimits.AcStatusByte is { } acByte &&
+                    (acByte & 0x03) == 0x01;
+
+                // BatteryBoostReady is only populated when the BIOS is confirmed to implement
+                // GetGamingSysInfo(0x02), so legacy BIOSes returning 0/error never lock out modes.
+                bool batteryBoostBlocked = wmiLimits.BatteryBoostReady == false;
+                return weakSecondaryAc || batteryBoostBlocked;
+            }
+
+            return false;
+        }
+    }
 
     /// <summary>The supported modes the current power source allows, mirroring Acer's rules.</summary>
     public IReadOnlyList<PowerProfile> AllowedModes(bool isOnline)
@@ -147,7 +192,7 @@ internal sealed record AcerCapabilities(
     }
 
     public string Describe() =>
-        $"model {Model ?? "unknown"} ({BiosVersion ?? "unknown BIOS"}); " +
+        $"model {Model ?? "unknown"}{(string.IsNullOrWhiteSpace(SystemFamily) ? "" : $" [{SystemFamily}]")} ({BiosVersion ?? "unknown BIOS"}); " +
         $"channel {PowerModeChannel}; " +
         $"ec hid {(EcHid is null ? "absent" : $"{EcHid.Version ?? "?"} modes [{string.Join(", ", EcHid.Modes)}]")}; " +
         (EcHid is { } ec
@@ -156,6 +201,12 @@ internal sealed record AcerCapabilities(
               $"usbC {ec.UsbCAdapter?.ToString() ?? "?"}; "
             : "") +
         $"wmi modes [{string.Join(", ", Wmi.SupportedProfiles)}]; " +
+        (WmiPowerLimits is { } wl && (wl.AcStatusByte.HasValue || wl.BatteryBoostReady.HasValue || wl.TwoAcSupport || wl.PdSupport)
+            ? $"wmi power acByte {(wl.AcStatusByte is { } b ? $"0x{b:X2}" : "?")} " +
+              $"acOk {(wl.AcSufficient is { } ok ? (ok ? "yes" : "no") : "?")} " +
+              $"boost {(wl.BatteryBoostReady is { } bb ? (bb ? "yes" : "no") : "?")} " +
+              $"twoAc {(wl.TwoAcSupport ? "yes" : "no")} pd {(wl.PdSupport ? "yes" : "no")}; "
+            : "") +
         $"apge action {Wmi.ActionFunction}; " +
         Smbios.Describe();
 }
@@ -168,6 +219,7 @@ internal sealed record AcerCapabilities(
 internal static class AcerCapabilitiesProvider
 {
     private static readonly object Gate = new();
+    private static readonly object DynamicRefreshGate = new();
     private static AcerCapabilities? _cached;
 
     public static AcerCapabilities Current
@@ -195,15 +247,152 @@ internal static class AcerCapabilitiesProvider
         lock (Gate) _cached = null;
     }
 
+    /// <summary>
+    /// Re-reads only the live EC HID or WMI dynamic power-limit state without discarding static
+    /// SMBIOS/WMI/mode discovery, and atomically updates the cached <see cref="AcerCapabilities"/>.
+    /// </summary>
+    public static DynamicPowerLimitsRefreshResult RefreshDynamicPowerLimits() =>
+        RefreshDynamicPowerLimits(
+            AcerWmiManager.Transport,
+            AcerEcHid.ReadDynamicPowerStatuses);
+
+    internal static DynamicPowerLimitsRefreshResult RefreshDynamicPowerLimits(
+        IAcerWmiTransport transport,
+        Func<EcHidInfo, EcHidDynamicPowerStatus?> readEcHidDynamicStatus)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(readEcHidDynamicStatus);
+
+        lock (DynamicRefreshGate)
+        {
+            var previous = Current;
+            var updated = ApplyDynamicPowerLimits(previous, transport, readEcHidDynamicStatus);
+
+            lock (Gate)
+            {
+                if (ReferenceEquals(_cached, previous))
+                    _cached = updated;
+            }
+
+            var changed = previous.IsPowerLimitedOnAc != updated.IsPowerLimitedOnAc;
+            if (changed)
+            {
+                Logger.Info(
+                    $"Capabilities: AC power-limit state changed ({previous.IsPowerLimitedOnAc} -> " +
+                    $"{updated.IsPowerLimitedOnAc}); {updated.Describe()}");
+            }
+
+            return new DynamicPowerLimitsRefreshResult(previous, updated, changed);
+        }
+    }
+
+    internal static AcerCapabilities ApplyDynamicPowerLimits(
+        AcerCapabilities current,
+        IAcerWmiTransport transport,
+        Func<EcHidInfo, EcHidDynamicPowerStatus?> readEcHidDynamicStatus)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(readEcHidDynamicStatus);
+
+        if (current.PowerModeChannel == PowerModeChannel.EcHid && current.EcHid is { } ec)
+        {
+            try
+            {
+                var status = readEcHidDynamicStatus(ec);
+                if (status is not { } st)
+                    return current;
+
+                if (st.BatteryBoost is null &&
+                    st.Adapter is null &&
+                    st.OverclockProfiles is null &&
+                    st.ModeLimit is null &&
+                    st.UsbCAdapter is null)
+                {
+                    return current;
+                }
+
+                return current with
+                {
+                    EcHid = ec with
+                    {
+                        BatteryBoost = st.BatteryBoost,
+                        Adapter = st.Adapter,
+                        OverclockProfiles = st.OverclockProfiles ?? ec.OverclockProfiles,
+                        ModeLimit = st.ModeLimit,
+                        UsbCAdapter = st.UsbCAdapter
+                    }
+                };
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Capabilities: dynamic EC HID power-limit refresh failed.", ex);
+                return current;
+            }
+        }
+
+        if (current.PowerModeChannel == PowerModeChannel.Wmi)
+        {
+            try
+            {
+                var limits = ReadWmiPowerLimits(
+                    transport,
+                    current.Smbios,
+                    current.Wmi.ActionClassPresent,
+                    current.Wmi.GamingClassPresent,
+                    hasObservedBatteryBoostSupport: current.WmiPowerLimits?.BatteryBoostReady != null);
+                return current with { WmiPowerLimits = limits };
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Capabilities: dynamic WMI power-limit refresh failed.", ex);
+                return current;
+            }
+        }
+
+        return current;
+    }
+
+    internal static IDisposable OverrideCachedForTests(AcerCapabilities? capabilities)
+    {
+        AcerCapabilities? previous;
+        lock (Gate)
+        {
+            previous = _cached;
+            _cached = capabilities;
+        }
+
+        return new CachedCapabilitiesScope(previous);
+    }
+
+    private sealed class CachedCapabilitiesScope : IDisposable
+    {
+        private readonly AcerCapabilities? _previous;
+        private int _disposed;
+
+        public CachedCapabilitiesScope(AcerCapabilities? previous) => _previous = previous;
+
+        public void Dispose()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            lock (Gate) _cached = _previous;
+        }
+    }
+
     private static AcerCapabilities Probe()
     {
-        var (manufacturer, model, bios) = ReadIdentity();
+        var (manufacturer, model, systemFamily, bios) = ReadIdentity();
         var smbios = AcerSmbios.Read();
         var wmi = ProbeWmi();
         var ecHid = ProbeEcHid();
+        var wmiPowerLimits = (wmi.GamingClassPresent || wmi.ActionClassPresent) && ecHid is not { Modes.Count: > 0 }
+            ? ReadWmiPowerLimits(AcerWmiManager.Transport, smbios, wmi.ActionClassPresent, wmi.GamingClassPresent)
+            : new AcerWmiPowerLimits(null, null, null, smbios.TwoAcSupport, smbios.PdSupport);
 
         var capabilities = new AcerCapabilities(
-            manufacturer, model, bios, smbios, wmi, ecHid, AcerModelProfile.For(model));
+            manufacturer, model, bios, smbios, wmi, ecHid, AcerModelProfile.For(model), systemFamily, wmiPowerLimits);
 
         Logger.Info($"Capabilities: {capabilities.Describe()}");
 
@@ -217,14 +406,14 @@ internal static class AcerCapabilitiesProvider
         return capabilities;
     }
 
-    private static (string? Manufacturer, string? Model, string? Bios) ReadIdentity()
+    private static (string? Manufacturer, string? Model, string? SystemFamily, string? Bios) ReadIdentity()
     {
-        string? manufacturer = null, model = null, bios = null;
+        string? manufacturer = null, model = null, systemFamily = null, bios = null;
 
         try
         {
             using var searcher = new ManagementObjectSearcher(
-                "SELECT Manufacturer, Model FROM Win32_ComputerSystem");
+                "SELECT Manufacturer, Model, SystemFamily FROM Win32_ComputerSystem");
             using var results = searcher.Get();
             foreach (ManagementObject row in results)
             {
@@ -232,6 +421,7 @@ internal static class AcerCapabilitiesProvider
                 {
                     manufacturer = row["Manufacturer"]?.ToString();
                     model = row["Model"]?.ToString();
+                    try { systemFamily = row["SystemFamily"]?.ToString(); } catch { }
                 }
 
                 break;
@@ -261,7 +451,67 @@ internal static class AcerCapabilitiesProvider
             Logger.Warn("Capabilities: could not read the BIOS version.", ex);
         }
 
-        return (manufacturer, model, bios);
+        return (manufacturer, model, systemFamily, bios);
+    }
+
+    internal static AcerWmiPowerLimits ReadWmiPowerLimits(
+        IAcerWmiTransport transport,
+        AcerSmbios smbios,
+        bool actionClassPresent = true,
+        bool gamingClassPresent = true,
+        bool hasObservedBatteryBoostSupport = false)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(smbios);
+
+        byte? acStatusByte = null;
+        bool? acSufficient = null;
+        bool? batteryBoostReady = null;
+
+        if (actionClassPresent)
+        {
+            try
+            {
+                if (transport.TryReadActionFunction(AcerWmiProtocol.ActionFunctionAcStatus, out var acRaw) &&
+                    AcerWmiProtocol.TryDecodeApGeAcStatus(acRaw, smbios.TwoAcSupport, out var sufficient, out var statusByte))
+                {
+                    acStatusByte = statusByte;
+                    acSufficient = sufficient;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Capabilities: could not read APGeAction(0x0A) AC status.", ex);
+            }
+        }
+
+        if (gamingClassPresent)
+        {
+            try
+            {
+                var boostRaw = transport.ReadGamingMethod(
+                    AcerWmiProtocol.GetGamingSysInfo,
+                    AcerWmiProtocol.SysInfoBatteryBoost,
+                    logFailure: false);
+                if (boostRaw is { } raw &&
+                    AcerWmiProtocol.TryDecodeBatteryBoost(raw, out var boostReady) &&
+                    (raw != 0 || smbios.AcSupport.HasValue || hasObservedBatteryBoostSupport))
+                {
+                    batteryBoostReady = boostReady;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Capabilities: could not read GetGamingSysInfo(0x02) Battery Boost.", ex);
+            }
+        }
+
+        return new AcerWmiPowerLimits(
+            acStatusByte,
+            acSufficient,
+            batteryBoostReady,
+            smbios.TwoAcSupport,
+            smbios.PdSupport);
     }
 
     private static AcerWmiSurface ProbeWmi() => ProbeWmi(AcerWmiManager.Transport);

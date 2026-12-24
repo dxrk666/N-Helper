@@ -724,6 +724,7 @@ public class V111FixesTests
         public void RequestStatusOsd(string title, string? subtitle, OsdBadgeKind badge) { }
         public void HandleSystemResume() { }
         public void HandlePowerSourceChanged(bool acOnline) { }
+        public void HandleDynamicPowerLimitChanged(string source) { }
     }
 
     private sealed class FakeActivatableWindow : IActivatableWindow
