@@ -559,9 +559,10 @@ public static class EcProbe
 
     /// <summary>
     /// CoolBoost, the way Acer's own software exposes it: APGeAction function 7, where sub-function 0
-    /// says what function 7 is (byte 2: 1 = CoolBoost, 6 = the operating mode) and sub-function 2
-    /// reports the state (byte 1: 1 = on). Firmware without it answers zero to both. Read-only: the
-    /// sweep in CollectGenericFunction covers 0..0x40 and would miss the 0x0207 query.
+    /// reports a 4-bit capability mask in byte 2 (bit 0 = CoolBoost, bit 1 = Silent, bit 2 = Performance,
+    /// bit 3 = Turbo; status byte 0 must be 0) and sub-function 2 reports the state (byte 1: 1 = on;
+    /// status byte 0 must be 0). Read-only: the sweep in CollectGenericFunction covers 0..0x40 and would
+    /// miss the 0x0207 query.
     /// </summary>
     private static Dictionary<string, object?> CollectCoolBoost(List<string> errors)
     {
@@ -579,16 +580,27 @@ public static class EcProbe
             if (functionError != null) result["function7Error"] = functionError;
             if (stateError != null) result["stateError"] = stateError;
 
+            var functionStatus = ByteAt(functionRaw, 0);
+            var stateStatus = ByteAt(stateRaw, 0);
             var kind = ByteAt(functionRaw, 16);
+            var mask = kind is int k ? (int?)(k & 0x0F) : null;
             var value = ByteAt(stateRaw, 8);
+            result["function7Status"] = functionStatus;
             result["function7Kind"] = kind;
+            result["function7Mask"] = mask;
+            result["stateStatus"] = stateStatus;
             result["stateValue"] = value;
-            result["verdict"] = kind switch
-            {
-                1 => value == 1 ? "supported; currently on" : "supported; currently off",
-                6 => "function 7 is the operating mode, not CoolBoost",
-                _ => "not advertised by this firmware"
-            };
+            result["verdict"] = functionStatus != 0 || mask is null
+                ? "not advertised by this firmware"
+                : (mask.Value & 0x06) == 0x06
+                    ? "function 7 is the operating mode, not CoolBoost"
+                    : (mask.Value & 0x01) != 0
+                        ? (stateStatus == 0 && value == 1
+                            ? "supported; currently on"
+                            : stateStatus == 0
+                                ? "supported; currently off"
+                                : "supported; current state unreadable")
+                        : "not advertised by this firmware";
 
             return true;
         }, errors, "coolBoost");

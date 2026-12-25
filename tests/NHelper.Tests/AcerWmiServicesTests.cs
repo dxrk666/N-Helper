@@ -673,27 +673,142 @@ public class AcerWmiServicesTests
         var service = new AcerBatteryWmiService(transport);
 
         transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
-            AcerWmiProtocol.UsbChargingQuery | ((ulong)AcerWmiProtocol.UsbChargingOn << 8) | (20UL << 16);
+            ((ulong)AcerWmiProtocol.UsbChargingOn << 8) | (20UL << 16);
         Assert.Equal(new UsbChargingState(On: true, Floor: 20), service.GetUsbCharging());
 
         transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
-            AcerWmiProtocol.UsbChargingQuery | ((ulong)AcerWmiProtocol.UsbChargingOff << 8) | (10UL << 16);
+            ((ulong)AcerWmiProtocol.UsbChargingOff << 8) | (10UL << 16);
         Assert.Equal(new UsbChargingState(On: false, Floor: 10), service.GetUsbCharging());
 
         transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
-            AcerWmiProtocol.UsbChargingQuery | ((ulong)AcerWmiProtocol.UsbChargingOff << 8) | (0UL << 16);
+            ((ulong)AcerWmiProtocol.UsbChargingOff << 8) | (0UL << 16);
         Assert.Equal(new UsbChargingState(On: false, Floor: null), service.GetUsbCharging());
 
         transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
-            AcerWmiProtocol.UsbChargingQuery | (0x00UL << 8) | (20UL << 16);
+            (0x00UL << 8) | (20UL << 16);
         Assert.Null(service.GetUsbCharging());
 
         transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
-            AcerWmiProtocol.UsbChargingQuery | (0xFFUL << 8) | (20UL << 16);
+            (0xFFUL << 8) | (20UL << 16);
         Assert.Null(service.GetUsbCharging());
 
         transport.ActionReadValues.Remove(AcerWmiProtocol.UsbChargingQuery);
         Assert.Null(service.GetUsbCharging());
+    }
+
+    [Fact]
+    public void ParseBatteryHealthStatus_Rejects0xFFList_RequiresExactStatus1_AndDecodes16BitLeReturn()
+    {
+        // 1. uReturn = {0x00, 0x01} -> little-endian uint16 0x0100 (256), MUST fail (not 0!)
+        Assert.Equal(0x0100, BatteryCalibrationManager.ParseReturnCode(new byte[] { 0x00, 0x01 }));
+        Assert.Equal(0x0205, BatteryCalibrationManager.ParseReturnCode(new byte[] { 0x05, 0x02 }));
+        Assert.Equal(0x07, BatteryCalibrationManager.ParseReturnCode(new byte[] { 0x07 }));
+        Assert.Equal(0, BatteryCalibrationManager.ParseReturnCode(Array.Empty<byte>()));
+
+        var highByteErr = BatteryCalibrationManager.ParseBatteryHealthStatus(
+            rawReturn: new byte[] { 0x00, 0x01 },
+            rawList: (byte)0x03,
+            rawStatus: new byte[] { 0x01, 0x01, 0, 0, 0 });
+        Assert.False(highByteErr.ProbeSucceeded);
+        Assert.False(highByteErr.Limit80Supported);
+        Assert.False(highByteErr.Limit80Active);
+        Assert.False(highByteErr.CalibrationSupported);
+        Assert.False(highByteErr.CalibrationRunning);
+
+        // 2. uFunctionList == 0xFF (and null) -> MUST reject as ProbeSucceeded == false, all flags false
+        var list0xFF = BatteryCalibrationManager.ParseBatteryHealthStatus(
+            rawReturn: new byte[] { 0x00, 0x00 },
+            rawList: (byte)0xFF,
+            rawStatus: new byte[] { 0x01, 0x01, 0, 0, 0 });
+        Assert.False(list0xFF.ProbeSucceeded);
+        Assert.False(list0xFF.Limit80Supported);
+        Assert.False(list0xFF.Limit80Active);
+        Assert.False(list0xFF.CalibrationSupported);
+        Assert.False(list0xFF.CalibrationRunning);
+
+        var nullList = BatteryCalibrationManager.ParseBatteryHealthStatus(
+            rawReturn: new byte[] { 0x00, 0x00 },
+            rawList: null,
+            rawStatus: new byte[] { 0x01, 0x01 });
+        Assert.False(nullList.ProbeSucceeded);
+        Assert.False(nullList.Limit80Supported);
+        Assert.False(nullList.CalibrationSupported);
+
+        // 3. uFunctionStatus slots must equal 1 strictly (0xFF / 0x02 are NOT active)
+        var nonOneStatus = BatteryCalibrationManager.ParseBatteryHealthStatus(
+            rawReturn: new byte[] { 0x00, 0x00 },
+            rawList: (byte)0x03,
+            rawStatus: new byte[] { 0xFF, 0x02, 0xFF });
+        Assert.True(nonOneStatus.ProbeSucceeded);
+        Assert.True(nonOneStatus.Limit80Supported);
+        Assert.False(nonOneStatus.Limit80Active);
+        Assert.True(nonOneStatus.CalibrationSupported);
+        Assert.False(nonOneStatus.CalibrationRunning);
+
+        // 4. Exact status[0] == 1 and status[1] == 1 -> both active
+        var exactOnes = BatteryCalibrationManager.ParseBatteryHealthStatus(
+            rawReturn: new byte[] { 0x00, 0x00 },
+            rawList: (byte)0x03,
+            rawStatus: new byte[] { 0x01, 0x01, 0x00 });
+        Assert.True(exactOnes.ProbeSucceeded);
+        Assert.True(exactOnes.Limit80Supported);
+        Assert.True(exactOnes.Limit80Active);
+        Assert.True(exactOnes.CalibrationSupported);
+        Assert.True(exactOnes.CalibrationRunning);
+
+        // 5. AcerBatteryWmiService rejects 0xFF list even if transport returns raw 0xFF
+        var transport = new FakeAcerWmiTransport
+        {
+            BatteryHealthStatusRaw = new BatteryCalibrationStatusRaw(0xFF, new byte[] { 0x01, 0x01 })
+        };
+        var service = new AcerBatteryWmiService(transport);
+        var svcStatus = service.GetBatteryHealthControlStatus();
+        Assert.NotNull(svcStatus);
+        Assert.False(svcStatus!.Value.ProbeSucceeded);
+        Assert.False(svcStatus.Value.Limit80Supported);
+        Assert.False(svcStatus.Value.CalibrationSupported);
+        Assert.Null(service.GetBatteryCalibration());
+    }
+
+    [Fact]
+    public void GetUsbCharging_And_SetUsbCharging_RejectNonZeroLowStatusByte()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerBatteryWmiService(transport);
+
+        // GetFunction(0x04) with non-zero byte 0 MUST return null even when byte 1 is 0x0F and byte 2 is 20
+        foreach (ulong badStatus in new[] { 0x01UL, 0x04UL, 0xE5UL, 0xFFUL })
+        {
+            transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
+                badStatus | ((ulong)AcerWmiProtocol.UsbChargingOn << 8) | (20UL << 16);
+            Assert.Null(service.GetUsbCharging());
+        }
+
+        // Valid status byte 0 -> decoded cleanly
+        transport.ActionReadValues[AcerWmiProtocol.UsbChargingQuery] =
+            ((ulong)AcerWmiProtocol.UsbChargingOn << 8) | (20UL << 16);
+        Assert.Equal(new UsbChargingState(On: true, Floor: 20), service.GetUsbCharging());
+
+        // AcerWmiTransport.IsActionWriteOutputSuccess enforces (uiOutput & 0xFF) == 0
+        Assert.True(AcerWmiTransport.IsActionWriteOutputSuccess(null, out var nullOut));
+        Assert.Equal(0UL, nullOut);
+        Assert.True(AcerWmiTransport.IsActionWriteOutputSuccess(0UL, out var zeroOut));
+        Assert.Equal(0UL, zeroOut);
+        Assert.True(AcerWmiTransport.IsActionWriteOutputSuccess(0x140F00UL, out var okUpperOut));
+        Assert.Equal(0x140F00UL, okUpperOut);
+
+        Assert.False(AcerWmiTransport.IsActionWriteOutputSuccess(0x01UL, out var err1));
+        Assert.Equal(0x01UL, err1);
+        Assert.False(AcerWmiTransport.IsActionWriteOutputSuccess(0x140FE5UL, out var errE5));
+        Assert.Equal(0x140FE5UL, errE5);
+
+        // SetUsbCharging propagates rejection when SetFunction uiOutput has non-zero low byte
+        ulong simulatedWriteOutput = 0x140F01UL;
+        transport.ActionWriter = _ => AcerWmiTransport.IsActionWriteOutputSuccess(simulatedWriteOutput, out _);
+        Assert.False(service.SetUsbCharging(true, 20));
+
+        simulatedWriteOutput = 0x140F00UL;
+        Assert.True(service.SetUsbCharging(true, 20));
     }
 
     [Theory]
@@ -1119,10 +1234,75 @@ public class AcerWmiServicesTests
         Assert.Equal(expected, profiles);
     }
 
+    [Fact]
+    public void CoolBoostSupported_IsFalse_OnEcHidChannel_And_GetCoolBoost_ChecksStatusByte()
+    {
+        // 1. On EC HID channel, CoolBoostSupported MUST be false even when APGeAction(0x0007) advertises CoolBoost
+        var ecHid = new EcHidInfo(
+            DevicePath: @"\\?\hid#vid_1025&pid_174b",
+            VendorId: 0x1025,
+            ProductId: 0x174B,
+            UsagePage: 0xFF05,
+            Usage: 0x0001,
+            FeatureLength: 65,
+            Version: "0.6",
+            Capability: 4,
+            Modes: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+            BatteryBoost: 1,
+            Adapter: 1,
+            OverclockProfiles: 4,
+            ModeLimit: 0,
+            UsbCAdapter: 0);
+
+        var ecHidCaps = new AcerCapabilities(
+            Manufacturer: "Acer",
+            Model: "Nitro AN16S-61",
+            BiosVersion: "V1.05",
+            Smbios: AcerSmbios.Empty,
+            Wmi: new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[] { AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SetGamingMiscSetting },
+                SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance },
+                ActionFunction: AcerActionFunction.CoolBoost),
+            EcHid: ecHid,
+            Profile: AcerModelProfile.Unknown);
+
+        Assert.Equal(PowerModeChannel.EcHid, ecHidCaps.PowerModeChannel);
+        var ecHidTransport = new FakeAcerWmiTransport();
+        ecHidTransport.ActionReadValues[AcerWmiProtocol.CoolBoostRead] = 1UL << 8;
+        var ecHidService = new AcerPowerModeService(ecHidTransport, getCapabilities: () => ecHidCaps);
+
+        Assert.False(ecHidService.CoolBoostSupported);
+        Assert.Null(ecHidService.GetCoolBoost());
+        Assert.False(ecHidService.SetCoolBoost(true));
+        Assert.Empty(ecHidTransport.ActionReads);
+        Assert.Empty(ecHidTransport.ActionWrites);
+
+        // 2. On WMI channel with CoolBoost supported, GetCoolBoost rejects non-zero low status byte
+        var wmiTransport = new FakeAcerWmiTransport();
+        var wmiCaps = CreateCapabilities(AcerActionFunction.CoolBoost);
+        Assert.Equal(PowerModeChannel.Wmi, wmiCaps.PowerModeChannel);
+        var wmiService = new AcerPowerModeService(wmiTransport, getCapabilities: () => wmiCaps);
+        Assert.True(wmiService.CoolBoostSupported);
+
+        wmiTransport.ActionReadValues[AcerWmiProtocol.CoolBoostRead] = (1UL << 8) | 0x01UL;
+        Assert.Null(wmiService.GetCoolBoost());
+
+        wmiTransport.ActionReadValues[AcerWmiProtocol.CoolBoostRead] = (1UL << 8) | 0xE5UL;
+        Assert.Null(wmiService.GetCoolBoost());
+
+        wmiTransport.ActionReadValues[AcerWmiProtocol.CoolBoostRead] = 1UL << 8;
+        Assert.Equal(true, wmiService.GetCoolBoost());
+
+        wmiTransport.ActionReadValues[AcerWmiProtocol.CoolBoostRead] = 0UL;
+        Assert.Equal(false, wmiService.GetCoolBoost());
+    }
+
     [Theory]
     [InlineData(1UL << 16, true, (int)AcerActionFunction.CoolBoost)]
     [InlineData(6UL << 16, true, (int)AcerActionFunction.OperatingMode)]
-    [InlineData(99UL << 16, true, (int)AcerActionFunction.Unknown)]
+    [InlineData(0x08UL << 16, true, (int)AcerActionFunction.Unknown)]
     [InlineData(0UL, false, (int)AcerActionFunction.Unknown)]
     public void CapabilitiesProvider_ReadActionFunction_DecodesMarkerByte(
         ulong rawValue,
@@ -1137,6 +1317,27 @@ public class AcerWmiServicesTests
         var actual = AcerCapabilitiesProvider.ReadActionFunction(transport);
 
         Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [InlineData((0x01UL << 16) | 0x01UL, (int)AcerActionFunction.Unknown)] // non-zero status byte 0
+    [InlineData((0x06UL << 16) | 0xE5UL, (int)AcerActionFunction.Unknown)] // non-zero status byte 0
+    [InlineData((0x0FUL << 16) | 0x02UL, (int)AcerActionFunction.Unknown)] // non-zero status byte 0
+    [InlineData(0x01UL << 16, (int)AcerActionFunction.CoolBoost)]          // bit 0 only
+    [InlineData(0x06UL << 16, (int)AcerActionFunction.OperatingMode)]      // Silent | Performance
+    [InlineData(0x07UL << 16, (int)AcerActionFunction.OperatingMode)]      // CoolBoost | Silent | Performance
+    [InlineData(0x0EUL << 16, (int)AcerActionFunction.OperatingMode)]      // Silent | Performance | Turbo
+    [InlineData(0x0FUL << 16, (int)AcerActionFunction.OperatingMode)]      // CoolBoost | Silent | Performance | Turbo
+    [InlineData(0x00UL << 16, (int)AcerActionFunction.Unknown)]            // empty mask
+    [InlineData(0x08UL << 16, (int)AcerActionFunction.Unknown)]            // Turbo bit alone (no Silent|Perf, no CoolBoost)
+    [InlineData(0x02UL << 16, (int)AcerActionFunction.Unknown)]            // Silent bit alone
+    [InlineData(0x04UL << 16, (int)AcerActionFunction.Unknown)]            // Performance bit alone
+    public void ReadActionFunction_Decodes4BitMask_AndChecksStatusByte(ulong rawValue, int expectedValue)
+    {
+        var transport = new FakeAcerWmiTransport();
+        transport.ActionReadValues[0x0007u] = rawValue;
+
+        Assert.Equal((AcerActionFunction)expectedValue, AcerCapabilitiesProvider.ReadActionFunction(transport));
     }
 
     [Fact]
@@ -1647,10 +1848,13 @@ public class AcerWmiServicesTests
             return ActionWriter?.Invoke(value) ?? true;
         }
 
+        public BatteryCalibrationStatusRaw? BatteryHealthStatusRaw { get; set; }
+
         public BatteryWriteResult TrySetBatteryHealthControl(byte batteryNo, byte functionMask, byte functionStatus) =>
             new(false, false, null);
 
-        public BatteryCalibrationStatusRaw? GetBatteryHealthControlStatus(byte batteryNo, byte functionQuery) => null;
+        public BatteryCalibrationStatusRaw? GetBatteryHealthControlStatus(byte batteryNo, byte functionQuery) =>
+            BatteryHealthStatusRaw;
 
         public WmiClassInfo ProbeGamingClass() =>
             ClassMethods.TryGetValue(AcerWmiProtocol.GamingClass, out var methods)

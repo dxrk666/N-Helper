@@ -2317,16 +2317,23 @@ public class V132FixesTests
         public PowerProfile CurrentProfile => PowerProfile.Balanced;
         public NTelemetrySnapshot Telemetry { get; private set; }
         public string? ActiveAppProfileName => null;
+        public long CalibrationStateVersion => 0;
 
         public void UpdateAcPower(bool isAcPower) { }
 
         public Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
             Task.FromResult(false);
 
-        public Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken)
+        public Task HandleTelemetrySnapshotAsync(
+            NTelemetrySnapshot snapshot,
+            CancellationToken cancellationToken,
+            bool calibrationPolled = true,
+            long? observedCalibrationVersion = null)
         {
             Telemetry = snapshot;
             return Task.CompletedTask;
         }
+
+        public void HandleCalibrationCompleted(bool restored80Limit) { }
     }
 }

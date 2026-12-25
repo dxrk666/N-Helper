@@ -348,6 +348,21 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
         return ok;
     }
 
+    internal static bool IsActionWriteOutputSuccess(object? rawOutput, out ulong outputValue)
+    {
+        outputValue = 0;
+        if (rawOutput == null)
+            return true;
+
+        outputValue = rawOutput switch
+        {
+            int i => unchecked((ulong)(uint)i),
+            long l => unchecked((ulong)l),
+            _ => Convert.ToUInt64(rawOutput)
+        };
+        return (outputValue & AcerWmiProtocol.ByteMask) == 0;
+    }
+
     public bool TryWriteActionFunction(ulong value) =>
         RunLocked(() =>
         {
@@ -363,7 +378,16 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                     inParams["uiInput"] = value;
                     using var outParams = instance.InvokeMethod("SetFunction", inParams, null);
                     LogActionStatus("SetFunction", value, ActionStatus(outParams));
-                    return outParams != null;
+                    if (outParams == null) return false;
+
+                    var rawOutput = ReadOutParamValue(outParams, "uiOutput");
+                    if (!IsActionWriteOutputSuccess(rawOutput, out var outputValue))
+                    {
+                        Logger.Warn($"WMI: SetFunction(0x{value:X16}) rejected by firmware (uiOutput=0x{outputValue:X}).");
+                        return false;
+                    }
+
+                    return true;
                 }
                 catch (Exception ex)
                 {
@@ -441,8 +465,15 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
                     var list = ReadOutParamValue(outParams, "uFunctionList");
                     if (list == null) return null;
 
+                    var listByte = Convert.ToByte(list);
+                    if (listByte == 0xFF)
+                    {
+                        Logger.Warn("WMI: GetBatteryHealthControlStatus returned uFunctionList=0xFF; treating probe as failed.");
+                        return null;
+                    }
+
                     var statuses = ReadOutParamValue(outParams, "uFunctionStatus") as byte[];
-                    return new BatteryCalibrationStatusRaw(Convert.ToByte(list), statuses);
+                    return new BatteryCalibrationStatusRaw(listByte, statuses);
                 }
                 catch (Exception ex)
                 {

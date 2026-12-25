@@ -38,6 +38,7 @@ internal interface IInputEventsHost
     void HandleSystemResume();
     void HandlePowerSourceChanged(bool acOnline);
     void HandleDynamicPowerLimitChanged(string source);
+    void HandleBatteryCalibrationEvent(byte behavior);
 }
 
 internal sealed class InputEventsCoordinator : IDisposable
@@ -134,13 +135,14 @@ internal sealed class InputEventsCoordinator : IDisposable
 
         _touchpadOsdTracker.ResetBaseline(TouchpadDeviceKey, firmwareTouchpadInitial ?? registryTouchpadInitial);
 
-        // Watch Acer WMI APGeEvent for the physical Mode key, Fn+Touchpad, AC status (8), and Battery Boost (9)
+        // Watch Acer WMI APGeEvent for the physical Mode key, Fn+Touchpad, AC status (8), Battery Boost (9), and Battery Calibration (0x0B)
         try
         {
             FirmwareEvents.ModeKeyPressed += OnFirmwareModeKeyPressed;
             FirmwareEvents.TouchpadToggled += HandleFirmwareTouchpadToggled;
             FirmwareEvents.AdapterStatusChanged += OnFirmwareAdapterStatusChanged;
             FirmwareEvents.BatteryBoostChanged += OnFirmwareBatteryBoostChanged;
+            FirmwareEvents.BatteryCalibrationChanged += OnFirmwareBatteryCalibrationChanged;
             FirmwareEvents.Start(touchpadHotkey);
         }
         catch (Exception ex)
@@ -318,6 +320,17 @@ internal sealed class InputEventsCoordinator : IDisposable
 
     private void OnFirmwareBatteryBoostChanged(byte status) =>
         HandleFirmwareDynamicPowerEvent($"wmi-battery-boost:0x{status:X2}");
+
+    private void OnFirmwareBatteryCalibrationChanged(byte behavior) =>
+        HandleFirmwareBatteryCalibrationEvent(behavior);
+
+    internal void HandleFirmwareBatteryCalibrationEvent(byte behavior)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        _host.HandleBatteryCalibrationEvent(behavior);
+    }
 
     internal void HandleFirmwareDynamicPowerEvent(string source)
     {
@@ -525,6 +538,7 @@ internal sealed class InputEventsCoordinator : IDisposable
         FirmwareEvents.TouchpadToggled -= HandleFirmwareTouchpadToggled;
         FirmwareEvents.AdapterStatusChanged -= OnFirmwareAdapterStatusChanged;
         FirmwareEvents.BatteryBoostChanged -= OnFirmwareBatteryBoostChanged;
+        FirmwareEvents.BatteryCalibrationChanged -= OnFirmwareBatteryCalibrationChanged;
         FirmwareEvents.Stop();
         SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
         AppEvents.HotkeysChanged -= RegisterHotkeys;

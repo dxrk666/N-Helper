@@ -586,12 +586,16 @@ internal static class AcerCapabilitiesProvider
             if (!transport.TryReadActionFunction(0x0007u, out var raw))
                 return AcerActionFunction.Unknown;
 
-            return (byte)((raw >> 16) & 0xFF) switch
-            {
-                1 => AcerActionFunction.CoolBoost,
-                6 => AcerActionFunction.OperatingMode,
-                _ => AcerActionFunction.Unknown
-            };
+            if ((raw & AcerWmiProtocol.ByteMask) != 0)
+                return AcerActionFunction.Unknown;
+
+            var mask = (byte)((raw >> 16) & 0x0F);
+            if ((mask & 0x06) == 0x06)
+                return AcerActionFunction.OperatingMode;
+            if ((mask & 0x01) != 0)
+                return AcerActionFunction.CoolBoost;
+
+            return AcerActionFunction.Unknown;
         }
         catch (Exception ex)
         {

@@ -145,6 +145,12 @@ internal sealed class AcerBatteryWmiService
         if (!_transport.TryReadActionFunction(AcerWmiProtocol.UsbChargingQuery, out var value))
             return null;
 
+        if ((value & AcerWmiProtocol.ByteMask) != 0)
+        {
+            Logger.Info($"WMI: USB charging answered non-zero status 0x{value:X}; treating it as unsupported.");
+            return null;
+        }
+
         var state = (int)((value >> 8) & 0xFF);
         var floor = (int)((value >> 16) & 0xFF);
 

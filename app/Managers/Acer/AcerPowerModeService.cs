@@ -238,18 +238,27 @@ internal sealed class AcerPowerModeService
     }
 
     /// <summary>
-    /// CoolBoost is offered only where APGeAction function 7's own marker says that function is
-    /// CoolBoost. On firmware where it is the operating mode instead, writing CoolBoost would
-    /// change the power mode, so the capability is the gate and an unknown answer means no.
+    /// CoolBoost is offered only on non-EC-HID models where APGeAction function 7's own marker says
+    /// that function is CoolBoost. On 2024+ EC HID models or firmware where function 7 is the
+    /// operating mode instead, writing CoolBoost would conflict with power modes, so both the
+    /// channel and capability are gated and an unknown answer means no.
     /// </summary>
-    public bool CoolBoostSupported =>
-        _getCapabilities().Wmi.ActionFunction == AcerActionFunction.CoolBoost;
+    public bool CoolBoostSupported
+    {
+        get
+        {
+            var caps = _getCapabilities();
+            return caps.PowerModeChannel != PowerModeChannel.EcHid &&
+                   caps.Wmi.ActionFunction == AcerActionFunction.CoolBoost;
+        }
+    }
 
     /// <summary>CoolBoost as the firmware holds it; null when this model does not have it.</summary>
     public bool? GetCoolBoost()
     {
         if (!CoolBoostSupported) return null;
         if (!_transport.TryReadActionFunction(AcerWmiProtocol.CoolBoostRead, out var raw)) return null;
+        if ((raw & AcerWmiProtocol.ByteMask) != 0) return null;
 
         return ((raw >> 8) & 0xFF) == 1;
     }

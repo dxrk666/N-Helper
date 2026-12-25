@@ -1837,6 +1837,90 @@ public class EngineCoordinatorsTests
         Assert.Single(touchpadStates);
     }
 
+    [Fact]
+    public async Task FirmwareEvents_DispatchesApGeEvent0x0B_BatteryCalibration()
+    {
+        int modeKeys = 0;
+        var touchpadStates = new List<bool>();
+        var adapterPayloads = new List<byte>();
+        var boostPayloads = new List<byte>();
+        var calibrationBehaviors = new List<byte>();
+
+        FirmwareEvents.FirmwareEventKind Dispatch(byte[]? detail, byte? touchpadHotkey = 0x83) =>
+            FirmwareEvents.DispatchEventDetail(
+                detail,
+                touchpadHotkey,
+                onModeKey: () => modeKeys++,
+                onTouchpad: enabled => touchpadStates.Add(enabled),
+                onAdapterStatus: status => adapterPayloads.Add(status),
+                onBatteryBoost: status => boostPayloads.Add(status),
+                onBatteryCalibration: behavior => calibrationBehaviors.Add(behavior));
+
+        // APGeEvent 0x0B: behavior 0 (completed) and 1 (stopped/aborted)
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.BatteryCalibration, Dispatch(new byte[] { 0x0B, 0x00, 0x00, 0x00 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.BatteryCalibration, Dispatch(new byte[] { 0x0B, 0x01 }));
+        Assert.Equal(new byte[] { 0x00, 0x01 }, calibrationBehaviors);
+
+        // Truncated 1-byte 0x0B has no behavior byte and is ignored
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.None, Dispatch(new byte[] { 0x0B }));
+        Assert.Equal(2, calibrationBehaviors.Count);
+
+        // Existing events 0x01 / 0x07 / 0x08 / 0x09 remain undisturbed
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.Touchpad, Dispatch(new byte[] { 0x01, 0x83, 0x01, 0x00 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.ModeKey, Dispatch(new byte[] { 0x07, 0x04, 0x01 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.AdapterStatus, Dispatch(new byte[] { 0x08, 0x01 }));
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.BatteryBoost, Dispatch(new byte[] { 0x09, 0x01 }));
+
+        Assert.Equal(1, modeKeys);
+        Assert.Equal(new[] { true }, touchpadStates);
+        Assert.Equal(new byte[] { 0x01 }, adapterPayloads);
+        Assert.Equal(new byte[] { 0x01 }, boostPayloads);
+        Assert.Equal(2, calibrationBehaviors.Count);
+
+        // InputEventsCoordinator routes 0x0B events to host
+        var fakeHost = new FakeDynamicPowerInputHost();
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new InputEventsCoordinator(fakeHost, cts.Token);
+        coordinator.HandleFirmwareBatteryCalibrationEvent(0);
+        coordinator.HandleFirmwareBatteryCalibrationEvent(1);
+        Assert.Equal(new byte[] { 0, 1 }, fakeHost.BatteryCalibrationBehaviors);
+
+        // NHelperEngine finalizes session on behavior <= 1 and ignores behavior > 1
+        using var settingsScope = SettingsManager.UseInMemoryStoreForTest();
+        var chargeLimitWrites = new List<bool>();
+        var backupStore = new CpuPowerManager.InMemoryPowerBackupStore();
+        using var calibScope = BatteryCalibrationManager.UseTestOverrides(
+            new BatteryCalibrationManager.TestOverrides(
+                SetChargeLimitAsync: enable => { chargeLimitWrites.Add(enable); return Task.FromResult(true); },
+                PowerBackupStore: backupStore));
+
+        SettingsManager.Save(BatteryCalibrationManager.PrevChargeLimitKey, 1);
+        using var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: false);
+        engine.SetBatteryLimit80StateForTest(supported: true, enabled: false, hasSaved: true);
+        engine.SetCalibrationTelemetryForTest(running: true, statusText: "Calibrating");
+
+        var keepAwakeCalls = new List<(bool User, bool Calib)>();
+        int stateChanged = 0;
+        engine.KeepAwakeRequested += (u, c) => keepAwakeCalls.Add((u, c));
+        engine.StateChanged += () => stateChanged++;
+
+        // Unknown behavior 2 -> ignored
+        await engine.HandleBatteryCalibrationEventAsync(2);
+        Assert.True(engine.Telemetry.CalibrationRunning);
+        Assert.True(BatteryCalibrationManager.IsSessionTracked);
+        Assert.Empty(chargeLimitWrites);
+
+        // Behavior 0 (completed) -> restores 80% limit, clears tracking/telemetry, releases KeepAwake, fires StateChanged
+        await engine.HandleBatteryCalibrationEventAsync(0);
+        Assert.False(engine.Telemetry.CalibrationRunning);
+        Assert.Null(engine.Telemetry.CalibrationStatusText);
+        Assert.False(BatteryCalibrationManager.IsSessionTracked);
+        Assert.Equal(new[] { true }, chargeLimitWrites);
+        Assert.True(engine.BatteryLimit80Enabled);
+        Assert.Equal(new[] { (false, false) }, keepAwakeCalls);
+        Assert.Equal(1, stateChanged);
+    }
+
     // -------------------------------------------------------------------------
     // Test Doubles
     // -------------------------------------------------------------------------
@@ -2068,6 +2152,7 @@ public class EngineCoordinatorsTests
     {
         public List<bool> PowerSourceChanges { get; } = new();
         public List<string> DynamicPowerLimitSources { get; } = new();
+        public List<byte> BatteryCalibrationBehaviors { get; } = new();
 
         public bool IsPreviewMode => false;
         public bool OverlayEnabled => false;
@@ -2084,6 +2169,7 @@ public class EngineCoordinatorsTests
         public void HandleSystemResume() { }
         public void HandlePowerSourceChanged(bool acOnline) => PowerSourceChanges.Add(acOnline);
         public void HandleDynamicPowerLimitChanged(string source) => DynamicPowerLimitSources.Add(source);
+        public void HandleBatteryCalibrationEvent(byte behavior) => BatteryCalibrationBehaviors.Add(behavior);
     }
 
     private sealed class DummyWmiTransport : IAcerWmiTransport

@@ -49,10 +49,16 @@ internal interface ITelemetryHost
     PowerProfile CurrentProfile { get; }
     NTelemetrySnapshot Telemetry { get; }
     string? ActiveAppProfileName { get; }
+    long CalibrationStateVersion { get; }
 
     void UpdateAcPower(bool isAcPower);
     Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken);
-    Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken);
+    Task HandleTelemetrySnapshotAsync(
+        NTelemetrySnapshot snapshot,
+        CancellationToken cancellationToken,
+        bool calibrationPolled = true,
+        long? observedCalibrationVersion = null);
+    void HandleCalibrationCompleted(bool restored80Limit);
 }
 
 internal sealed class TelemetryPoller : IDisposable
@@ -75,6 +81,8 @@ internal sealed class TelemetryPoller : IDisposable
     internal Func<PowerProfile, Task<bool>>? EnsureGpuClocksOverrideForTest { get; set; }
     internal Func<bool>? IsGpuClockWatchdogNeededOverrideForTest { get; set; }
     internal Func<bool>? IsGpuSleepingOverrideForTest { get; set; }
+    internal Func<BatteryHealthStatus?>? GetBatteryHealthControlStatusOverrideForTest { get; set; }
+    internal Func<bool>? IsAcPowerOverrideForTest { get; set; }
     internal bool UseHostGpuWatchdogForTest { get; set; }
     internal bool SkipExternalProbesForTest { get; set; }
 
@@ -123,7 +131,9 @@ internal sealed class TelemetryPoller : IDisposable
         int tick = Interlocked.Increment(ref _tickCount);
 
         var power = SystemInformation.PowerStatus;
-        bool acNow = power.PowerLineStatus == PowerLineStatus.Online;
+        bool acNow = IsAcPowerOverrideForTest != null
+            ? IsAcPowerOverrideForTest()
+            : power.PowerLineStatus == PowerLineStatus.Online;
         int batPct = Math.Clamp((int)Math.Round(power.BatteryLifePercent * 100f), 0, 100);
         bool charging = (power.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
         _host.UpdateAcPower(acNow);
@@ -294,20 +304,42 @@ internal sealed class TelemetryPoller : IDisposable
 
         bool calRunning = prev.CalibrationRunning;
         string? calText = prev.CalibrationStatusText;
-        if (!SkipExternalProbesForTest && tick % 4 == 1)
+        bool calibrationPolled = false;
+        long observedCalibrationVersion = _host.CalibrationStateVersion;
+        if ((!SkipExternalProbesForTest || GetBatteryHealthControlStatusOverrideForTest != null) && tick % 4 == 1)
         {
             try
             {
-                var cal = AcerWmiManager.GetBatteryCalibration();
-                calRunning = cal is { Supported: true, Active: true };
-                calText = calRunning ? BatteryCalibrationManager.GetLiveProgressText(true) : null;
-                var completion = BatteryCalibrationManager.CheckBackgroundCompletion();
-                if (completion.Completed)
+                observedCalibrationVersion = _host.CalibrationStateVersion;
+                var batStatus = GetBatteryHealthControlStatusOverrideForTest != null
+                    ? GetBatteryHealthControlStatusOverrideForTest()
+                    : AcerWmiManager.GetBatteryHealthControlStatus();
+                if (batStatus is { ProbeSucceeded: true } status)
                 {
-                    Logger.Info($"Battery calibration completed in background (restored80={completion.Restored80Limit}).");
+                    calibrationPolled = true;
+                    calRunning = status.CalibrationSupported && status.CalibrationRunning;
+                    calText = calRunning ? BatteryCalibrationManager.GetLiveProgressText(true) : null;
+                    var completion = await BatteryCalibrationManager
+                        .CheckBackgroundCompletionAsync(status)
+                        .ConfigureAwait(false);
+                    if (completion.Completed)
+                    {
+                        Logger.Info($"Battery calibration completed in background (restored80={completion.Restored80Limit}).");
+                        _host.HandleCalibrationCompleted(completion.Restored80Limit);
+                    }
+                }
+                else if (BatteryCalibrationManager.HasPendingPowerBackups && !acNow)
+                {
+                    await BatteryCalibrationManager
+                        .CheckBackgroundCompletionAsync(
+                            batStatus ?? new BatteryHealthStatus(false, false, false, false, "Unavailable", ProbeSucceeded: false))
+                        .ConfigureAwait(false);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Logger.Warn("Engine: battery calibration poll failed.", ex);
+            }
         }
 
         var pawnState = SkipExternalProbesForTest
@@ -344,7 +376,11 @@ internal sealed class TelemetryPoller : IDisposable
             IntelAskPl1W: intelAskPl1W,
             IntelAskPl2W: intelAskPl2W);
 
-        await _host.HandleTelemetrySnapshotAsync(snapshot, _stopToken).ConfigureAwait(false);
+        await _host.HandleTelemetrySnapshotAsync(
+            snapshot,
+            _stopToken,
+            calibrationPolled,
+            observedCalibrationVersion).ConfigureAwait(false);
     }
 
     public void Dispose()

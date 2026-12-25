@@ -69,6 +69,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private readonly object _lightingReapplyGate = new();
     private readonly object _smuReapplyGate = new();
     private readonly object _fanLogGate = new();
+    private readonly object _calibrationTelemetryGate = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _cpuCurveCache = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _gpuCurveCache = new();
     private string _fanRampPreset = FanRamp.Balanced;
@@ -81,6 +82,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private bool _customSensorFaultAutoOverride;
     private bool _hasSavedPowerProfile;
     private bool _hasSavedCoolBoost;
+    private bool _hasSavedBatteryLimit80;
     private int _resumeResetPending;
     private int _dynamicPowerLimitRunning;
     private volatile string? _pendingDynamicPowerLimitSource;
@@ -91,6 +93,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private CancellationTokenSource? _smuReapplyCts;
     private Task _pendingSmuApplyTask = Task.CompletedTask;
     private long _smuApplyGeneration;
+    private long _calibrationStateVersion;
     private long _lastEcModeSwitchTickMs = long.MinValue;
     private long _lastFanAutoGraceTickMs = long.MinValue;
     private PowerProfile? _lastBlinkedMode;
@@ -146,7 +149,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             IsRgbKeyboard = KeyboardLighting.IsAvailable();
             RgbEffectsWritable = KeyboardLighting.EffectsWritable;
             RgbZoneCount = IsRgbKeyboard ? Math.Max(1, KeyboardLighting.ZoneCount) : 1;
-            CoolBoostSupported = AcerWmiManager.CoolBoostSupported;
+            RefreshCoolBoostSupported();
         }
     }
 
@@ -252,6 +255,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<int, int, int, CancellationToken, Task<bool>>? SetCustomFansWithSettleOverrideForTest { get; set; }
     internal Func<PowerProfile?>? GetEcPowerModeOverrideForTest { get; set; }
     internal Func<bool?>? GetCoolBoostOverrideForTest { get; set; }
+    internal Func<bool, bool>? SetCoolBoostOverrideForTest { get; set; }
+    internal Func<bool>? CoolBoostSupportedOverrideForTest { get; set; }
+    internal Func<bool, Task<bool>>? SetChargeLimitOverrideForTest { get; set; }
+    internal Func<bool>? IsCalibrationActiveOverrideForTest { get; set; }
     internal Func<PowerProfile, bool, PowerProfile>? ClampModeOverrideForTest { get; set; }
     internal Func<DynamicPowerLimitsRefreshResult>? RefreshDynamicPowerLimitsOverrideForTest { get; set; }
     internal Func<PowerProfile, Task<bool>>? EnsureGpuClocksOverrideForTest { get; set; }
@@ -266,8 +273,32 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         get => _hasSavedCoolBoost;
         set => _hasSavedCoolBoost = value;
     }
+    internal bool HasSavedBatteryLimit80ForTest
+    {
+        get => _hasSavedBatteryLimit80;
+        set => _hasSavedBatteryLimit80 = value;
+    }
+    internal void SetBatteryLimit80StateForTest(bool supported, bool enabled, bool? hasSaved = null)
+    {
+        BatteryLimit80Supported = supported;
+        BatteryLimit80Enabled = enabled;
+        if (hasSaved.HasValue)
+            _hasSavedBatteryLimit80 = hasSaved.Value;
+    }
+    internal void SetCoolBoostStateForTest(bool supported, bool enabled, bool hasSaved)
+    {
+        CoolBoostSupported = supported;
+        CoolBoostEnabled = enabled;
+        _hasSavedCoolBoost = hasSaved;
+    }
+    internal void SetCalibrationTelemetryForTest(bool running, string? statusText = null) =>
+        SetCalibrationTelemetryState(running, statusText, notifyKeepAwake: false);
+
+    internal long CalibrationStateVersionForTest => Volatile.Read(ref _calibrationStateVersion);
     internal void LoadSavedPreferencesForTest() => LoadSavedPreferences();
     internal Task RunStartupPipelineForTestAsync() => RunStartupPipelineAsync();
+    internal Task ApplyStartupHardwareForTestAsync() => ApplyStartupHardwareAsync();
+    internal Task HandleResumeForTestAsync(CancellationToken token = default) => HandleResumeAsync(token, resumeDelayMs: 0);
     internal Func<IReadOnlyList<KeyboardColor>, int, bool>? SetRgbZoneColorsOverrideForTest { get; set; }
     internal Func<KeyboardEffect, int, int, bool, KeyboardColor, bool>? SetRgbEffectOverrideForTest { get; set; }
     internal Func<bool, int?, KeyboardAutoOffWriteStatus>? SetKeyboardAutoOffOverrideForTest { get; set; }
@@ -316,8 +347,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         KeyboardAutoOff = enabled;
         StateChanged?.Invoke();
     }
-    internal Task HandleTelemetrySnapshotForTestAsync(NTelemetrySnapshot snapshot, CancellationToken ct = default) =>
-        HandleTelemetrySnapshotAsync(snapshot, ct);
+    internal Task HandleTelemetrySnapshotForTestAsync(
+        NTelemetrySnapshot snapshot,
+        CancellationToken ct = default,
+        bool calibrationPolled = true,
+        long? observedCalibrationVersion = null) =>
+        HandleTelemetrySnapshotAsync(snapshot, ct, calibrationPolled, observedCalibrationVersion);
 
     internal async Task ApplyEffectiveFanModeForTestAsync(PowerProfile profile, string trigger = "test", int settleDelayMs = 0)
     {
@@ -505,7 +540,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         CurrentFanMode = (AppFanMode)SettingsManager.Get(FanModeKey, (int)AppFanMode.Auto);
         WhisperModeEnabled = HasNvidiaGpu && SettingsManager.Get(WhisperModeKey, 0) == 1;
-        BatteryLimit80Enabled = SettingsManager.Get(BatteryLimit80Key, 0) == 1;
+        int rawBat80 = SettingsManager.Get(BatteryLimit80Key, -1);
+        _hasSavedBatteryLimit80 = rawBat80 is 0 or 1;
+        BatteryLimit80Enabled = rawBat80 == 1;
         KeepAwakeEnabled = SettingsManager.Get(KeepAwakeKey, 0) == 1;
         KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(SettingsManager.Get(KeyboardBrightnessKey, 50));
         KeyboardAutoOff = SettingsManager.Get(KeyboardAutoOffKey, 1) == 1;
@@ -597,6 +634,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     private void ResolveInitialEcStateBeforeStartupApply()
     {
+        RefreshCoolBoostSupported();
+
         if (!_hasSavedPowerProfile)
         {
             try
@@ -649,6 +688,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         if (IsDisposed || _stopToken.IsCancellationRequested) return;
 
         bool useHostDefaults = testDeps is null;
+        if (useHostDefaults)
+            RefreshCoolBoostSupported();
 
         try
         {
@@ -712,9 +753,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             Logger.Warn("Engine: initial keyboard backlight probe failed.", ex);
         }
 
+        BatteryHealthStatus? batStatus = null;
         try
         {
-            var batStatus = testDeps?.GetBatteryHealthControlStatus != null
+            batStatus = testDeps?.GetBatteryHealthControlStatus != null
                 ? testDeps.GetBatteryHealthControlStatus()
                 : useHostDefaults
                     ? AcerWmiManager.GetBatteryHealthControlStatus()
@@ -723,6 +765,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             {
                 BatteryLimit80Supported = status.Limit80Supported;
                 CalibrationSupported = status.CalibrationSupported;
+                if (status.Limit80Supported && !_hasSavedBatteryLimit80)
+                    BatteryLimit80Enabled = status.Limit80Active;
             }
             else
             {
@@ -735,6 +779,33 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             BatteryLimit80Supported = false;
             CalibrationSupported = false;
             Logger.Warn("Engine: initial battery health control probe failed.", ex);
+        }
+
+        if (!SkipHostSideEffectsForTest && useHostDefaults)
+        {
+            try
+            {
+                var recovered = await BatteryCalibrationManager
+                    .RecoverPowerSchemeIfIdleAsync(batStatus)
+                    .ConfigureAwait(false);
+                if (recovered.Restored80Limit)
+                {
+                    BatteryLimit80Enabled = true;
+                    _hasSavedBatteryLimit80 = true;
+                }
+
+                if (batStatus is { ProbeSucceeded: true, Limit80Supported: true, Limit80Active: false, CalibrationRunning: false } &&
+                    BatteryLimit80Enabled &&
+                    !recovered.Restored80Limit &&
+                    !IsCalibrationActiveForBatteryLimitGuard())
+                {
+                    await SetChargeLimitHardwareAsync(true).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Engine: initial battery calibration recovery / charge-limit check failed.", ex);
+            }
         }
 
         if (HasNvidiaGpu)
@@ -879,8 +950,21 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
             startupApplied = true;
 
-            if (!SkipHostSideEffectsForTest && CoolBoostSupported && CoolBoostEnabled)
-                AcerWmiManager.SetCoolBoost(true);
+            RefreshCoolBoostSupported();
+            if ((!SkipHostSideEffectsForTest || SetCoolBoostOverrideForTest != null) &&
+                CoolBoostSupported &&
+                (_hasSavedCoolBoost || CoolBoostEnabled))
+            {
+                ApplyCoolBoostHardware(CoolBoostEnabled);
+            }
+
+            if ((!SkipHostSideEffectsForTest || SetChargeLimitOverrideForTest != null) &&
+                BatteryLimit80Supported &&
+                BatteryLimit80Enabled &&
+                !IsCalibrationActiveForBatteryLimitGuard())
+            {
+                await SetChargeLimitHardwareAsync(true).ConfigureAwait(false);
+            }
 
             await ApplyEffectiveFanModeLockedAsync(
                 appliedProfile,
@@ -908,9 +992,6 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     try { WhisperMode.Apply(WhisperModeEnabled); }
                     catch (Exception ex) { Logger.Warn("Engine: WhisperMode startup apply failed.", ex); }
                 }
-
-                if (BatteryLimit80Enabled)
-                    await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
 
                 DisplayManager.Apply(IsAcPower);
             }
@@ -2017,33 +2098,133 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         if (notifyStateChanged) StateChanged?.Invoke();
     }
 
-    public async Task SetBatteryLimit80Async(bool enable)
+    private void RefreshCoolBoostSupported()
     {
-        if (!BatteryLimit80Supported && !_previewMode)
-            return;
-        BatteryLimit80Enabled = enable;
-        SettingsManager.Save(BatteryLimit80Key, enable ? 1 : 0);
-        if (!_previewMode)
+        if (CoolBoostSupportedOverrideForTest != null)
         {
-            await AcerWmiManager.SetChargeLimitAsync(enable).ConfigureAwait(false);
+            CoolBoostSupported = CoolBoostSupportedOverrideForTest();
+            return;
         }
+
+        if (!_previewMode)
+            CoolBoostSupported = AcerWmiManager.CoolBoostSupported;
+    }
+
+    private bool ApplyCoolBoostHardware(bool enable) =>
+        SetCoolBoostOverrideForTest != null
+            ? SetCoolBoostOverrideForTest(enable)
+            : SkipHostSideEffectsForTest
+                ? true
+                : AcerWmiManager.SetCoolBoost(enable);
+
+    private Task<bool> SetChargeLimitHardwareAsync(bool enable) =>
+        SetChargeLimitOverrideForTest != null
+            ? SetChargeLimitOverrideForTest(enable)
+            : SkipHostSideEffectsForTest
+                ? Task.FromResult(true)
+                : AcerWmiManager.SetChargeLimitAsync(enable);
+
+    internal bool IsCalibrationActiveForBatteryLimitGuard() =>
+        IsCalibrationActiveOverrideForTest != null
+            ? IsCalibrationActiveOverrideForTest()
+            : BatteryCalibrationManager.IsSessionTracked || Telemetry.CalibrationRunning;
+
+    public async Task<bool> SetBatteryLimit80Async(bool enable)
+    {
+        if (!BatteryLimit80Supported && (!_previewMode || SetChargeLimitOverrideForTest != null))
+            return false;
+
+        bool previous = BatteryLimit80Enabled;
+        if (_previewMode && SetChargeLimitOverrideForTest == null)
+        {
+            BatteryLimit80Enabled = enable;
+            _hasSavedBatteryLimit80 = true;
+            if (SaveSettingOverrideForTest != null)
+                SaveSettingOverrideForTest(BatteryLimit80Key, enable ? 1 : 0);
+            else
+                SettingsManager.Save(BatteryLimit80Key, enable ? 1 : 0);
+            StateChanged?.Invoke();
+            return true;
+        }
+
+        bool ok;
+        try
+        {
+            ok = await SetChargeLimitHardwareAsync(enable).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Engine: SetBatteryLimit80Async({enable}) failed.", ex);
+            ok = false;
+        }
+
+        if (ok)
+        {
+            BatteryLimit80Enabled = enable;
+            _hasSavedBatteryLimit80 = true;
+            if (SaveSettingOverrideForTest != null)
+                SaveSettingOverrideForTest(BatteryLimit80Key, enable ? 1 : 0);
+            else
+                SettingsManager.Save(BatteryLimit80Key, enable ? 1 : 0);
+        }
+        else
+        {
+            BatteryLimit80Enabled = previous;
+        }
+
         StateChanged?.Invoke();
+        return ok;
+    }
+
+    internal void SetCalibrationTelemetryState(bool running, string? statusText, bool notifyKeepAwake = true)
+    {
+        lock (_calibrationTelemetryGate)
+        {
+            Volatile.Write(ref _calibrationStateVersion, _calibrationStateVersion + 1);
+            Telemetry = Telemetry with
+            {
+                CalibrationRunning = running,
+                CalibrationStatusText = statusText
+            };
+        }
+
+        if (notifyKeepAwake)
+            KeepAwakeRequested?.Invoke(KeepAwakeEnabled, running);
     }
 
     public async Task<(bool Ok, string Message)> ToggleBatteryCalibrationAsync()
     {
-        if (_previewMode)
+        if (_previewMode && !BatteryCalibrationManager.HasTestOverrides)
             return (true, "Preview calibration toggled");
 
         if (Telemetry.CalibrationRunning)
         {
-            var res = await BatteryCalibrationManager.StopAsync().ConfigureAwait(false);
+            var res = await BatteryCalibrationManager.StopDetailedAsync().ConfigureAwait(false);
+            if (res.ConfirmedStopped)
+            {
+                SetCalibrationTelemetryState(running: false, statusText: null, notifyKeepAwake: true);
+                if (res.Restored80Limit)
+                {
+                    BatteryLimit80Enabled = true;
+                    _hasSavedBatteryLimit80 = true;
+                }
+                StateChanged?.Invoke();
+                return (true, res.Message);
+            }
+
             StateChanged?.Invoke();
-            return res;
+            return (false, res.Message);
         }
         else
         {
             var res = await BatteryCalibrationManager.StartAsync().ConfigureAwait(false);
+            if (res.Ok)
+            {
+                SetCalibrationTelemetryState(
+                    running: true,
+                    statusText: BatteryCalibrationManager.GetLiveProgressText(true),
+                    notifyKeepAwake: true);
+            }
             StateChanged?.Invoke();
             return res;
         }
@@ -2353,13 +2534,32 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     string? ITelemetryHost.ActiveAppProfileName => _appProfiles.ActiveAppRuleExe;
 
+    long ITelemetryHost.CalibrationStateVersion => Volatile.Read(ref _calibrationStateVersion);
+
     void ITelemetryHost.UpdateAcPower(bool isAcPower) => IsAcPower = isAcPower;
 
     Task<bool> ITelemetryHost.TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
         TryRunGpuClockWatchdogAsync(cancellationToken);
 
-    Task ITelemetryHost.HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken) =>
-        HandleTelemetrySnapshotAsync(snapshot, cancellationToken);
+    Task ITelemetryHost.HandleTelemetrySnapshotAsync(
+        NTelemetrySnapshot snapshot,
+        CancellationToken cancellationToken,
+        bool calibrationPolled,
+        long? observedCalibrationVersion) =>
+        HandleTelemetrySnapshotAsync(snapshot, cancellationToken, calibrationPolled, observedCalibrationVersion);
+
+    void ITelemetryHost.HandleCalibrationCompleted(bool restored80Limit) =>
+        HandleCalibrationCompleted(restored80Limit);
+
+    internal void HandleCalibrationCompleted(bool restored80Limit)
+    {
+        if (restored80Limit)
+        {
+            BatteryLimit80Enabled = true;
+            _hasSavedBatteryLimit80 = true;
+        }
+        SafeInvokeStateChanged();
+    }
 
     internal async Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken = default)
     {
@@ -2398,11 +2598,28 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
-    private async Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken ct)
+    private async Task HandleTelemetrySnapshotAsync(
+        NTelemetrySnapshot snapshot,
+        CancellationToken ct,
+        bool calibrationPolled = true,
+        long? observedCalibrationVersion = null)
     {
         if (IsDisposed || ct.IsCancellationRequested) return;
 
-        Telemetry = snapshot;
+        lock (_calibrationTelemetryGate)
+        {
+            if (!calibrationPolled ||
+                (observedCalibrationVersion.HasValue && _calibrationStateVersion != observedCalibrationVersion.Value))
+            {
+                snapshot = snapshot with
+                {
+                    CalibrationRunning = Telemetry.CalibrationRunning,
+                    CalibrationStatusText = Telemetry.CalibrationStatusText
+                };
+            }
+
+            Telemetry = snapshot;
+        }
 
         KeepAwakeRequested?.Invoke(KeepAwakeEnabled, snapshot.CalibrationRunning);
 
@@ -2755,6 +2972,39 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     void IInputEventsHost.HandleDynamicPowerLimitChanged(string source) => HandleDynamicPowerLimitChanged(source);
 
+    void IInputEventsHost.HandleBatteryCalibrationEvent(byte behavior)
+    {
+        if (IsDisposed || _cts.IsCancellationRequested || behavior > 1)
+            return;
+
+        var token = _stopToken;
+        _ = Task.Run(() => HandleBatteryCalibrationEventAsync(behavior), token);
+    }
+
+    internal async Task HandleBatteryCalibrationEventAsync(byte behavior)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested || behavior > 1)
+            return;
+
+        try
+        {
+            var result = await BatteryCalibrationManager
+                .HandleFirmwareCalibrationEventAsync(behavior)
+                .ConfigureAwait(false);
+            SetCalibrationTelemetryState(running: false, statusText: null, notifyKeepAwake: true);
+            if (result.Restored80Limit)
+            {
+                BatteryLimit80Enabled = true;
+                _hasSavedBatteryLimit80 = true;
+            }
+            SafeInvokeStateChanged();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Engine: failed handling firmware battery calibration event (behavior={behavior}).", ex);
+        }
+    }
+
     private void HandleSystemResume()
     {
         if (IsDisposed || _cts.IsCancellationRequested) return;
@@ -2778,15 +3028,19 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         _ = Task.Run(() => HandleResumeAsync(token), token);
     }
 
-    private async Task HandleResumeAsync(CancellationToken token)
+    internal async Task HandleResumeAsync(CancellationToken token, int resumeDelayMs = 1500)
     {
         try
         {
-            await Task.Delay(1500, token).ConfigureAwait(false);
-            var power = SystemInformation.PowerStatus;
-            bool online = power.PowerLineStatus == PowerLineStatus.Online;
+            if (resumeDelayMs > 0)
+                await Task.Delay(resumeDelayMs, token).ConfigureAwait(false);
+            bool online = SkipHostSideEffectsForTest
+                ? IsAcPower
+                : SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
             _inputEvents.SyncAcOnline(online);
             IsAcPower = online;
+
+            RefreshCoolBoostSupported();
 
             await _powerGate.WaitAsync(token).ConfigureAwait(false);
             PowerProfile appliedProfile = CurrentProfile;
@@ -2798,7 +3052,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 if (IsDisposed || token.IsCancellationRequested) return;
 
                 ConsumeResumeResetLocked();
-                var clamped = AcerWmiManager.ClampModeForSource(CurrentProfile, online);
+                var clamped = ClampModeForCurrentSource(CurrentProfile, online);
                 CurrentProfile = clamped;
                 appliedProfile = clamped;
                 onBattery = !online;
@@ -2808,33 +3062,51 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
                 resumeApplied = true;
 
-                if (BatteryLimit80Supported && BatteryLimit80Enabled)
-                    await AcerWmiManager.SetChargeLimitAsync(true).ConfigureAwait(false);
-
-                await ApplyEffectiveFanModeLockedAsync(clamped, trigger: "resume", settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
-
-                await CpuPowerManager.ApplyProfileLimitsAsync(clamped, online).ConfigureAwait(false);
-                if (IsIntelCpu)
-                    CpuPowerCap.Reassert(clamped, CpuPowerCap.TuningProfile(), modeChanged: true);
-
-                if (HasNvidiaGpu)
+                if ((!SkipHostSideEffectsForTest || SetCoolBoostOverrideForTest != null) &&
+                    CoolBoostSupported &&
+                    (_hasSavedCoolBoost || CoolBoostEnabled))
                 {
-                    try { WhisperMode.Apply(WhisperModeEnabled); }
-                    catch (Exception ex) { Logger.Warn("Engine: WhisperMode resume apply failed.", ex); }
+                    ApplyCoolBoostHardware(CoolBoostEnabled);
                 }
 
-                if (_gpuManager != null)
+                if ((!SkipHostSideEffectsForTest || SetChargeLimitOverrideForTest != null) &&
+                    BatteryLimit80Supported &&
+                    BatteryLimit80Enabled &&
+                    !IsCalibrationActiveForBatteryLimitGuard())
                 {
-                    await _gpuManager.ApplyPowerProfileOcAsync(
-                        clamped,
-                        allowStockReset: _gpuManager.HasOwnedOffsets(),
-                        source: "resume").ConfigureAwait(false);
-                    GpuThermalTarget.Reassert(clamped);
-                    GpuClockLimit.Reassert(clamped);
+                    await SetChargeLimitHardwareAsync(true).ConfigureAwait(false);
                 }
 
-                DisplayManager.Apply(online);
-                CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
+                await ApplyEffectiveFanModeLockedAsync(
+                    clamped,
+                    trigger: "resume",
+                    settleDelayMs: SkipHostSideEffectsForTest ? 0 : PowerModeFanSettleMs).ConfigureAwait(false);
+
+                if (!SkipHostSideEffectsForTest)
+                {
+                    await CpuPowerManager.ApplyProfileLimitsAsync(clamped, online).ConfigureAwait(false);
+                    if (IsIntelCpu)
+                        CpuPowerCap.Reassert(clamped, CpuPowerCap.TuningProfile(), modeChanged: true);
+
+                    if (HasNvidiaGpu)
+                    {
+                        try { WhisperMode.Apply(WhisperModeEnabled); }
+                        catch (Exception ex) { Logger.Warn("Engine: WhisperMode resume apply failed.", ex); }
+                    }
+
+                    if (_gpuManager != null)
+                    {
+                        await _gpuManager.ApplyPowerProfileOcAsync(
+                            clamped,
+                            allowStockReset: _gpuManager.HasOwnedOffsets(),
+                            source: "resume").ConfigureAwait(false);
+                        GpuThermalTarget.Reassert(clamped);
+                        GpuClockLimit.Reassert(clamped);
+                    }
+
+                    DisplayManager.Apply(online);
+                    CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -3009,26 +3281,50 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
-    private async Task HandlePowerSourceChangedAsync(bool acOnline, CancellationToken token)
+    internal async Task HandlePowerSourceChangedAsync(bool acOnline, CancellationToken token = default)
     {
         try
         {
+            IsAcPower = acOnline;
             Logger.Info($"Engine: power source changed -> {(acOnline ? "AC" : "Battery")}.");
+
+            if (!acOnline && (Telemetry.CalibrationRunning || IsCalibrationActiveForBatteryLimitGuard()))
+            {
+                try
+                {
+                    var result = await BatteryCalibrationManager.HandleAcUnpluggedAsync().ConfigureAwait(false);
+                    SetCalibrationTelemetryState(running: false, statusText: null, notifyKeepAwake: true);
+                    if (result.Restored80Limit)
+                    {
+                        BatteryLimit80Enabled = true;
+                        _hasSavedBatteryLimit80 = true;
+                    }
+                    SafeInvokeStateChanged();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn("Engine: failed to finalize battery calibration on AC unplug.", ex);
+                }
+            }
+
             if (!SkipHostSideEffectsForTest || RefreshDynamicPowerLimitsOverrideForTest != null)
                 RefreshDynamicPowerLimitsCore();
 
-            DisplayManager.Apply(acOnline);
-            CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
+            if (!SkipHostSideEffectsForTest)
+            {
+                DisplayManager.Apply(acOnline);
+                CurrentRefreshHz = DisplayManager.GetCurrentRefreshRate();
+            }
 
-            var autoScene = SceneStore.AutoSwitchScene(acOnline);
+            var autoScene = SkipHostSideEffectsForTest ? null : SceneStore.AutoSwitchScene(acOnline);
             if (autoScene != null)
             {
                 await ApplySceneAsync(autoScene).ConfigureAwait(false);
             }
             else
             {
-                var clamped = AcerWmiManager.ClampModeForSource(CurrentProfile, acOnline);
-                await SetPowerModeAsync(clamped, showOsd: true, trigger: "power-change").ConfigureAwait(false);
+                var clamped = ClampModeForCurrentSource(CurrentProfile, acOnline);
+                await SetPowerModeAsync(clamped, showOsd: !SkipHostSideEffectsForTest, trigger: "power-change").ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { }

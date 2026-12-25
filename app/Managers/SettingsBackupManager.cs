@@ -87,7 +87,8 @@ public static class SettingsBackupManager
         "CpuEppBackup_",
         "CpuPowerCap_",
         "CpuPowerCapMax_",
-        "CrashGuard_"
+        "CrashGuard_",
+        BatteryCalibrationManager.PowerBackupPrefix
     };
 
     private sealed class BackupDocument

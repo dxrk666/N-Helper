@@ -30,6 +30,7 @@ internal static class FirmwareEvents
     internal const byte ModeKeyKind = 7;
     internal const byte AdapterStatusKind = 8;
     internal const byte BatteryBoostKind = 9;
+    internal const byte BatteryCalibrationKind = 0x0B;
     private static readonly TimeSpan RestartDelay = TimeSpan.FromSeconds(5);
 
     private static readonly object Gate = new();
@@ -48,6 +49,9 @@ internal static class FirmwareEvents
 
     /// <summary>Raised on a worker thread when the firmware reports a Battery Boost status change (<c>APGeEvent</c> kind 9).</summary>
     public static event Action<byte>? BatteryBoostChanged;
+
+    /// <summary>Raised on a worker thread when the firmware reports a Battery Calibration status change (<c>APGeEvent</c> kind 0x0B; 0 = completed, 1 = stopped/aborted).</summary>
+    public static event Action<byte>? BatteryCalibrationChanged;
 
     private static byte? CurrentTouchpadHotkey
     {
@@ -151,7 +155,8 @@ internal static class FirmwareEvents
                 () => ModeKeyPressed?.Invoke(),
                 enabled => TouchpadToggled?.Invoke(enabled),
                 status => AdapterStatusChanged?.Invoke(status),
-                status => BatteryBoostChanged?.Invoke(status));
+                status => BatteryBoostChanged?.Invoke(status),
+                behavior => BatteryCalibrationChanged?.Invoke(behavior));
         }
         catch (Exception ex)
         {
@@ -170,7 +175,8 @@ internal static class FirmwareEvents
         ModeKey = 1,
         Touchpad = 2,
         AdapterStatus = 3,
-        BatteryBoost = 4
+        BatteryBoost = 4,
+        BatteryCalibration = 5
     }
 
     internal static FirmwareEventKind DispatchEventDetail(
@@ -179,7 +185,8 @@ internal static class FirmwareEvents
         Action? onModeKey,
         Action<bool>? onTouchpad,
         Action<byte>? onAdapterStatus,
-        Action<byte>? onBatteryBoost)
+        Action<byte>? onBatteryBoost,
+        Action<byte>? onBatteryCalibration = null)
     {
         if (IsModeKey(detail))
         {
@@ -223,6 +230,20 @@ internal static class FirmwareEvents
             return FirmwareEventKind.BatteryBoost;
         }
 
+        if (TryParseBatteryCalibrationEvent(detail, out byte calibrationBehavior))
+        {
+            Logger.Info($"Firmware event: battery calibration changed (behavior=0x{calibrationBehavior:X2}).");
+            try
+            {
+                onBatteryCalibration?.Invoke(calibrationBehavior);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Firmware event: BatteryCalibrationChanged handler failed.", ex);
+            }
+            return FirmwareEventKind.BatteryCalibration;
+        }
+
         if (TryParseTouchpadEvent(detail, touchpadHotkey, out bool enabled))
         {
             Logger.Info($"Firmware event: touchpad {(enabled ? "enabled" : "disabled")}.");
@@ -263,6 +284,19 @@ internal static class FirmwareEvents
             return false;
 
         status = detail.Length > 1 ? detail[1] : (byte)0;
+        return true;
+    }
+
+    /// <summary>
+    /// Kind 0x0B is a Battery Calibration notification (<c>EventDetail[1]</c>: 0 = completed, 1 = stopped/aborted).
+    /// </summary>
+    internal static bool TryParseBatteryCalibrationEvent(byte[]? detail, out byte behavior)
+    {
+        behavior = 0;
+        if (detail is not { Length: >= 2 } || detail[0] != BatteryCalibrationKind)
+            return false;
+
+        behavior = detail[1];
         return true;
     }
 

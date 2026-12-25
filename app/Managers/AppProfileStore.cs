@@ -55,7 +55,6 @@ public static class AppProfileStore
     public const string FanRestoreKey = "AppFanRestoreMode";
     public const string AudioRestoreKey = "AppAudioRestoreMode";
     public const string BoostRestoreKey = "AppBoostRestoreMode";
-    public const string CoolBoostRestoreKey = "AppCoolBoostRestore";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {

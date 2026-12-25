@@ -1003,6 +1003,114 @@ public class V131FixesTests
         Assert.Equal(3, watchdogCalls.Count);
     }
 
+    [Fact]
+    public async Task SetBatteryLimit80Async_RevertsStateAndRegistry_WhenEcRejectsWrite()
+    {
+        using var settingsScope = SettingsManager.UseInMemoryStoreForTest();
+        using var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: false);
+        engine.SetBatteryLimit80StateForTest(supported: true, enabled: false, hasSaved: false);
+
+        int stateChangedCount = 0;
+        engine.StateChanged += () => stateChangedCount++;
+
+        // 1. EC rejects enabling 80% limit -> state reverts to false, registry untouched, StateChanged fired
+        engine.SetChargeLimitOverrideForTest = _ => Task.FromResult(false);
+        bool enableRejected = await engine.SetBatteryLimit80Async(true);
+
+        Assert.False(enableRejected);
+        Assert.False(engine.BatteryLimit80Enabled);
+        Assert.False(engine.HasSavedBatteryLimit80ForTest);
+        Assert.Equal(-1, SettingsManager.Get(NHelperEngine.BatteryLimit80Key, -1));
+        Assert.Equal(1, stateChangedCount);
+
+        // 2. EC accepts enabling 80% limit -> state and registry commit to 1
+        engine.SetChargeLimitOverrideForTest = _ => Task.FromResult(true);
+        bool enableAccepted = await engine.SetBatteryLimit80Async(true);
+
+        Assert.True(enableAccepted);
+        Assert.True(engine.BatteryLimit80Enabled);
+        Assert.True(engine.HasSavedBatteryLimit80ForTest);
+        Assert.Equal(1, SettingsManager.Get(NHelperEngine.BatteryLimit80Key, -1));
+        Assert.Equal(2, stateChangedCount);
+
+        // 3. EC rejects disabling 80% limit -> state stays true, registry stays 1, StateChanged fired
+        engine.SetChargeLimitOverrideForTest = _ => Task.FromResult(false);
+        bool disableRejected = await engine.SetBatteryLimit80Async(false);
+
+        Assert.False(disableRejected);
+        Assert.True(engine.BatteryLimit80Enabled);
+        Assert.Equal(1, SettingsManager.Get(NHelperEngine.BatteryLimit80Key, -1));
+        Assert.Equal(3, stateChangedCount);
+
+        // 4. Initial probe syncs live EC Limit80Active when user has no saved preference yet,
+        //    but preserves saved preference once saved.
+        using var freshEngine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: false);
+        SettingsManager.Delete(NHelperEngine.BatteryLimit80Key);
+        freshEngine.LoadSavedPreferencesForTest();
+        Assert.False(freshEngine.HasSavedBatteryLimit80ForTest);
+        Assert.False(freshEngine.BatteryLimit80Enabled);
+
+        await freshEngine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(
+                GetBatteryHealthControlStatus: () => new BatteryHealthStatus(
+                    Limit80Supported: true,
+                    Limit80Active: true,
+                    CalibrationSupported: true,
+                    CalibrationRunning: false,
+                    Detail: "Ready",
+                    ProbeSucceeded: true)));
+
+        Assert.True(freshEngine.BatteryLimit80Supported);
+        Assert.True(freshEngine.BatteryLimit80Enabled);
+    }
+
+    [Fact]
+    public async Task CoolBoost_ResumeAndStartup_ReappliesSavedPreference()
+    {
+        using var settingsScope = SettingsManager.UseInMemoryStoreForTest();
+        var applied = new List<bool>();
+        bool coolBoostSupported = true;
+
+        using var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: false);
+        engine.SetPowerModeOverrideForTest = _ => Task.CompletedTask;
+        engine.SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true);
+        engine.ClampModeOverrideForTest = (p, _) => p;
+        engine.CoolBoostSupportedOverrideForTest = () => coolBoostSupported;
+        engine.SetCoolBoostOverrideForTest = on =>
+        {
+            applied.Add(on);
+            return true;
+        };
+
+        // 1. Saved preference = true -> Startup and Resume both apply true
+        SettingsManager.Save(NHelperEngine.CoolBoostKey, 1);
+        engine.LoadSavedPreferencesForTest();
+        Assert.True(engine.HasSavedCoolBoostForTest);
+        Assert.True(engine.CoolBoostEnabled);
+
+        await engine.ApplyStartupHardwareForTestAsync();
+        await engine.HandleResumeForTestAsync();
+        Assert.Equal(new[] { true, true }, applied);
+
+        // 2. Saved preference = false (_hasSavedCoolBoost == true) -> Startup and Resume both apply false
+        applied.Clear();
+        SettingsManager.Save(NHelperEngine.CoolBoostKey, 0);
+        engine.LoadSavedPreferencesForTest();
+        Assert.True(engine.HasSavedCoolBoostForTest);
+        Assert.False(engine.CoolBoostEnabled);
+
+        await engine.ApplyStartupHardwareForTestAsync();
+        await engine.HandleResumeForTestAsync();
+        Assert.Equal(new[] { false, false }, applied);
+
+        // 3. When CoolBoostSupported becomes false dynamically on resume -> refreshes false and skips hardware write
+        applied.Clear();
+        coolBoostSupported = false;
+        await engine.HandleResumeForTestAsync();
+        Assert.False(engine.CoolBoostSupported);
+        Assert.Empty(applied);
+    }
+
     private sealed class FakeWatchdogTelemetryHost : ITelemetryHost
     {
         public FakeWatchdogTelemetryHost(PowerProfile initialProfile)
@@ -1024,16 +1132,23 @@ public class V131FixesTests
         public PowerProfile CurrentProfile { get; set; }
         public NTelemetrySnapshot Telemetry { get; private set; }
         public string? ActiveAppProfileName => null;
+        public long CalibrationStateVersion => 0;
 
         public void UpdateAcPower(bool isAcPower) { }
 
         public Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
             Task.FromResult(false);
 
-        public Task HandleTelemetrySnapshotAsync(NTelemetrySnapshot snapshot, CancellationToken cancellationToken)
+        public Task HandleTelemetrySnapshotAsync(
+            NTelemetrySnapshot snapshot,
+            CancellationToken cancellationToken,
+            bool calibrationPolled = true,
+            long? observedCalibrationVersion = null)
         {
             Telemetry = snapshot;
             return Task.CompletedTask;
         }
+
+        public void HandleCalibrationCompleted(bool restored80Limit) { }
     }
 }

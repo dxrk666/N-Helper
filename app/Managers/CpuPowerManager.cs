@@ -90,6 +90,9 @@ public static class CpuPowerManager
     private static volatile IPowerBackupStore _backupStore = DefaultBackupStore;
     internal static Func<string?>? ActiveAcOverlayReaderForTest { get; set; }
 
+    internal static IPowerSchemeBackend CreateDefaultBackend() => DefaultBackend;
+    internal static IPowerBackupStore CreateDefaultBackupStore() => DefaultBackupStore;
+
     private static PowerProfile _pendingProfile;
     private static bool _pendingIsOnline;
     private static int _pendingVersion;
@@ -1594,7 +1597,7 @@ public static class CpuPowerManager
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr hMem);
 
-    private static bool TryAcquirePowerLock(IPowerSchemeBackend backend, TimeSpan timeout, out IDisposable lockHandle)
+    internal static bool TryAcquirePowerLock(IPowerSchemeBackend backend, TimeSpan timeout, out IDisposable lockHandle)
     {
         if (!ReferenceEquals(backend, DefaultBackend))
         {

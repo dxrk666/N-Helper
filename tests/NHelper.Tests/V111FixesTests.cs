@@ -725,6 +725,7 @@ public class V111FixesTests
         public void HandleSystemResume() { }
         public void HandlePowerSourceChanged(bool acOnline) { }
         public void HandleDynamicPowerLimitChanged(string source) { }
+        public void HandleBatteryCalibrationEvent(byte behavior) { }
     }
 
     private sealed class FakeActivatableWindow : IActivatableWindow
