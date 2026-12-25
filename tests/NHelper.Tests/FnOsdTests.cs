@@ -1044,6 +1044,7 @@ public class FnOsdTests
         public void HandlePowerSourceChanged(bool acOnline) { }
         public void HandleDynamicPowerLimitChanged(string source) { }
         public void HandleBatteryCalibrationEvent(byte behavior) { }
+        public void HandleBacklightHardwareEvent(string source) { }
     }
 
     private sealed class FakeActionTransport : IAcerWmiTransport

@@ -876,10 +876,11 @@ public static class EcProbe
     {
         var result = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
 
-        var hotkey = ReadAcerHotkeyNumber();
+        var (hotkey, hotkeySource) = ReadAcerHotkeyNumber();
         var input = (uint)((hotkey << 8) | 0x80001);
 
         result["bkHotkeyNumber"] = hotkey;
+        result["bkHotkeySource"] = hotkeySource;
         result["readInput"] = $"0x{input:X}";
 
         WithInstance(AcerWmiProtocol.ActionClass, instance =>
@@ -896,10 +897,20 @@ public static class EcProbe
             if (value != null &&
                 ulong.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var raw))
             {
-                result["byte4"] = (int)((raw >> 32) & 0xFF);
-                result["byte5"] = (int)((raw >> 40) & 0xFF);
-                result["byte6"] = (int)((raw >> 48) & 0xFF);
-                result["enabled30s"] = ((raw >> 40) & 0xFF) == 0x1E;
+                var statusByte = (int)(raw & AcerWmiProtocol.ByteMask);
+                result["statusByte"] = statusByte;
+                result["statusOk"] = statusByte == 0;
+                if (statusByte == 0)
+                {
+                    result["byte4"] = (int)((raw >> 32) & 0xFF);
+                    result["byte5"] = (int)((raw >> 40) & 0xFF);
+                    result["byte6"] = (int)((raw >> 48) & 0xFF);
+                    result["enabled30s"] = ((raw >> 40) & 0xFF) == 0x1E;
+                }
+                else
+                {
+                    result["enabled30s"] = null;
+                }
             }
 
             result["note"] =
@@ -913,23 +924,48 @@ public static class EcProbe
         return result;
     }
 
-    /// <summary>The hotkey number Acer's agent uses as the command's second byte.</summary>
-    private static int ReadAcerHotkeyNumber()
+    internal static (int Hotkey, string Source) ResolveAcerHotkeyNumber(byte? smbiosHotkey, int? registryHotkey)
     {
+        if (smbiosHotkey is > 0 and <= 0xFF)
+            return (smbiosHotkey.Value, "smbios");
+        if (registryHotkey is > 0 and <= 0xFF)
+            return (registryHotkey.Value, "registry");
+        return (132, "fallback");
+    }
+
+    internal static bool? DecodeKeyboardAutoOff30s(ulong raw) =>
+        (raw & AcerWmiProtocol.ByteMask) == 0
+            ? ((raw >> 40) & 0xFF) == 0x1E
+            : null;
+
+    /// <summary>The hotkey number used as the command's second byte (SMBIOS 0xAA -> OEM registry -> 0x84).</summary>
+    private static (int Hotkey, string Source) ReadAcerHotkeyNumber()
+    {
+        byte? smbiosHotkey = null;
+        try
+        {
+            smbiosHotkey = AcerCapabilitiesProvider.Current.Smbios.BacklightHotkey;
+        }
+        catch
+        {
+            // Fall through to registry or default 0x84.
+        }
+
+        int? regHotkey = null;
         try
         {
             using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
                 @"SOFTWARE\OEM\AcerAgentService");
 
-            if (key?.GetValue("BK_Hotkey_Number") is int value && value > 0 && value <= 0xFF)
-                return value;
+            if (key?.GetValue("BK_Hotkey_Number") is int value)
+                regHotkey = value;
         }
         catch
         {
             // Absent on machines without Acer's agent; the observed default is 132.
         }
 
-        return 132;
+        return ResolveAcerHotkeyNumber(smbiosHotkey, regHotkey);
     }
 
     /// <summary>

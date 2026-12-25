@@ -7,35 +7,30 @@ using NHelper.Diagnostics;
 namespace NHelper.Managers;
 
 /// <summary>
-/// The four-zone keyboard on the Nitros whose embedded controller owns the LEDs and exposes them
-/// only through Acer's WMI gaming class - the AN515/AN517 family, which has no ENEK HID interface
-/// (probe §23.196, after OpenSense's controller of the same registers).
+/// The four-zone keyboard on Nitros whose embedded controller owns the LEDs and exposes them
+/// through Acer's WMI gaming class (<c>AcerGamingFunction</c>).
 ///
-/// Two writes carry everything: <c>SetGamingKBBacklight</c> takes the 16-byte NitroSense record
-/// (effect, speed, brightness, flags, direction, colour), and <c>SetGamingRgbKb</c> one zone's
-/// colour as a u64. Zone on/off (<c>SetGamingLED</c>) is never written: the UI has no per-zone
-/// switch, so zones stay as the firmware has them.
-///
-/// The record's input is declared as a byte array on the firmware this was written against, and
-/// as a number on some others; there the effect and brightness cannot be set, and only the zone
-/// colours are written. <see cref="EffectWritable"/> says which, so the UI can be honest.
-///
-/// Nothing here runs on a machine with the ENEK controller: <see cref="KeyboardLighting"/> prefers
-/// it, because that controller also drives the lid logo and the mode-key blink.
+/// Static per-zone writes follow the official AcerECKeyboardController sequence:
+/// <c>SetGamingLED</c> (array 8/12/16 bytes by SMBIOS version, with scalar fallback only where
+/// the BIOS declares a scalar) + 30 ms -> <c>SetGamingKBBacklight</c> (16-byte record with
+/// official <c>[8]=0x03, [9]=0x01</c> footer) + 30 ms -> <c>SetGamingRgbKb</c> per zone + 30 ms.
 /// </summary>
 internal static class WmiKeyboard
 {
+    internal const int DefaultSettleMs = 30;
+    private const byte KeyboardLedGroup = 0x08;
+
     /// <summary>The effect codes this interface takes, which are not the ENEK controller's.</summary>
     private static byte EffectCode(KeyboardEffect effect) => effect switch
     {
         KeyboardEffect.Breathing => 1,
         KeyboardEffect.Neon => 2,
         KeyboardEffect.Wave => 3,
-        KeyboardEffect.Shifting => 4,   // shown as "Ripple"
+        KeyboardEffect.Shifting => 4,
         KeyboardEffect.Zoom => 5,
-        KeyboardEffect.Meteor => 6,     // shown as "Snake"
-        KeyboardEffect.Twinkling => 7,  // shown as "Disco"
-        _ => 0                          // Static
+        KeyboardEffect.Meteor => 6,
+        KeyboardEffect.Twinkling => 7,
+        _ => 0 // Static
     };
 
     /// <summary>Neon and Wave draw their own colours, so the record carries none for them.</summary>
@@ -49,43 +44,77 @@ internal static class WmiKeyboard
     private static bool? _available;
     private static bool _effectWritable;
     private static bool _unsupportedEffectLogged;
-    private static bool _switchesWritable;
-    private static bool _switchesAttempted;
+    private static bool _ledInputIsArray;
+    private static int _ledArrayLength = 8;
     private static int _zones = AcerWmiProtocol.KeyboardZones;
 
     /// <summary>
-    /// The record last written, so a sync loop that rewrites the same effect and brightness every
-    /// frame costs four zone calls instead of five and no settle wait. Only an identical record is
-    /// skipped (unless <c>force</c> is set), so a real change or forced restore always goes out.
+    /// The record and zone mask last written, so a high-FPS sync loop that rewrites the same
+    /// effect/brightness/mask avoids redundant writes while static or forced writes always go out.
     /// </summary>
     private static readonly object RecordGate = new();
     private static byte[]? _writtenRecord;
+    private static byte? _writtenZoneMask;
 
+    internal static Func<bool>? IsHardwareSupportedOverride { get; set; }
+    internal static Func<string, ulong, ulong?>? ReadGamingScalarOverride { get; set; }
+    internal static Func<string, bool>? GamingInputIsArrayOverride { get; set; }
+    internal static Func<string, byte[]?>? ReadGamingArrayOverride { get; set; }
     internal static Func<string, byte[], bool>? WriteGamingArrayOverride { get; set; }
     internal static Func<string, ulong, bool>? WriteGamingScalarOverride { get; set; }
     internal static Action<int>? SleepOverride { get; set; }
 
-    internal static void ResetRecordCacheForTest()
+    /// <summary>
+    /// Clears cached lighting write state (<c>_writtenRecord</c> and <c>_writtenZoneMask</c>).
+    /// Must be called on system resume so post-sleep restores are never deduplicated away.
+    /// </summary>
+    public static void InvalidateCache()
     {
         lock (RecordGate)
         {
             _writtenRecord = null;
+            _writtenZoneMask = null;
         }
+    }
+
+    internal static bool HasCachedRecordForTest
+    {
+        get
+        {
+            lock (RecordGate)
+                return _writtenRecord != null;
+        }
+    }
+
+    internal static void ResetRecordCacheForTest() => InvalidateCache();
+
+    internal static void ResetProbeStateForTest()
+    {
+        _available = null;
+        _effectWritable = false;
+        _unsupportedEffectLogged = false;
+        _ledInputIsArray = false;
+        _ledArrayLength = 8;
+        _zones = AcerWmiProtocol.KeyboardZones;
+        InvalidateCache();
     }
 
     internal static bool WriteRecordForTest(
         KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color, bool force = false) =>
         WriteRecord(effect, brightness, speed, leftwards, color, force);
 
-    internal static bool WriteZonesForTest(IReadOnlyList<KeyboardColor> colors, int? zoneCountOverride = null) =>
-        WriteZones(colors, zoneCountOverride ?? _zones);
+    internal static bool WriteZonesForTest(
+        IReadOnlyList<KeyboardColor> colors,
+        int? zoneCountOverride = null,
+        int settleMs = DefaultSettleMs) =>
+        WriteZones(colors, zoneCountOverride ?? _zones, settleMs);
 
     /// <summary>The number of RGB zones this WMI controller exposes (typically 4).</summary>
     public static int ZoneCount => IsAvailable() ? _zones : AcerWmiProtocol.KeyboardZones;
 
     /// <summary>
-    /// Whether this machine is a WMI four-zone keyboard: SMBIOS says RGB, the keyboard type is one
-    /// the zoned controls reach, and the zone register answers. Asked once per process.
+    /// Whether this machine is a WMI zoned keyboard: SMBIOS says RGB, the keyboard type is one
+    /// the zoned controls reach, and <c>GetGamingRgbKb(1)</c> answers with status byte 0.
     /// </summary>
     public static bool IsAvailable()
     {
@@ -104,30 +133,30 @@ internal static class WmiKeyboard
         {
             var smbios = AcerCapabilitiesProvider.Current.Smbios;
 
-            // 0x0A: 1 single colour, 2 RGB. 0x08: the type is 0 for a per-key keyboard, which the
-            // four zoned controls cannot address; 1, 3 and 4 are the zoned ones.
+            // 0x0A: 1 single colour, 2 RGB. 0x08: 0 is per-key USB, 1/3/4 are EC zoned keyboards.
             if (smbios.KeyboardColor != 2) return false;
             if (smbios.KeyboardType is null or 0) return false;
             _zones = smbios.KeyboardType is 1 or 3 or 4 ? smbios.KeyboardType.Value : AcerWmiProtocol.KeyboardZones;
 
-            if (!AcerWmiManager.IsHardwareSupported()) return false;
+            if (!(IsHardwareSupportedOverride ?? AcerWmiManager.IsHardwareSupported)()) return false;
 
-            var zone = AcerWmiManager.ReadGamingScalar(
+            var zone = (ReadGamingScalarOverride ?? AcerWmiManager.ReadGamingScalar)(
                 AcerWmiProtocol.GetGamingRgbKb, AcerWmiProtocol.KeyboardZoneQuery(1));
-            if (zone is not { } answer) return false;
+            if (zone is not { } answer || (answer & AcerWmiProtocol.ByteMask) != 0)
+                return false;
 
-            _effectWritable = AcerWmiManager.GamingInputIsArray(AcerWmiProtocol.SetGamingKBBacklight);
-            // The zone switches are a u64 up to gaming interface 2.90 and a byte array after it
-            // (AcerSmbios.LedArrayLength); only the integer form is written here.
-            _switchesWritable = smbios.LedArrayLength <= 8;
+            var checkArray = GamingInputIsArrayOverride ?? AcerWmiManager.GamingInputIsArray;
+            _effectWritable = checkArray(AcerWmiProtocol.SetGamingKBBacklight);
+            _ledArrayLength = smbios.LedArrayLength;
+            _ledInputIsArray = checkArray(AcerWmiProtocol.SetGamingLED);
 
             var (r, g, b) = AcerWmiProtocol.KeyboardZoneAnswer(answer);
             var record = ReadRecord();
 
-            Logger.Info($"Keyboard: WMI four-zone lighting, zone 1 #{r:X2}{g:X2}{b:X2}, " +
+            Logger.Info($"Keyboard: WMI {_zones}-zone lighting, zone 1 #{r:X2}{g:X2}{b:X2}, " +
                         $"record {(record is null ? "unreadable" : Convert.ToHexString(record))}, " +
                         $"effect record {(_effectWritable ? "writable" : "not writable here, colours only")}, " +
-                        $"zone switches {(_switchesWritable ? "integer form" : "array form, not written")}.");
+                        $"zone switches {(_ledInputIsArray ? $"array ({_ledArrayLength}B)" : _ledArrayLength <= 8 ? "scalar (8B)" : $"array ({_ledArrayLength}B)")}.");
             return true;
         }
         catch (Exception ex)
@@ -137,36 +166,75 @@ internal static class WmiKeyboard
         }
     }
 
+    internal static byte ComputeZoneMask(IReadOnlyList<KeyboardColor> colors, int zoneCount)
+    {
+        var count = Math.Clamp(zoneCount, 1, AcerWmiProtocol.KeyboardZones);
+        byte mask = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var c = i < colors.Count ? colors[i] : KeyboardColor.White;
+            if (c.R != 0 || c.G != 0 || c.B != 0)
+                mask |= (byte)(1 << i);
+        }
+        return mask;
+    }
+
+    internal static byte[] BuildLedArray(int arrayLength, byte zoneMask)
+    {
+        var length = arrayLength switch
+        {
+            >= 16 => 16,
+            >= 12 => 12,
+            _ => 8
+        };
+        var buf = new byte[length];
+        buf[0] = KeyboardLedGroup;
+        buf[5] = zoneMask;
+        return buf;
+    }
+
     /// <summary>
-    /// One colour per zone, in Static. The record has to be written first: it is what puts the
-    /// keyboard in Static at the chosen brightness, with no colour of its own.
+    /// One colour per zone in Static mode. Official sequence:
+    /// <c>SetGamingLED</c> (with 30 ms settle) -> <c>SetGamingKBBacklight</c> (with 30 ms settle) ->
+    /// <c>SetGamingRgbKb</c> per zone (with <paramref name="settleMs"/> settle, default 30 ms).
+    /// Pass <c>settleMs: 0</c> for high-FPS lighting sync frames.
     /// </summary>
-    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, int brightness, bool force = false)
+    public static bool SetZoneColors(
+        IReadOnlyList<KeyboardColor> colors,
+        int brightness,
+        bool force = false,
+        int? settleMs = null)
     {
         if (!IsAvailable()) return false;
 
-        var ok = !_effectWritable ||
-                 WriteRecord(KeyboardEffect.Static, brightness, 0, leftwards: false, default, force);
+        var pauseMs = settleMs ?? DefaultSettleMs;
+        var zoneMask = ComputeZoneMask(colors, _zones);
+        var ok = true;
 
-        // A zone switched off in Acer's software would take the colour and stay dark, leaving a
-        // swatch that looks broken. All four are lit once per process, in the integer form only.
-        if (_switchesWritable && !_switchesAttempted)
+        bool shouldWriteLed;
+        lock (RecordGate)
         {
-            _switchesAttempted = true;
-            ok &= (WriteGamingScalarOverride ?? AcerWmiManager.WriteGamingScalar)(
-                AcerWmiProtocol.SetGamingLED, AcerWmiProtocol.KeyboardAllZonesOn);
+            shouldWriteLed = force || pauseMs > 0 || _writtenZoneMask != zoneMask;
         }
 
-        ok &= WriteZones(colors);
+        if (shouldWriteLed)
+            ok &= WriteLedSwitches(zoneMask, pauseMs);
+
+        if (_effectWritable)
+            ok &= WriteRecord(KeyboardEffect.Static, brightness, 0, leftwards: false, default, force);
+
+        ok &= WriteZones(colors, _zones, pauseMs);
         return ok;
     }
 
     /// <summary>
     /// The same with a brightness per zone, which this interface has no byte for: the peak becomes
-    /// the record's brightness and each zone's colour is scaled to its own level, so the gradient
-    /// the spectrum effect wants still shows.
+    /// the record's brightness and each zone's colour is scaled to its own level.
     /// </summary>
-    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, IReadOnlyList<int> levels)
+    public static bool SetZoneColors(
+        IReadOnlyList<KeyboardColor> colors,
+        IReadOnlyList<int> levels,
+        int? settleMs = null)
     {
         if (!IsAvailable()) return false;
 
@@ -184,18 +252,21 @@ internal static class WmiKeyboard
                 (byte)Math.Round(color.B * factor));
         }
 
-        return SetZoneColors(scaled, peak);
+        return SetZoneColors(scaled, peak, force: false, settleMs: settleMs);
     }
 
     /// <summary>
-    /// The effects this firmware implements. The EC on this family handles five, Breathing through Zoom:
-    /// codes 6 and 7 are accepted and leave the keyboard dark (§23.203). Nothing readable says which set a
-    /// unit has, so the five are the ones offered rather than letting two controls look broken.
+    /// The effects this WMI firmware family supports: Static plus Breathing through Zoom (0..5).
     /// </summary>
     public static bool SupportsEffect(KeyboardEffect effect) =>
-        effect is not (KeyboardEffect.Meteor or KeyboardEffect.Twinkling);
+        effect is KeyboardEffect.Static
+            or KeyboardEffect.Breathing
+            or KeyboardEffect.Neon
+            or KeyboardEffect.Wave
+            or KeyboardEffect.Shifting
+            or KeyboardEffect.Zoom;
 
-    /// <summary>One effect across all four zones.</summary>
+    /// <summary>One effect across all zones.</summary>
     public static bool SetEffect(
         KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color, bool force = false)
     {
@@ -206,7 +277,7 @@ internal static class WmiKeyboard
             if (!_unsupportedEffectLogged)
             {
                 _unsupportedEffectLogged = true;
-                Logger.Info("Keyboard: this firmware implements five effects, so Snake and Disco were not written.");
+                Logger.Info($"Keyboard: WMI 4-zone firmware does not support effect {effect}; write skipped.");
             }
 
             return false;
@@ -216,12 +287,49 @@ internal static class WmiKeyboard
     }
 
     /// <summary>The current effect, speed and brightness, and the effect's colour, when the firmware answers.</summary>
-    public static byte[]? ReadRecord() => AcerWmiManager.ReadGamingArray(AcerWmiProtocol.GetGamingKBBacklight);
+    public static byte[]? ReadRecord() =>
+        (ReadGamingArrayOverride ?? AcerWmiManager.ReadGamingArray)(AcerWmiProtocol.GetGamingKBBacklight);
 
-    private static bool WriteZones(IReadOnlyList<KeyboardColor> colors) =>
-        WriteZones(colors, _zones);
+    private static bool WriteLedSwitches(byte zoneMask, int settleMs)
+    {
+        bool ok;
+        if (_ledInputIsArray || _ledArrayLength > 8)
+        {
+            var payload = BuildLedArray(_ledArrayLength, zoneMask);
+            ok = (WriteGamingArrayOverride ?? AcerWmiManager.WriteGamingArray)(
+                AcerWmiProtocol.SetGamingLED, payload);
 
-    private static bool WriteZones(IReadOnlyList<KeyboardColor> colors, int zoneCount)
+            // Preserve scalar fallback only on < 2.86 BIOSes if the array invocation was rejected
+            // because the WMI MOF parameter is scalar rather than UInt8[].
+            if (!ok && _ledArrayLength <= 8 && WriteGamingArrayOverride == null)
+            {
+                ok = (WriteGamingScalarOverride ?? AcerWmiManager.WriteGamingScalar)(
+                    AcerWmiProtocol.SetGamingLED,
+                    KeyboardLedGroup | ((ulong)zoneMask << 40));
+            }
+        }
+        else
+        {
+            ok = (WriteGamingScalarOverride ?? AcerWmiManager.WriteGamingScalar)(
+                AcerWmiProtocol.SetGamingLED,
+                KeyboardLedGroup | ((ulong)zoneMask << 40));
+        }
+
+        if (ok)
+        {
+            lock (RecordGate)
+            {
+                _writtenZoneMask = zoneMask;
+            }
+        }
+
+        if (settleMs > 0)
+            (SleepOverride ?? Thread.Sleep)(settleMs);
+
+        return ok;
+    }
+
+    private static bool WriteZones(IReadOnlyList<KeyboardColor> colors, int zoneCount, int settleMs)
     {
         var count = Math.Clamp(zoneCount, 1, AcerWmiProtocol.KeyboardZones);
         var ok = true;
@@ -231,14 +339,16 @@ internal static class WmiKeyboard
             ok &= (WriteGamingScalarOverride ?? AcerWmiManager.WriteGamingScalar)(
                 AcerWmiProtocol.SetGamingRgbKb,
                 AcerWmiProtocol.KeyboardZoneColor(zone, color.R, color.G, color.B));
+            if (settleMs > 0)
+                (SleepOverride ?? Thread.Sleep)(settleMs);
         }
 
         return ok;
     }
 
     /// <summary>
-    /// The 16-byte NitroSense record: the 8-byte record, then the same bytes repeated with byte 9
-    /// set to 1, which is how Acer's own software sends it (§23.196).
+    /// The 16-byte NitroSense <c>SetGamingKBBacklight</c> record:
+    /// <c>[0]=mode, [1]=speed, [2]=brightness, [3]=0, [4]=direction, [5..7]=RGB, [8]=0x03, [9]=0x01, [10..15]=0x00</c>.
     /// </summary>
     internal static byte[] Record(
         KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color)
@@ -249,7 +359,7 @@ internal static class WmiKeyboard
             ? 0
             : Math.Clamp(speed, AcerKeyboard.MinSpeed, AcerKeyboard.MaxSpeed));
         record[2] = (byte)Math.Clamp(brightness, 0, 100);
-        record[3] = (byte)(effect == KeyboardEffect.Wave ? 0x08 : 0);
+        record[3] = 0;
         record[4] = (byte)(TakesDirection(effect) ? (leftwards ? 2 : 1) : 0);
 
         if (TakesColor(effect))
@@ -259,8 +369,8 @@ internal static class WmiKeyboard
             record[7] = color.B;
         }
 
-        Array.Copy(record, 0, record, 8, 8);
-        record[9] = 1;
+        record[8] = 0x03;
+        record[9] = 0x01;
         return record;
     }
 
@@ -285,8 +395,8 @@ internal static class WmiKeyboard
             _writtenRecord = record;
         }
 
-        // Acer's service waits before the next lighting write on the same controller.
-        (SleepOverride ?? Thread.Sleep)(30);
+        // Acer's service waits 30 ms before the next lighting write on the same controller.
+        (SleepOverride ?? Thread.Sleep)(DefaultSettleMs);
         return true;
     }
 }

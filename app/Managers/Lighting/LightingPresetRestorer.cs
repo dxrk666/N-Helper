@@ -23,7 +23,7 @@ internal readonly record struct SavedRgbPreset(
 /// </summary>
 internal static class LightingPresetRestorer
 {
-    private const int ZoneCount = AcerKeyboard.ZoneCount;
+    private const int ZoneCount = AcerKeyboard.DefaultZoneCount;
 
     /// <summary>
     /// Resolves the saved RGB preset in priority order: primary <c>KeyboardRgb*</c>, legacy Area,
@@ -248,6 +248,13 @@ internal static class LightingPresetRestorer
     internal static int ResolveSavedBrightnessLevel(int primaryPct, int legacyLevel) =>
         primaryPct >= 0 ? Math.Clamp(primaryPct, 0, 100) : Math.Clamp(legacyLevel, 0, 100);
 
+    internal static int? TryResolveSavedBrightnessLevel(int primaryPct, int legacyLevel) =>
+        primaryPct >= 0
+            ? Math.Clamp(primaryPct, 0, 100)
+            : legacyLevel >= 0
+                ? Math.Clamp(legacyLevel, 0, 100)
+                : null;
+
     internal static (bool UsedPerZone, KeyboardColor[]? ZoneColors, KeyboardEffect Effect, int Brightness) ResolveRestorePayload(
         SavedRgbPreset preset,
         bool effectsWritable)
@@ -274,7 +281,7 @@ internal static class LightingPresetRestorer
     }
 
     /// <summary>Puts the keyboard back on the preset that was in use before sync started.</summary>
-    internal static void RestoreSavedPreset(bool forceNudge = false)
+    internal static bool RestoreSavedPreset(bool forceNudge = false, bool respectDynamicLighting = false)
     {
         try
         {
@@ -283,57 +290,89 @@ internal static class LightingPresetRestorer
                 // A five-step backlight has no controller to restore: the EC level is the lighting.
                 // This runs without the sync worker (a mode change or startup), so the worker's own
                 // _brightnessOnly flag is not set yet and cannot be used as the gate here.
-                RestoreBrightness(forceNudge);
-                return;
+                return RestoreBrightness(forceNudge);
+            }
+
+            if (respectDynamicLighting && WindowsDynamicLighting.IsEnabled())
+            {
+                Logger.Info("Lighting sync: Windows 11 Dynamic Lighting is active; skipping automatic RGB restore.");
+                return false;
             }
 
             var preset = TryResolveSavedPreset();
             if (preset is null)
             {
                 Logger.Info("Lighting sync: no saved RGB preset configured; skipping restore.");
-                return;
+                return false;
             }
 
+            int appliedBrightness;
             if (preset.Value.IsLegacyArea)
             {
-                RestoreArea(force: forceNudge);
-                return;
+                appliedBrightness = RestoreArea(force: forceNudge);
             }
-
-            var p = preset.Value;
-            var payload = ResolveRestorePayload(p, KeyboardLighting.EffectsWritable);
-            if (payload.ZoneColors is { Length: > 0 })
-                KeyboardLighting.SetZoneColors(payload.ZoneColors, payload.Brightness, force: forceNudge);
             else
-                KeyboardLighting.SetEffect(payload.Effect, payload.Brightness, p.Speed, leftwards: false, p.Color, force: forceNudge);
-
-            if (KeyboardLighting.HasLidDevice &&
-                p.Effect is KeyboardEffect.Static or KeyboardEffect.Breathing or KeyboardEffect.Neon)
             {
-                var lidColor = payload.UsedPerZone && payload.ZoneColors is { Length: > 0 }
-                    ? AverageColor(payload.ZoneColors)
-                    : p.Color;
-                AcerKeyboard.SetEffect(p.Effect, payload.Brightness, p.LidStep, leftwards: false, lidColor, AcerKeyboard.LidDevice);
+                var p = preset.Value;
+                var payload = ResolveRestorePayload(p, KeyboardLighting.EffectsWritable);
+                appliedBrightness = payload.Brightness;
+                if (payload.ZoneColors is { Length: > 0 })
+                    KeyboardLighting.SetZoneColors(payload.ZoneColors, payload.Brightness, force: forceNudge);
+                else
+                    KeyboardLighting.SetEffect(payload.Effect, payload.Brightness, p.Speed, leftwards: false, p.Color, force: forceNudge);
+
+                if (KeyboardLighting.HasLidDevice &&
+                    p.Effect is KeyboardEffect.Static or KeyboardEffect.Breathing or KeyboardEffect.Neon)
+                {
+                    var lidColor = payload.UsedPerZone && payload.ZoneColors is { Length: > 0 }
+                        ? AverageColor(payload.ZoneColors)
+                        : p.Color;
+                    AcerKeyboard.SetEffect(p.Effect, payload.Brightness, p.LidStep, leftwards: false, lidColor, AcerKeyboard.LidDevice);
+                }
             }
+
+            // On LightingHID (0xFF5A) + EC HID >= 0.6, resync the EC HID 30s backlight counter
+            // with active brightness and current EC timeout (Section 2.2).
+            if (AcerKeyboard.IsAvailable())
+                AcerWmiManager.ResyncEcHidBacklightTimer(appliedBrightness);
+
+            return true;
         }
         catch (Exception ex)
         {
             Logger.Warn("Lighting sync: could not restore the saved lighting.", ex);
+            return false;
         }
     }
 
-    internal static void RestoreBrightness(bool forceNudge = false)
+    internal static bool RestoreBrightness(
+        bool forceNudge = false,
+        Func<string, int, int>? getInt = null,
+        Func<int, bool, bool>? setBrightness = null)
     {
-        var level = ResolveSavedBrightnessLevel(
-            SettingsManager.Get(NHelperEngine.KeyboardBrightnessKey, -1),
-            SettingsManager.Get("KbBrightLevel", 100));
-        if (AcerWmiManager.SetKeyboardBrightness(level, forceNudge: forceNudge))
-            Logger.Info($"Lighting sync: restored the backlight to {level}%.");
-        else
-            Logger.Warn("Lighting sync: could not restore the backlight level.");
+        var readInt = getInt ?? SettingsManager.Get;
+        var level = TryResolveSavedBrightnessLevel(
+            readInt(NHelperEngine.KeyboardBrightnessKey, -1),
+            readInt("KbBrightLevel", -1));
+
+        if (level is not { } savedLevel)
+        {
+            Logger.Info("Lighting sync: no saved backlight brightness key; leaving firmware/Fn brightness untouched.");
+            return false;
+        }
+
+        var write = setBrightness ?? ((lvl, nudge) => AcerWmiManager.SetKeyboardBrightness(lvl, forceNudge: nudge));
+        if (write(savedLevel, forceNudge))
+        {
+            Logger.Info($"Lighting sync: restored the backlight to {savedLevel}%.");
+            return true;
+        }
+
+        Logger.Warn("Lighting sync: could not restore the backlight level.");
+        return false;
     }
 
-    internal static void RestoreArea(bool force = false)
+    internal static int RestoreArea(bool force = false)
     {
         var style = SettingsManager.Get("KbStyle", "Static");
         var brightness = Math.Clamp(SettingsManager.Get("KbBrightness", 100), 0, 100);
@@ -366,5 +405,7 @@ internal static class LightingPresetRestorer
                 KeyboardColor.FromHex(SettingsManager.Get("KbLogo_Color", "#B388FF")),
                 AcerKeyboard.LidDevice);
         }
+
+        return brightness;
     }
 }

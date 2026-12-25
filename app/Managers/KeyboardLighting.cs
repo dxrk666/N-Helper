@@ -5,11 +5,9 @@ namespace NHelper.Managers;
 /// <summary>
 /// The keyboard's lighting, whichever controller this model has.
 ///
-/// Two exist and they share nothing: the ENEK HID interface on the newer Nitros (11-byte feature
-/// reports, and the only one that drives the lid logo and the mode-key blink), and the Acer WMI
-/// gaming class on the older ones, where the embedded controller owns four zone colours
-/// (<see cref="WmiKeyboard"/>, §23.196). The UI and the sync worker talk to this, so neither has to
-/// know which one answered. ENEK wins where both exist: it is the richer controller.
+/// Two exist and they share nothing: the LightingHID / ENEK interface (<c>0xFF5A</c>, which also
+/// drives the lid logo and mode-key blink when advertised), and the Acer WMI gaming class on
+/// older zoned models (<see cref="WmiKeyboard"/>). LightingHID wins where both exist.
 /// </summary>
 internal static class KeyboardLighting
 {
@@ -19,8 +17,8 @@ internal static class KeyboardLighting
     /// <summary>The number of RGB lighting zones exposed by the active controller.</summary>
     public static int ZoneCount => AcerKeyboard.IsAvailable() ? AcerKeyboard.ZoneCount : WmiKeyboard.ZoneCount;
 
-    /// <summary>Whether the lid logo and the mode-key blink can be driven, which is ENEK only.</summary>
-    public static bool HasLidDevice => AcerKeyboard.IsAvailable();
+    /// <summary>Whether the lid logo device (<c>0x83</c>) was confirmed by LightingHID Report <c>0xA1</c>.</summary>
+    public static bool HasLidDevice => AcerKeyboard.HasLidDevice;
 
     /// <summary>
     /// Whether effects and the brightness slider reach the LEDs. False on a WMI BIOS that declares
@@ -28,15 +26,22 @@ internal static class KeyboardLighting
     /// </summary>
     public static bool EffectsWritable => AcerKeyboard.IsAvailable() || WmiKeyboard.EffectWritable;
 
-    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, int brightness, bool force = false) =>
+    public static bool SetZoneColors(
+        IReadOnlyList<KeyboardColor> colors,
+        int brightness,
+        bool force = false,
+        int? settleMs = null) =>
         AcerKeyboard.IsAvailable()
-            ? AcerKeyboard.SetZoneColors(colors, brightness)
-            : WmiKeyboard.SetZoneColors(colors, brightness, force);
+            ? AcerKeyboard.SetZoneColors(colors, brightness, interZoneDelayMs: settleMs)
+            : WmiKeyboard.SetZoneColors(colors, brightness, force, settleMs);
 
-    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, IReadOnlyList<int> brightness) =>
+    public static bool SetZoneColors(
+        IReadOnlyList<KeyboardColor> colors,
+        IReadOnlyList<int> brightness,
+        int? settleMs = null) =>
         AcerKeyboard.IsAvailable()
-            ? AcerKeyboard.SetZoneColors(colors, brightness)
-            : WmiKeyboard.SetZoneColors(colors, brightness);
+            ? AcerKeyboard.SetZoneColors(colors, brightness, interZoneDelayMs: settleMs)
+            : WmiKeyboard.SetZoneColors(colors, brightness, settleMs);
 
     /// <summary>Whether the backend present implements this effect.</summary>
     public static bool SupportsEffect(KeyboardEffect effect) =>

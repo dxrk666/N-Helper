@@ -10,6 +10,17 @@ using NHelper.Helpers;
 
 namespace NHelper.Hooks;
 
+internal enum AcerRawHidEventKind
+{
+    None = 0,
+    NitroKey,
+    ModeKey,
+    BacklightBrightnessUp,
+    BacklightBrightnessDown,
+    BacklightAutoOffDisabled,
+    BacklightAutoOffEnabled
+}
+
 /// <summary>
 /// The laptop's Nitro (NitroSense) key, on both transports Acer uses for it:
 ///
@@ -63,6 +74,7 @@ public partial class NitroKeyHook : IDisposable
 
     public event EventHandler? NitroKeyPressed;
     public event EventHandler? ModeKeyPressed;
+    internal event Action<AcerRawHidEventKind>? BacklightHidEvent;
 
     /// <summary>
     /// When true, the low-level keyboard hook suppresses Left Win, Right Win, and Context Menu
@@ -211,8 +223,49 @@ public partial class NitroKeyHook : IDisposable
     }
 
     /// <summary>
-    /// A raw-input buffer is the header followed by RAWHID: its sizes, then the report. Acer's
-    /// report puts <c>81 FF</c> in bytes 1-2 (measured on the AN515-57).
+    /// Decodes a single HID report from Acer's gaming collection (<c>UsagePage 0x88</c>).
+    /// Recognizes Nitro (<c>[*, 0x81, 0xFF]</c>), Mode (<c>[0x04, 0x85, 0xFF]</c>), and keyboard
+    /// backlight Fn events (<c>0x7C 0xFF</c>, <c>0x7D 0xFF</c>, <c>0x89 0xFF</c>, <c>0x8A 0xFF</c>)
+    /// without false positives across event kinds.
+    /// </summary>
+    internal static AcerRawHidEventKind ParseAcerGamingHidReport(ReadOnlySpan<byte> report)
+    {
+        if (report.Length < 2)
+            return AcerRawHidEventKind.None;
+
+        if (report.Length >= 3)
+        {
+            var b0 = report[0];
+            var b1 = report[1];
+            var b2 = report[2];
+
+            if (b1 == 0x81 && b2 == 0xFF)
+                return AcerRawHidEventKind.NitroKey;
+
+            if (b0 == 0x04 && b1 == 0x85 && b2 == 0xFF)
+                return AcerRawHidEventKind.ModeKey;
+
+            if (b2 == 0xFF)
+                return ParseBacklightCode(b1);
+
+            return AcerRawHidEventKind.None;
+        }
+
+        // Exact 2-byte report without leading report ID byte
+        return report[1] == 0xFF ? ParseBacklightCode(report[0]) : AcerRawHidEventKind.None;
+    }
+
+    private static AcerRawHidEventKind ParseBacklightCode(byte code) => code switch
+    {
+        0x7C => AcerRawHidEventKind.BacklightBrightnessUp,
+        0x7D => AcerRawHidEventKind.BacklightBrightnessDown,
+        0x89 => AcerRawHidEventKind.BacklightAutoOffDisabled,
+        0x8A => AcerRawHidEventKind.BacklightAutoOffEnabled,
+        _ => AcerRawHidEventKind.None
+    };
+
+    /// <summary>
+    /// A raw-input buffer is the header followed by RAWHID: its sizes, then one or more reports.
     /// </summary>
     private void OnRawInput(IntPtr handle)
     {
@@ -225,24 +278,56 @@ public partial class NitroKeyHook : IDisposable
         if (GetRawInputData(handle, RidInput, buffer, ref size, headerSize) != size) return;
         if (BitConverter.ToUInt32(buffer, 0) != RimTypeHid) return;
 
-        // RAWHID is two DWORDs, then bRawData.
+        // RAWHID is two DWORDs (dwSizeHid, dwCount), then bRawData.
         const int DataOffset = 8;
-        var report = (int)headerSize + DataOffset;
-        if (size < report + 3) return;
+        var reportOffset = (int)headerSize + DataOffset;
+        if (size < reportOffset + 2) return;
 
-        if (buffer[report + 1] == 0x81 && buffer[report + 2] == 0xFF)
+        var dwSizeHid = BitConverter.ToUInt32(buffer, (int)headerSize);
+        var dwCount = BitConverter.ToUInt32(buffer, (int)headerSize + 4);
+
+        if (dwSizeHid >= 2 && dwCount >= 1)
         {
-            if (_nitroKeyDebouncer.TryAcquire())
+            for (uint i = 0; i < dwCount; i++)
             {
-                Logger.Info("Nitro key: pressed (Acer HID report).");
-                Raise();
+                var offset = reportOffset + (int)(i * dwSizeHid);
+                if (offset < reportOffset || offset + (int)dwSizeHid > size) break;
+                DispatchGamingHidReport(buffer.AsSpan(offset, (int)dwSizeHid));
             }
         }
-        else if (buffer[report] == 0x04 && buffer[report + 1] == 0x85 && buffer[report + 2] == 0xFF)
+        else
         {
-            Logger.Info("Mode key: pressed (Acer HID report).");
-            try { ModeKeyPressed?.Invoke(this, EventArgs.Empty); }
-            catch (Exception ex) { Logger.Warn("Mode key: handler failed.", ex); }
+            DispatchGamingHidReport(buffer.AsSpan(reportOffset, (int)size - reportOffset));
+        }
+    }
+
+    private void DispatchGamingHidReport(ReadOnlySpan<byte> report)
+    {
+        var kind = ParseAcerGamingHidReport(report);
+        switch (kind)
+        {
+            case AcerRawHidEventKind.NitroKey:
+                if (_nitroKeyDebouncer.TryAcquire())
+                {
+                    Logger.Info("Nitro key: pressed (Acer HID report).");
+                    Raise();
+                }
+                break;
+
+            case AcerRawHidEventKind.ModeKey:
+                Logger.Info("Mode key: pressed (Acer HID report).");
+                try { ModeKeyPressed?.Invoke(this, EventArgs.Empty); }
+                catch (Exception ex) { Logger.Warn("Mode key: handler failed.", ex); }
+                break;
+
+            case AcerRawHidEventKind.BacklightBrightnessUp:
+            case AcerRawHidEventKind.BacklightBrightnessDown:
+            case AcerRawHidEventKind.BacklightAutoOffDisabled:
+            case AcerRawHidEventKind.BacklightAutoOffEnabled:
+                Logger.Info($"Backlight HID: observed {kind}.");
+                try { BacklightHidEvent?.Invoke(kind); }
+                catch (Exception ex) { Logger.Warn("Backlight HID: handler failed.", ex); }
+                break;
         }
     }
 

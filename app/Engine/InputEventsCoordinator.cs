@@ -39,6 +39,7 @@ internal interface IInputEventsHost
     void HandlePowerSourceChanged(bool acOnline);
     void HandleDynamicPowerLimitChanged(string source);
     void HandleBatteryCalibrationEvent(byte behavior);
+    void HandleBacklightHardwareEvent(string source);
 }
 
 internal sealed class InputEventsCoordinator : IDisposable
@@ -95,6 +96,7 @@ internal sealed class InputEventsCoordinator : IDisposable
             _nitroHook = new NitroKeyHook();
             _nitroHook.NitroKeyPressed += OnNitroKeyPressed;
             _nitroHook.ModeKeyPressed += OnHidModeKeyPressed;
+            _nitroHook.BacklightHidEvent += OnBacklightHidEvent;
             _nitroHook.WinKeyLocked = initialWinKeyLocked;
             _nitroHook.SwallowNitroKey = ShouldSwallowNitroKey();
         }
@@ -367,6 +369,24 @@ internal sealed class InputEventsCoordinator : IDisposable
 
     private void OnHidModeKeyPressed(object? sender, EventArgs e) => HandlePhysicalModeKey("hid");
 
+    private void OnBacklightHidEvent(AcerRawHidEventKind kind) => HandleBacklightHidEvent(kind);
+
+    internal void HandleBacklightHidEvent(AcerRawHidEventKind kind)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        if (kind is not (AcerRawHidEventKind.BacklightBrightnessUp
+            or AcerRawHidEventKind.BacklightBrightnessDown
+            or AcerRawHidEventKind.BacklightAutoOffDisabled
+            or AcerRawHidEventKind.BacklightAutoOffEnabled))
+        {
+            return;
+        }
+
+        _host.HandleBacklightHardwareEvent(kind.ToString());
+    }
+
     private void OnFirmwareModeKeyPressed() => HandlePhysicalModeKey("wmi");
 
     private void HandlePhysicalModeKey(string source)
@@ -573,6 +593,7 @@ internal sealed class InputEventsCoordinator : IDisposable
         {
             _nitroHook.NitroKeyPressed -= OnNitroKeyPressed;
             _nitroHook.ModeKeyPressed -= OnHidModeKeyPressed;
+            _nitroHook.BacklightHidEvent -= OnBacklightHidEvent;
             try { _nitroHook.Dispose(); } catch { }
             _nitroHook = null;
         }

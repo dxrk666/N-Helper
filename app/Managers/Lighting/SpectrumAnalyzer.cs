@@ -17,7 +17,7 @@ internal sealed class SpectrumAnalyzer
     private readonly double[] _real = new double[Size];
     private readonly double[] _imaginary = new double[Size];
     private readonly double[] _window = new double[Size];
-    private readonly float[] _bands = new float[AcerKeyboard.ZoneCount];
+    private readonly float[] _bands = new float[AcerKeyboard.DefaultZoneCount];
 
     private static readonly (double Low, double High, double Gain)[] Bands =
     {

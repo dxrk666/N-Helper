@@ -8,7 +8,7 @@ internal static class ScreenColorCapture
 {
     internal const int Columns = 64;
     internal const int Rows = 36;
-    private const int ZoneCount = AcerKeyboard.ZoneCount;
+    private const int ZoneCount = AcerKeyboard.DefaultZoneCount;
 
     /// <summary>Four equal screen columns, left to right, as zone colours.</summary>
     internal static void ReadZones(byte[] bgra, KeyboardColor[] zones, float saturation)

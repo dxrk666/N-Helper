@@ -187,8 +187,17 @@ public static class AcerWmiManager
     internal static KeyboardAutoOffWriteStatus SetKeyboardAutoOffDetailed(bool enabled, int? brightness = null) =>
         KeyboardBacklight.SetKeyboardAutoOffDetailed(enabled, brightness);
 
+    internal static KeyboardAutoOffWriteStatus SetKeyboardAutoOffDetailed(
+        bool enabled,
+        int? brightness,
+        out int? observedBrightness) =>
+        KeyboardBacklight.SetKeyboardAutoOffDetailed(enabled, brightness, out observedBrightness);
+
     public static bool SetKeyboardAutoOff(bool enabled, int? brightness = null) =>
         KeyboardBacklight.SetKeyboardAutoOff(enabled, brightness);
+
+    internal static bool ResyncEcHidBacklightTimer(int activeBrightness) =>
+        KeyboardBacklight.ResyncEcHidBacklightTimer(activeBrightness);
 
     public static (int Brightness, int TimeoutSeconds)? GetKeyboardBacklightState() =>
         GetKeyboardBacklightTimeout() ?? GetWmiKeyboardBacklight();

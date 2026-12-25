@@ -260,7 +260,7 @@ public class V121FixesTests
     [InlineData(50)]
     [InlineData(75)]
     [InlineData(100)]
-    public void WmiKeyboard_Record_EncodesBrightnessInBothRecordHalves(int brightness)
+    public void WmiKeyboard_Record_EncodesBrightnessWithOfficialFooter(int brightness)
     {
         var record = WmiKeyboard.Record(
             KeyboardEffect.Breathing,
@@ -271,8 +271,10 @@ public class V121FixesTests
 
         Assert.Equal(16, record.Length);
         Assert.Equal((byte)brightness, record[2]);
-        Assert.Equal((byte)brightness, record[10]);
-        Assert.Equal((byte)1, record[9]);
+        Assert.Equal((byte)0x03, record[8]);
+        Assert.Equal((byte)0x01, record[9]);
+        for (int i = 10; i < 16; i++)
+            Assert.Equal((byte)0x00, record[i]);
     }
 
     [Fact]

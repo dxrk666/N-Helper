@@ -2170,6 +2170,7 @@ public class EngineCoordinatorsTests
         public void HandlePowerSourceChanged(bool acOnline) => PowerSourceChanges.Add(acOnline);
         public void HandleDynamicPowerLimitChanged(string source) => DynamicPowerLimitSources.Add(source);
         public void HandleBatteryCalibrationEvent(byte behavior) => BatteryCalibrationBehaviors.Add(behavior);
+        public void HandleBacklightHardwareEvent(string source) { }
     }
 
     private sealed class DummyWmiTransport : IAcerWmiTransport

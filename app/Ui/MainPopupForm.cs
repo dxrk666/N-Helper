@@ -652,7 +652,7 @@ public sealed class MainPopupForm : NForm
             };
             _secKbdAudio.Controls.Add(_lblRgbZones);
 
-            _btnRgbZones = new NTileButton[AcerKeyboard.ZoneCount];
+            _btnRgbZones = new NTileButton[AcerKeyboard.DefaultZoneCount];
             for (int i = 0; i < _btnRgbZones.Length; i++)
             {
                 int zoneIndex = i;
@@ -1082,7 +1082,7 @@ public sealed class MainPopupForm : NForm
         bool showRgbZonesRow = showRgbPerZoneToggle &&
             _engine.RgbPerZoneMode &&
             (_engine.CurrentRgbEffect == KeyboardEffect.Static || !_engine.RgbEffectsWritable);
-        int rgbZoneCount = _engine.IsRgbKeyboard ? Math.Clamp(_engine.RgbZoneCount, 1, AcerKeyboard.ZoneCount) : 0;
+        int rgbZoneCount = _engine.IsRgbKeyboard ? Math.Clamp(_engine.RgbZoneCount, 1, AcerKeyboard.DefaultZoneCount) : 0;
         bool showAutoOff = _engine.IsKeyboardAutoOffAvailable;
 
         UpdateAcerBannerText(showAcerBanner);

@@ -11,6 +11,7 @@ using NHelper.Helpers;
 using NHelper.Localization;
 using NHelper.Managers;
 using NHelper.Managers.Acer;
+using NHelper.Managers.Lighting;
 using NHelper.Ui;
 
 namespace NHelper.Engine;
@@ -37,7 +38,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public const string RgbColorKey = "KeyboardRgbColor";
     public const string RgbBrightnessKey = "KeyboardRgbBrightness";
     public const string RgbPerZoneKey = "KeyboardRgbPerZone";
-    public static string RgbZoneKey(int zone) => $"KeyboardRgbZone{Math.Clamp(zone, 1, AcerKeyboard.ZoneCount)}";
+    public static string RgbZoneKey(int zone) => $"KeyboardRgbZone{Math.Clamp(zone, 1, AcerKeyboard.DefaultZoneCount)}";
     public const string CoolBoostKey = "CoolBoostEnabled";
     public const string AntiThrottleEnabledKey = "AntiThrottleEnabled";
     public const string AntiThrottleTempKey = "AntiThrottleTempC";
@@ -49,6 +50,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal const int AntiThrottleModeSwitchGraceMs = 8000;
     internal const int MaxAutoFanReassertRetries = 5;
     internal const int DefaultDynamicPowerLimitCoalesceMs = 80;
+    internal const int DefaultBacklightSyncCoalesceMs = 120;
 
     public const int HotkeyIdDashboard = 1;
     public const int HotkeyIdOverlay = 2;
@@ -83,13 +85,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private bool _hasSavedPowerProfile;
     private bool _hasSavedCoolBoost;
     private bool _hasSavedBatteryLimit80;
+    private bool _hasSavedKeyboardAutoOff;
     private int _resumeResetPending;
     private int _dynamicPowerLimitRunning;
     private volatile string? _pendingDynamicPowerLimitSource;
+    private int _backlightSyncRunning;
+    private volatile string? _pendingBacklightSyncSource;
     private int _powerSourceTransitionDepth;
     private (AppFanMode EffectiveMode, bool AntiThrottleActive, bool FansLocked)? _lastLoggedFanState;
     private bool _fanWriteFailureLogged;
     private CancellationTokenSource? _lightingReapplyCts;
+    private long _lightingReapplyGeneration;
     private CancellationTokenSource? _smuReapplyCts;
     private Task _pendingSmuApplyTask = Task.CompletedTask;
     private long _smuApplyGeneration;
@@ -185,7 +191,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public IReadOnlyList<int> KeyboardBrightnessSteps { get; private set; } = new[] { 0, 25, 50, 75, 100 };
     public bool IsRgbKeyboard { get; private set; }
     public bool RgbEffectsWritable { get; private set; }
-    public int RgbZoneCount { get; private set; } = AcerKeyboard.ZoneCount;
+    public int RgbZoneCount { get; private set; } = AcerKeyboard.DefaultZoneCount;
     public bool RgbPerZoneMode { get; private set; }
     public KeyboardEffect CurrentRgbEffect { get; private set; } = KeyboardEffect.Static;
     public Color CurrentRgbColor { get; private set; } = NTheme.NitroOrangeAccent;
@@ -263,6 +269,16 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<DynamicPowerLimitsRefreshResult>? RefreshDynamicPowerLimitsOverrideForTest { get; set; }
     internal Func<PowerProfile, Task<bool>>? EnsureGpuClocksOverrideForTest { get; set; }
     internal int DynamicPowerLimitCoalesceMsForTest { get; set; } = DefaultDynamicPowerLimitCoalesceMs;
+    internal int BacklightSyncCoalesceMsForTest { get; set; } = DefaultBacklightSyncCoalesceMs;
+    internal int PostModeLightingDelayMsForTest { get; set; } = 2000;
+    internal Action<bool>? ReapplySavedPresetOverrideForTest { get; set; }
+    internal Action<PowerProfile>? FlashForModeOverrideForTest { get; set; }
+    internal Func<(int Brightness, int TimeoutSeconds)?>? GetKeyboardBacklightStateOverrideForTest { get; set; }
+    internal Func<bool?>? GetKeyboardAutoOffOverrideForTest { get; set; }
+    internal Action<bool>? RestoreLightingOnResumeOverrideForTest { get; set; }
+    internal Task? PendingPostModeLightingTaskForTest { get; private set; }
+    internal PowerProfile? LastBlinkedModeForTest => _lastBlinkedMode;
+    internal void SchedulePostModeLightingForTest(PowerProfile profile) => SchedulePostModeLighting(profile);
     internal bool HasSavedPowerProfileForTest
     {
         get => _hasSavedPowerProfile;
@@ -487,7 +503,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         KeyboardBrightnessSteps = state.KeyboardBrightnessSteps;
         IsRgbKeyboard = state.IsRgbKeyboard;
         RgbEffectsWritable = state.RgbEffectsWritable;
-        RgbZoneCount = state.IsRgbKeyboard ? Math.Clamp(state.RgbZoneCount, 1, AcerKeyboard.ZoneCount) : 1;
+        RgbZoneCount = state.IsRgbKeyboard ? Math.Clamp(state.RgbZoneCount, 1, AcerKeyboard.DefaultZoneCount) : 1;
         RgbPerZoneMode = state.RgbPerZoneMode;
         CurrentRgbEffect = state.CurrentRgbEffect;
         CurrentRgbColor = state.CurrentRgbColor;
@@ -545,14 +561,21 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         BatteryLimit80Enabled = rawBat80 == 1;
         KeepAwakeEnabled = SettingsManager.Get(KeepAwakeKey, 0) == 1;
         KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(SettingsManager.Get(KeyboardBrightnessKey, 50));
-        KeyboardAutoOff = SettingsManager.Get(KeyboardAutoOffKey, 1) == 1;
+        int rawAutoOff = SettingsManager.Get(KeyboardAutoOffKey, -1);
+        _hasSavedKeyboardAutoOff = rawAutoOff is 0 or 1;
+        KeyboardAutoOff = rawAutoOff != 0;
         KeyboardAutoOffRefused = SettingsManager.Get(KeyboardTimeoutRefusedKey, 0) == 1;
+        var savedLastBlinked = SettingsManager.Get("LastBlinkedMode", "");
+        _lastBlinkedMode = Enum.TryParse<PowerProfile>(savedLastBlinked, ignoreCase: true, out var parsedBlinked) &&
+            Enum.IsDefined(typeof(PowerProfile), parsedBlinked)
+            ? parsedBlinked
+            : null;
         CurrentRgbEffect = AcerKeyboard.ParseEffect(SettingsManager.Get(RgbEffectKey, "Static"));
         var rgbHex = KeyboardColor.FromHex(SettingsManager.Get(RgbColorKey, "#FF6B00"));
         CurrentRgbColor = Color.FromArgb(rgbHex.R, rgbHex.G, rgbHex.B);
         RgbPerZoneMode = SettingsManager.Get(RgbPerZoneKey, 0) == 1;
         var defaultZoneHex = rgbHex.ToHex();
-        var loadedZones = new Color[AcerKeyboard.ZoneCount];
+        var loadedZones = new Color[AcerKeyboard.DefaultZoneCount];
         for (int i = 0; i < loadedZones.Length; i++)
         {
             var raw = SettingsManager.Get(RgbZoneKey(i + 1), defaultZoneHex);
@@ -1016,6 +1039,15 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             {
                 _powerGate.Release();
             }
+        }
+
+        if (startupApplied && !canceled && !IsDisposed && !_stopToken.IsCancellationRequested &&
+            !SkipHostSideEffectsForTest && IsRgbKeyboard && !LightingSync.IsRunning)
+        {
+            var syncVal = SettingsManager.Get("KbSyncEnabled", -1);
+            var syncOn = syncVal >= 0 ? syncVal == 1 : SettingsManager.Get("KbScreenSync", 0) == 1;
+            if (!syncOn)
+                LightingPresetRestorer.RestoreSavedPreset(forceNudge: false, respectDynamicLighting: true);
         }
     }
 
@@ -1833,9 +1865,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public void SetKeyboardBrightness(int pct)
     {
+        CancelPendingPostModeLighting();
         int snapped = AcerWmiManager.NearestKeyboardBrightness(pct);
         KeyboardBrightness = snapped;
-        SettingsManager.Save(KeyboardBrightnessKey, snapped);
+        SaveSetting(KeyboardBrightnessKey, snapped);
         if (!_previewMode)
             AcerWmiManager.SetKeyboardBrightness(snapped, verify: false);
         StateChanged?.Invoke();
@@ -1850,18 +1883,35 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         if (_previewMode && SetKeyboardAutoOffOverrideForTest == null)
         {
             KeyboardAutoOff = enable;
+            _hasSavedKeyboardAutoOff = true;
             SaveSetting(KeyboardAutoOffKey, enable ? 1 : 0);
             StateChanged?.Invoke();
             return true;
         }
 
-        var status = SetKeyboardAutoOffOverrideForTest != null
-            ? SetKeyboardAutoOffOverrideForTest(enable, KeyboardBrightness)
-            : AcerWmiManager.SetKeyboardAutoOffDetailed(enable, KeyboardBrightness);
+        int? liveBrightness = null;
+        KeyboardAutoOffWriteStatus status;
+        if (SetKeyboardAutoOffOverrideForTest != null)
+        {
+            status = SetKeyboardAutoOffOverrideForTest(enable, null);
+            if (status == KeyboardAutoOffWriteStatus.Applied && GetKeyboardBacklightStateOverrideForTest != null)
+            {
+                var live = GetKeyboardBacklightStateOverrideForTest();
+                if (live.HasValue)
+                    liveBrightness = live.Value.Brightness;
+            }
+        }
+        else
+        {
+            status = AcerWmiManager.SetKeyboardAutoOffDetailed(enable, brightness: null, out liveBrightness);
+        }
 
         if (status == KeyboardAutoOffWriteStatus.Applied)
         {
             KeyboardAutoOff = enable;
+            _hasSavedKeyboardAutoOff = true;
+            if (liveBrightness.HasValue)
+                KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(liveBrightness.Value);
             SaveSetting(KeyboardAutoOffKey, enable ? 1 : 0);
             StateChanged?.Invoke();
             return true;
@@ -1885,6 +1935,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public bool SetRgbKeyboard(KeyboardEffect effect, Color color, int brightness, bool preservePerZone = false)
     {
+        CancelPendingPostModeLighting();
         int clamped = Math.Clamp(brightness, 0, 100);
         CurrentRgbEffect = effect;
         CurrentRgbColor = color;
@@ -1920,6 +1971,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public bool SetRgbPerZoneMode(bool perZone)
     {
+        CancelPendingPostModeLighting();
         RgbPerZoneMode = perZone;
         SaveSetting(RgbPerZoneKey, perZone ? 1 : 0);
 
@@ -1951,10 +2003,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public bool SetRgbZoneColor(int zoneIndex, Color color, int? brightness = null)
     {
-        if (zoneIndex < 0 || zoneIndex >= AcerKeyboard.ZoneCount)
+        if (zoneIndex < 0 || zoneIndex >= AcerKeyboard.DefaultZoneCount)
             return false;
 
-        if (CurrentRgbZoneColors.Length != AcerKeyboard.ZoneCount)
+        CancelPendingPostModeLighting();
+
+        if (CurrentRgbZoneColors.Length != AcerKeyboard.DefaultZoneCount)
             CurrentRgbZoneColors = NormalizeZoneColors(CurrentRgbZoneColors, CurrentRgbColor);
 
         CurrentRgbZoneColors[zoneIndex] = color;
@@ -2009,14 +2063,14 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     private static Color[] CreateUniformZoneColors(Color color)
     {
-        var zones = new Color[AcerKeyboard.ZoneCount];
+        var zones = new Color[AcerKeyboard.DefaultZoneCount];
         Array.Fill(zones, color);
         return zones;
     }
 
     private static Color[] NormalizeZoneColors(Color[]? source, Color fallback)
     {
-        var zones = new Color[AcerKeyboard.ZoneCount];
+        var zones = new Color[AcerKeyboard.DefaultZoneCount];
         for (int i = 0; i < zones.Length; i++)
             zones[i] = source is not null && i < source.Length ? source[i] : fallback;
         return zones;
@@ -2024,7 +2078,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     private static KeyboardColor[] ToKeyboardColors(IReadOnlyList<Color> colors)
     {
-        var result = new KeyboardColor[AcerKeyboard.ZoneCount];
+        var result = new KeyboardColor[AcerKeyboard.DefaultZoneCount];
         for (int i = 0; i < result.Length; i++)
         {
             var c = i < colors.Count ? colors[i] : (colors.Count > 0 ? colors[^1] : NTheme.NitroOrangeAccent);
@@ -2981,6 +3035,116 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         _ = Task.Run(() => HandleBatteryCalibrationEventAsync(behavior), token);
     }
 
+    void IInputEventsHost.HandleBacklightHardwareEvent(string source) => HandleBacklightHardwareEvent(source);
+
+    internal void HandleBacklightHardwareEvent(string source)
+    {
+        if (IsDisposed || _cts.IsCancellationRequested)
+            return;
+
+        _pendingBacklightSyncSource = source;
+        if (Interlocked.Exchange(ref _backlightSyncRunning, 1) != 0)
+            return;
+
+        var token = _stopToken;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!IsDisposed && !token.IsCancellationRequested)
+                {
+                    if (_pendingBacklightSyncSource is null)
+                        break;
+
+                    int coalesceMs = BacklightSyncCoalesceMsForTest;
+                    if (coalesceMs > 0)
+                        await Task.Delay(coalesceMs, token).ConfigureAwait(false);
+
+                    var nextSource = Interlocked.Exchange(ref _pendingBacklightSyncSource, null);
+                    if (nextSource is null)
+                        break;
+
+                    RefreshBacklightStateReadOnly(nextSource);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                Interlocked.Exchange(ref _backlightSyncRunning, 0);
+                var trailing = Interlocked.Exchange(ref _pendingBacklightSyncSource, null);
+                if (trailing != null && !IsDisposed && !token.IsCancellationRequested)
+                    HandleBacklightHardwareEvent(trailing);
+            }
+        });
+    }
+
+    internal void RefreshBacklightStateReadOnly(string source)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        try
+        {
+            bool changed = false;
+            var state = GetKeyboardBacklightStateOverrideForTest != null
+                ? GetKeyboardBacklightStateOverrideForTest()
+                : !SkipHostSideEffectsForTest
+                    ? AcerWmiManager.GetKeyboardBacklightState()
+                    : null;
+
+            if (state.HasValue)
+            {
+                bool skipBrightnessBecauseBlind =
+                    GetKeyboardBacklightStateOverrideForTest == null &&
+                    AcerWmiManager.BacklightLevelReadbackBlind &&
+                    AcerWmiManager.GetKeyboardBacklightPath() == AcerWmiManager.KeyboardBacklightPath.Wmi;
+
+                if (!skipBrightnessBecauseBlind)
+                {
+                    var liveBrightness = AcerWmiManager.NearestKeyboardBrightness(state.Value.Brightness);
+                    if (KeyboardBrightness != liveBrightness)
+                    {
+                        KeyboardBrightness = liveBrightness;
+                        changed = true;
+                    }
+                }
+
+                var liveAutoOff = state.Value.TimeoutSeconds > 0;
+                if (KeyboardAutoOff != liveAutoOff || !KeyboardAutoOffSupported)
+                {
+                    KeyboardAutoOff = liveAutoOff;
+                    KeyboardAutoOffSupported = true;
+                    changed = true;
+                }
+            }
+            else
+            {
+                var autoOff = GetKeyboardAutoOffOverrideForTest != null
+                    ? GetKeyboardAutoOffOverrideForTest()
+                    : !SkipHostSideEffectsForTest
+                        ? AcerWmiManager.GetKeyboardAutoOff()
+                        : null;
+
+                if (autoOff.HasValue && (KeyboardAutoOff != autoOff.Value || !KeyboardAutoOffSupported))
+                {
+                    KeyboardAutoOff = autoOff.Value;
+                    KeyboardAutoOffSupported = true;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                Logger.Info($"Keyboard: synced live hardware state after {source} (brightness={KeyboardBrightness}%, autoOff={KeyboardAutoOff}).");
+                SafeInvokeStateChanged();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Keyboard: read-only backlight sync failed (source={source}).", ex);
+        }
+    }
+
     internal async Task HandleBatteryCalibrationEventAsync(byte behavior)
     {
         if (IsDisposed || _stopToken.IsCancellationRequested || behavior > 1)
@@ -3012,6 +3176,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         Logger.Info("Engine: system resumed from sleep; reinitializing hardware connections and state.");
         AcerWmiManager.InvalidateConnections();
         AcerCapabilitiesProvider.Invalidate();
+        WmiKeyboard.InvalidateCache();
+        AcerKeyboard.InvalidateCache();
         Volatile.Write(ref _resumeResetPending, 1);
         if (_powerGate.Wait(0))
         {
@@ -3032,6 +3198,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     {
         try
         {
+            WmiKeyboard.InvalidateCache();
+            AcerKeyboard.InvalidateCache();
+
             if (resumeDelayMs > 0)
                 await Task.Delay(resumeDelayMs, token).ConfigureAwait(false);
             bool online = SkipHostSideEffectsForTest
@@ -3125,6 +3294,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     _powerGate.Release();
                 }
             }
+
+            if (resumeApplied && !canceled && !IsDisposed && !token.IsCancellationRequested)
+                RestoreLightingOnResume();
 
             StateChanged?.Invoke();
         }
@@ -3338,57 +3510,168 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public void RegisterHotkeys() => _inputEvents.RegisterHotkeys();
 
+    private void RestoreLightingOnResume()
+    {
+        try
+        {
+            if (SkipHostSideEffectsForTest &&
+                SetKeyboardAutoOffOverrideForTest == null &&
+                RestoreLightingOnResumeOverrideForTest == null)
+            {
+                return;
+            }
+
+            if (_hasSavedKeyboardAutoOff && IsKeyboardAutoOffAvailable)
+            {
+                int? liveBrightness = null;
+                KeyboardAutoOffWriteStatus status;
+                if (SetKeyboardAutoOffOverrideForTest != null)
+                {
+                    status = SetKeyboardAutoOffOverrideForTest(KeyboardAutoOff, null);
+                }
+                else if (!SkipHostSideEffectsForTest)
+                {
+                    status = AcerWmiManager.SetKeyboardAutoOffDetailed(KeyboardAutoOff, brightness: null, out liveBrightness);
+                }
+                else
+                {
+                    status = KeyboardAutoOffWriteStatus.TransportUnavailable;
+                }
+
+                if (status == KeyboardAutoOffWriteStatus.Applied && liveBrightness.HasValue)
+                {
+                    KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(liveBrightness.Value);
+                }
+                else if (status == KeyboardAutoOffWriteStatus.FirmwareRefused)
+                {
+                    KeyboardAutoOffRefused = true;
+                    SaveSetting(KeyboardTimeoutRefusedKey, 1);
+                }
+            }
+
+            if (LightingSync.IsRunning)
+                return;
+
+            var syncVal = SettingsManager.Get("KbSyncEnabled", -1);
+            var syncOn = syncVal >= 0 ? syncVal == 1 : SettingsManager.Get("KbScreenSync", 0) == 1;
+            if (syncOn)
+                return;
+
+            if (IsRgbKeyboard && WindowsDynamicLighting.IsEnabled())
+            {
+                Logger.Info("Engine: Windows 11 Dynamic Lighting is active; skipping RGB restore on resume.");
+                return;
+            }
+
+            if (RestoreLightingOnResumeOverrideForTest != null)
+            {
+                RestoreLightingOnResumeOverrideForTest(true);
+                return;
+            }
+
+            if (SkipHostSideEffectsForTest)
+                return;
+
+            LightingPresetRestorer.RestoreSavedPreset(forceNudge: true, respectDynamicLighting: true);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: resume lighting restore failed.", ex);
+        }
+    }
+
+    private void CancelPendingPostModeLighting()
+    {
+        CancellationTokenSource? previousCts;
+        lock (_lightingReapplyGate)
+        {
+            Interlocked.Increment(ref _lightingReapplyGeneration);
+            previousCts = _lightingReapplyCts;
+            _lightingReapplyCts = null;
+        }
+
+        if (previousCts != null)
+        {
+            try { previousCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch { }
+        }
+    }
+
     private void SchedulePostModeLighting(PowerProfile profile)
     {
-        CancellationToken token;
         CancellationTokenSource? previousCts;
         bool shouldFlash;
+        long gen;
 
         lock (_lightingReapplyGate)
         {
             if (IsDisposed || _cts.IsCancellationRequested) return;
 
+            gen = Interlocked.Increment(ref _lightingReapplyGeneration);
             previousCts = _lightingReapplyCts;
-            _lightingReapplyCts = CancellationTokenSource.CreateLinkedTokenSource(_stopToken);
-            token = _lightingReapplyCts.Token;
+            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(_stopToken);
+            _lightingReapplyCts = nextCts;
+            var token = nextCts.Token;
 
             shouldFlash = _lastBlinkedMode != profile && SettingsManager.Get("KbBlinkOnMode", true);
             if (shouldFlash)
             {
                 _lastBlinkedMode = profile;
-                SettingsManager.Save("LastBlinkedMode", profile.ToString());
+                SaveSetting("LastBlinkedMode", profile.ToString());
             }
+
+            var delayMs = Math.Max(0, PostModeLightingDelayMsForTest);
+            PendingPostModeLightingTaskForTest = Task.Run(async () =>
+            {
+                try
+                {
+                    if (delayMs > 0)
+                        await Task.Delay(delayMs, token).ConfigureAwait(false);
+                    if (token.IsCancellationRequested || IsDisposed || Interlocked.Read(ref _lightingReapplyGeneration) != gen)
+                        return;
+
+                    Logger.Info($"Engine: reapplying saved keyboard lighting preset after mode switch to {profile}.");
+                    if (ReapplySavedPresetOverrideForTest != null)
+                        ReapplySavedPresetOverrideForTest(true);
+                    else
+                        LightingSync.ReapplySavedPreset(forceNudge: true);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
+                catch (Exception ex)
+                {
+                    Logger.Warn("Engine: post-mode lighting reapply failed.", ex);
+                }
+                finally
+                {
+                    lock (_lightingReapplyGate)
+                    {
+                        if (ReferenceEquals(_lightingReapplyCts, nextCts))
+                            _lightingReapplyCts = null;
+                    }
+                    nextCts.Dispose();
+                }
+            });
         }
 
         if (previousCts != null)
         {
-            try { previousCts.Cancel(); } catch { }
-            previousCts.Dispose();
+            try { previousCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch { }
         }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(2000, token).ConfigureAwait(false);
-                if (token.IsCancellationRequested) return;
-                Logger.Info($"Engine: reapplying saved keyboard lighting preset after mode switch to {profile}.");
-                LightingSync.ReapplySavedPreset(forceNudge: true);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
-            catch (Exception ex)
-            {
-                Logger.Warn("Engine: post-mode lighting reapply failed.", ex);
-            }
-        }, token);
 
         if (shouldFlash)
         {
+            var stopToken = _stopToken;
             _ = Task.Run(() =>
             {
-                if (token.IsCancellationRequested) return;
-                AcerWmiManager.FlashForMode(profile);
-            }, token);
+                if (stopToken.IsCancellationRequested || IsDisposed) return;
+                if (FlashForModeOverrideForTest != null)
+                    FlashForModeOverrideForTest(profile);
+                else
+                    AcerWmiManager.FlashForMode(profile);
+            }, stopToken);
         }
     }
 
@@ -3447,19 +3730,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         // 1. Stop poll timer
         _telemetryPoller.Dispose();
 
-        // 2. Cancel & dispose lighting/SMU reapply CTS and cancel main _cts BEFORE restoring Auto fans
-        CancellationTokenSource? lightingCts;
-        lock (_lightingReapplyGate)
-        {
-            lightingCts = _lightingReapplyCts;
-            _lightingReapplyCts = null;
-        }
-        if (lightingCts != null)
-        {
-            try { lightingCts.Cancel(); } catch { }
-            lightingCts.Dispose();
-        }
-
+        // 2. Cancel lighting/SMU reapply CTS and cancel main _cts BEFORE restoring Auto fans
+        CancelPendingPostModeLighting();
         CancelPendingDeferredAmdSmu();
 
         try { _cts.Cancel(); } catch { }

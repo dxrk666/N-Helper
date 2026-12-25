@@ -38,7 +38,7 @@ internal sealed record PreviewHardwareState
     public required IReadOnlyList<int> KeyboardBrightnessSteps { get; init; }
     public required bool IsRgbKeyboard { get; init; }
     public bool RgbEffectsWritable { get; init; }
-    public int RgbZoneCount { get; init; } = AcerKeyboard.ZoneCount;
+    public int RgbZoneCount { get; init; } = AcerKeyboard.DefaultZoneCount;
     public bool RgbPerZoneMode { get; init; }
     public KeyboardEffect CurrentRgbEffect { get; init; } = KeyboardEffect.Static;
     public Color CurrentRgbColor { get; init; } = NTheme.NitroOrangeAccent;

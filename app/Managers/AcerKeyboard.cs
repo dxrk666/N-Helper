@@ -1,12 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 using NHelper.Diagnostics;
 
 namespace NHelper.Managers;
 
-/// <summary>Effects the keyboard controller understands, in its own encoding.</summary>
+/// <summary>Effects the keyboard controller understands, in its own LightingHID (0xFF5A) wire encoding.</summary>
 public enum KeyboardEffect : byte
 {
     Direct = 1,
@@ -22,17 +23,14 @@ public enum KeyboardEffect : byte
     OperatingMode = 6,
 
     Wave = 7,
-
-    /// <summary>Shown as "Ripple" in NitroSense.</summary>
     Shifting = 8,
-
     Zoom = 9,
-
-    /// <summary>Shown as "Snake" in NitroSense.</summary>
     Meteor = 10,
-
-    /// <summary>Shown as "Disco" in NitroSense.</summary>
-    Twinkling = 11
+    Twinkling = 11,
+    Combo = 12,
+    Ripple = 13,
+    Snake = 14,
+    Disco = 15
 }
 
 /// <summary>A colour as the keyboard takes it.</summary>
@@ -55,212 +53,610 @@ public readonly record struct KeyboardColor(byte R, byte G, byte B)
 }
 
 /// <summary>
-/// The keyboard's lighting controller: an ENEK HID interface with its own 11-byte feature
-/// report. This is not the Acer WMI lighting methods, which store values the firmware never
-/// applies, and not the embedded controller's <c>0xA0</c> interface that carries the power mode.
+/// The keyboard's LightingHID / ENEK lighting controller on HID UsagePage <c>0xFF5A</c>.
 ///
-/// Protocol taken from OpenRGB's AcerNitroHidKeyboardController, then verified on an AN16S-61:
-/// four zones, a static colour per zone, or one effect across all of them.
+/// Discovers any HID device exposing UsagePage <c>0xFF5A</c> regardless of VID/PID or Usage,
+/// verifies device IDs via Report <c>0xA1</c> (<c>0x21</c> = Keyboard, <c>0x83</c> = Lid),
+/// queries zone count via Report <c>0xA2</c> / <c>0xA3</c> (Usage <c>0x35</c>), and sizes
+/// feature report buffers dynamically from <c>FeatureReportByteLength</c> (at least 11 bytes).
 /// </summary>
 internal static class AcerKeyboard
 {
-    public const ushort VendorId = 0x0CF2;
-    public const ushort ProductId = 0x5130;
     public const ushort UsagePage = 0xFF5A;
-    public const ushort Usage = 0x0001;
 
-    private const byte ReportId = 0xA4;
+    private const byte ReportIdDeviceList = 0xA1;
+    private const byte ReportIdSelectDevice = 0xA2;
+    private const byte ReportIdDeviceInfo = 0xA3;
+    private const byte ReportIdSetMode = 0xA4;
     private const byte KeyboardDevice = 0x21;
 
-    /// <summary>
-    /// The cover logo on the lid. Captured from OpenRGB (which Acer ships and drives), not guessed:
-    /// the id is 0x83 on this controller, and it only supports Static, Breathing and Neon.
-    /// </summary>
+    /// <summary>The cover logo on the lid (<c>0x83</c>, verified from Report <c>0xA1</c>).</summary>
     public const byte LidDevice = 0x83;
-    private const byte AllZones = 0x0F;
-    private const int PacketLength = 11;
 
-    public const int ZoneCount = 4;
+    private const ushort UsageZoneCount = 0x35;
+    internal const int MinimumPacketLength = 11;
+    internal const int StaticZoneDelayMs = 20;
+    private const int QuerySettleDelayMs = 20;
+    private const int HidRetryAttempts = 5;
+
+    public const int DefaultZoneCount = 4;
+    public const int MaxZoneCount = 16;
     public const int MinSpeed = 1;
     public const int MaxSpeed = 9;
 
-    /// <summary>True when this machine exposes the keyboard's lighting interface.</summary>
-    public static bool IsAvailable()
+    internal sealed record CachedDeviceInfo(
+        string Path,
+        ushort VendorId,
+        ushort ProductId,
+        int ReportLength,
+        int ZoneCount,
+        bool HasLidDevice);
+
+    private static readonly object CacheGate = new();
+    private static bool _probed;
+    private static CachedDeviceInfo? _cachedDevice;
+
+    internal static Action<int>? SleepOverride { get; set; }
+    internal static Func<byte[], bool>? SendFeatureOverrideForTest { get; set; }
+    internal static CachedDeviceInfo? CachedDeviceOverrideForTest { get; set; }
+
+    /// <summary>Invalidates cached HID discovery metadata (call on resume or write errors).</summary>
+    public static void InvalidateCache()
     {
-        using var device = HidDevice.Open(VendorId, ProductId, UsagePage, Usage);
-        return device != null;
-    }
-
-    /// <summary>
-    /// Sets one colour per zone in Static mode. <paramref name="colors"/> is padded or trimmed to
-    /// four zones, so a caller cannot send a mask the firmware does not expect.
-    /// </summary>
-    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, int brightness)
-    {
-        var levels = new int[ZoneCount];
-        for (var i = 0; i < levels.Length; i++) levels[i] = brightness;
-        return SetZoneColors(colors, levels);
-    }
-
-    /// <summary>
-    /// Sets one colour and one brightness per zone. The spectrum effect uses this to keep a single
-    /// colour but give each zone its own level.
-    /// </summary>
-    public static bool SetZoneColors(IReadOnlyList<KeyboardColor> colors, IReadOnlyList<int> brightness)
-    {
-        using var device = HidDevice.Open(VendorId, ProductId, UsagePage, Usage);
-        if (device == null) return false;
-
-        var sent = false;
-
-        for (var zone = 0; zone < ZoneCount; zone++)
+        lock (CacheGate)
         {
-            var color = zone < colors.Count ? colors[zone] : KeyboardColor.White;
-            var level = (byte)Math.Clamp(zone < brightness.Count ? brightness[zone] : 0, 0, 100);
-            var packet = new byte[PacketLength];
-            packet[0] = ReportId;
-            packet[1] = KeyboardDevice;
-            packet[2] = (byte)KeyboardEffect.Static;
-            packet[3] = level;
-            packet[4] = 0; // speed: unused by Static
-            packet[5] = 1; // direction: right
-            packet[6] = color.R;
-            packet[7] = color.G;
-            packet[8] = color.B;
-            packet[9] = (byte)(1 << zone);
-            packet[10] = 0;
+            _probed = false;
+            _cachedDevice = null;
+        }
+    }
 
-            sent |= device.SetFeature(packet);
+    internal static bool IsCachePopulatedForTest
+    {
+        get
+        {
+            lock (CacheGate)
+                return _probed;
+        }
+    }
+
+    /// <summary>True when this machine exposes a LightingHID (<c>0xFF5A</c>) keyboard interface.</summary>
+    public static bool IsAvailable() => GetCachedOrProbe() != null;
+
+    /// <summary>The number of zones reported by the active LightingHID controller (defaults to 4).</summary>
+    public static int ZoneCount => GetCachedOrProbe()?.ZoneCount ?? DefaultZoneCount;
+
+    /// <summary>True when Report <c>0xA1</c> confirmed the lid logo device (<c>0x83</c>).</summary>
+    public static bool HasLidDevice => GetCachedOrProbe()?.HasLidDevice ?? false;
+
+    private static CachedDeviceInfo? GetCachedOrProbe()
+    {
+        if (CachedDeviceOverrideForTest is { } testDevice)
+            return testDevice;
+
+        lock (CacheGate)
+        {
+            if (_probed)
+                return _cachedDevice;
         }
 
-        return sent;
+        var discovered = ProbeDevice();
+
+        lock (CacheGate)
+        {
+            if (!_probed)
+            {
+                _cachedDevice = discovered;
+                _probed = true;
+            }
+            return _cachedDevice;
+        }
     }
 
-    /// <summary>
-    /// Sets one effect across all four zones. <paramref name="device"/> is <see cref="KeyboardDevice"/>
-    /// for the keyboard or <see cref="LidDevice"/> for the cover logo; the logo understands only
-    /// Static, Breathing and Neon and silently ignores the others.
-    /// </summary>
-    public static bool SetEffect(
-        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color,
-        byte device = KeyboardDevice)
+    private static CachedDeviceInfo? ProbeDevice()
     {
-        using var deviceHandle = HidDevice.Open(VendorId, ProductId, UsagePage, Usage);
-        if (deviceHandle == null) return false;
+        try
+        {
+            foreach (var path in HidDevice.Paths())
+            {
+                using var device = HidDevice.OpenPath(path);
+                if (device == null) continue;
+                if (device.UsagePage != UsagePage) continue;
 
-        var packet = new byte[PacketLength];
-        packet[0] = ReportId;
-        packet[1] = device;
-        packet[2] = (byte)effect;
+                var reportLength = Math.Max((int)device.FeatureReportByteLength, MinimumPacketLength);
+                var reportA1 = new byte[reportLength];
+                reportA1[0] = ReportIdDeviceList;
+                if (!TryGetFeatureWithRetry(device, reportA1))
+                    continue;
+
+                var (hasKeyboard, hasLid) = ParseDeviceAttributeReport(reportA1);
+                if (!hasKeyboard)
+                    continue;
+
+                var zoneCount = QueryZoneCount(device, reportLength);
+                Logger.Info(
+                    $"Keyboard: LightingHID 0xFF5A discovered (VID=0x{device.VendorId:X4}, " +
+                    $"PID=0x{device.ProductId:X4}, reportLen={reportLength}, zones={zoneCount}, lid={hasLid}).");
+
+                return new CachedDeviceInfo(
+                    path, device.VendorId, device.ProductId, reportLength, zoneCount, hasLid);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Keyboard: could not probe LightingHID 0xFF5A interfaces.", ex);
+        }
+
+        return null;
+    }
+
+    private static int QueryZoneCount(HidDevice device, int reportLength)
+    {
+        try
+        {
+            var selectReport = new byte[reportLength];
+            selectReport[0] = ReportIdSelectDevice;
+            selectReport[1] = KeyboardDevice;
+            if (!TrySetFeatureWithRetry(device, selectReport))
+                return DefaultZoneCount;
+
+            Sleep(QuerySettleDelayMs);
+
+            var infoReport = new byte[reportLength];
+            infoReport[0] = ReportIdDeviceInfo;
+            if (!TryGetFeatureWithRetry(device, infoReport))
+                return DefaultZoneCount;
+
+            var parsed = device.ReadFeatureUsageValue(ReportIdDeviceInfo, UsageZoneCount, infoReport);
+            if (parsed is >= 1 and <= MaxZoneCount)
+                return (int)parsed.Value;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Keyboard: LightingHID 0xA2/0xA3 zone count query failed; falling back to 4 zones.", ex);
+        }
+
+        return DefaultZoneCount;
+    }
+
+    private static bool TryGetFeatureWithRetry(HidDevice device, byte[] report)
+    {
+        var reportId = report[0];
+        for (var attempt = 0; attempt < HidRetryAttempts; attempt++)
+        {
+            if (attempt > 0) Sleep(QuerySettleDelayMs);
+            Array.Clear(report);
+            report[0] = reportId;
+            if (device.GetFeature(report))
+                return true;
+        }
+
+        var err = Marshal.GetLastWin32Error();
+        Logger.Warn($"Keyboard: LightingHID GetFeature(0x{reportId:X2}) failed after {HidRetryAttempts} attempts (Win32 error {err}).");
+        return false;
+    }
+
+    private static bool TrySetFeatureWithRetry(HidDevice device, byte[] report)
+    {
+        for (var attempt = 0; attempt < HidRetryAttempts; attempt++)
+        {
+            if (attempt > 0) Sleep(QuerySettleDelayMs);
+            if (device.SetFeature(report))
+                return true;
+        }
+
+        var err = Marshal.GetLastWin32Error();
+        Logger.Warn($"Keyboard: LightingHID SetFeature(0x{report[0]:X2}) failed after {HidRetryAttempts} attempts (Win32 error {err}).");
+        return false;
+    }
+
+    internal static (bool HasKeyboard, bool HasLid) ParseDeviceAttributeReport(ReadOnlySpan<byte> report)
+    {
+        if (report.Length < 2)
+            return (false, false);
+
+        var count = Math.Min((int)report[1], report.Length - 2);
+        bool hasKeyboard = false;
+        bool hasLid = false;
+        for (var i = 0; i < count; i++)
+        {
+            var id = report[2 + i];
+            if (id == KeyboardDevice) hasKeyboard = true;
+            else if (id == LidDevice) hasLid = true;
+        }
+
+        return (hasKeyboard, hasLid);
+    }
+
+    private static ushort AllZonesMask(int zoneCount)
+    {
+        var clamped = Math.Clamp(zoneCount, 1, MaxZoneCount);
+        return (ushort)((1 << clamped) - 1);
+    }
+
+    private static bool TakesDirection(KeyboardEffect effect) =>
+        effect is KeyboardEffect.Wave or KeyboardEffect.Shifting or KeyboardEffect.Snake;
+
+    internal static byte[] BuildZoneColorPacket(
+        int zoneIndex,
+        KeyboardColor color,
+        int brightness,
+        int reportLength = MinimumPacketLength)
+    {
+        var length = Math.Max(reportLength, MinimumPacketLength);
+        var zoneMask = (ushort)(1 << Math.Clamp(zoneIndex, 0, MaxZoneCount - 1));
+        var packet = new byte[length];
+        packet[0] = ReportIdSetMode;
+        packet[1] = KeyboardDevice;
+        packet[2] = (byte)KeyboardEffect.Static;
         packet[3] = (byte)Math.Clamp(brightness, 0, 100);
-
-        // Static carries speed 0 in every packet the OEM software sends, on both devices. The
-        // firmware ignores the field there, and sending 0 matches what was captured.
-        packet[4] = effect == KeyboardEffect.Static
-            ? (byte)0
-            : (byte)Math.Clamp(speed, MinSpeed, MaxSpeed);
-
-        packet[5] = (byte)(leftwards ? 2 : 1);
+        packet[4] = 0; // speed: unused by Static
+        packet[5] = 0; // direction: 0 for static per-zone writes
         packet[6] = color.R;
         packet[7] = color.G;
         packet[8] = color.B;
-        packet[9] = AllZones;
-        packet[10] = 0;
+        packet[9] = (byte)(zoneMask & 0xFF);
+        packet[10] = (byte)((zoneMask >> 8) & 0xFF);
+        return packet;
+    }
 
-        return deviceHandle.SetFeature(packet);
+    internal static byte[] BuildEffectPacket(
+        KeyboardEffect effect,
+        int brightness,
+        int speed,
+        bool leftwards,
+        KeyboardColor color,
+        byte device = KeyboardDevice,
+        int zoneCount = DefaultZoneCount,
+        int reportLength = MinimumPacketLength)
+    {
+        var length = Math.Max(reportLength, MinimumPacketLength);
+        var zoneMask = AllZonesMask(zoneCount);
+        var packet = new byte[length];
+        packet[0] = ReportIdSetMode;
+        packet[1] = device;
+        packet[2] = (byte)effect;
+        packet[3] = (byte)Math.Clamp(brightness, 0, 100);
+        packet[4] = effect == KeyboardEffect.Static
+            ? (byte)0
+            : (byte)Math.Clamp(speed, MinSpeed, MaxSpeed);
+        packet[5] = TakesDirection(effect) ? (byte)(leftwards ? 2 : 1) : (byte)0;
+        packet[6] = color.R;
+        packet[7] = color.G;
+        packet[8] = color.B;
+        packet[9] = (byte)(zoneMask & 0xFF);
+        packet[10] = (byte)((zoneMask >> 8) & 0xFF);
+        return packet;
+    }
+
+    internal static byte[] BuildBlinkPacket(
+        KeyboardColor modeColor,
+        int zoneCount = DefaultZoneCount,
+        int reportLength = MinimumPacketLength)
+    {
+        var length = Math.Max(reportLength, MinimumPacketLength);
+        var zoneMask = AllZonesMask(zoneCount);
+        var packet = new byte[length];
+        packet[0] = ReportIdSetMode;
+        packet[1] = KeyboardDevice;
+        packet[2] = (byte)KeyboardEffect.OperatingMode;
+        packet[3] = 100; // 0x64 full brightness per AcerLightingService OPMODE protocol
+        packet[4] = 0;   // speed = 0
+        packet[5] = 0;   // direction = 0
+        packet[6] = modeColor.R;
+        packet[7] = modeColor.G;
+        packet[8] = modeColor.B;
+        packet[9] = (byte)(zoneMask & 0xFF);
+        packet[10] = (byte)((zoneMask >> 8) & 0xFF);
+        return packet;
     }
 
     /// <summary>
-    /// Maps a saved effect name onto the controller's mode byte. Older builds saved Acer's internal
-    /// names (Shifting, Meteor, Twinkling); they mean the same effects as Ripple, Snake and Disco.
+    /// Sets one colour per zone in Static mode.
     /// </summary>
-    public static KeyboardEffect ParseEffect(string? name) => name switch
+    public static bool SetZoneColors(
+        IReadOnlyList<KeyboardColor> colors,
+        int brightness,
+        int? interZoneDelayMs = null)
     {
-        "Breathing" => KeyboardEffect.Breathing,
-        "Neon" => KeyboardEffect.Neon,
-        "Wave" => KeyboardEffect.Wave,
-        "Ripple" or "Shifting" => KeyboardEffect.Shifting,
-        "Zoom" => KeyboardEffect.Zoom,
-        "Snake" or "Meteor" => KeyboardEffect.Meteor,
-        "Disco" or "Twinkling" => KeyboardEffect.Twinkling,
+        var zoneCount = ZoneCount;
+        var levels = new int[zoneCount];
+        for (var i = 0; i < levels.Length; i++) levels[i] = brightness;
+        return SetZoneColors(colors, levels, interZoneDelayMs);
+    }
+
+    /// <summary>
+    /// Sets one colour and one brightness per zone. Uses <c>direction = 0</c>, a 20 ms inter-zone
+    /// delay in static mode (overridable to 0 ms for high-FPS lighting sync), and aggregates success
+    /// with logical AND so partial failures return <see langword="false"/>.
+    /// </summary>
+    public static bool SetZoneColors(
+        IReadOnlyList<KeyboardColor> colors,
+        IReadOnlyList<int> brightness,
+        int? interZoneDelayMs = null)
+    {
+        if (colors is null || colors.Count == 0)
+            return false;
+
+        var info = GetCachedOrProbe();
+        if (info == null)
+            return false;
+
+        var zoneCount = Math.Clamp(info.ZoneCount, 0, MaxZoneCount);
+        if (zoneCount <= 0)
+            return false;
+
+        var delayMs = interZoneDelayMs ?? StaticZoneDelayMs;
+        var reportLength = Math.Max(info.ReportLength, MinimumPacketLength);
+
+        if (SendFeatureOverrideForTest is { } testSender)
+        {
+            var allOk = true;
+            for (var zone = 0; zone < zoneCount; zone++)
+            {
+                var color = zone < colors.Count ? colors[zone] : KeyboardColor.White;
+                var level = zone < brightness.Count ? brightness[zone] : 0;
+                var packet = BuildZoneColorPacket(zone, color, level, reportLength);
+                allOk &= testSender(packet);
+                if (delayMs > 0) Sleep(delayMs);
+            }
+            if (!allOk) InvalidateCache();
+            return allOk;
+        }
+
+        using var device = HidDevice.OpenPath(info.Path);
+        if (device == null)
+        {
+            Logger.Warn($"Keyboard: could not reopen LightingHID path (Win32 error {Marshal.GetLastWin32Error()}); invalidating cache.");
+            InvalidateCache();
+            return false;
+        }
+
+        var ok = true;
+        for (var zone = 0; zone < zoneCount; zone++)
+        {
+            var color = zone < colors.Count ? colors[zone] : KeyboardColor.White;
+            var level = zone < brightness.Count ? brightness[zone] : 0;
+            var packet = BuildZoneColorPacket(zone, color, level, reportLength);
+            var written = delayMs > 0 ? TrySetFeatureWithRetry(device, packet) : device.SetFeature(packet);
+            ok &= written;
+            if (delayMs > 0) Sleep(delayMs);
+        }
+
+        if (!ok)
+        {
+            Logger.Warn($"Keyboard: LightingHID SetZoneColors failed (Win32 error {Marshal.GetLastWin32Error()}); invalidating cache.");
+            InvalidateCache();
+        }
+
+        return ok;
+    }
+
+    /// <summary>
+    /// Sets one effect across all zones. <paramref name="device"/> is <see cref="KeyboardDevice"/>
+    /// for the keyboard or <see cref="LidDevice"/> for the cover logo.
+    /// </summary>
+    public static bool SetEffect(
+        KeyboardEffect effect,
+        int brightness,
+        int speed,
+        bool leftwards,
+        KeyboardColor color,
+        byte device = KeyboardDevice)
+    {
+        var info = GetCachedOrProbe();
+        if (info == null)
+            return false;
+        if (device == LidDevice && !info.HasLidDevice)
+            return false;
+
+        var packet = BuildEffectPacket(
+            effect, brightness, speed, leftwards, color, device,
+            info.ZoneCount, info.ReportLength);
+
+        return SendSingleFeature(packet, "SetEffect");
+    }
+
+    /// <summary>
+    /// Maps a saved effect name onto the controller's mode byte. Preserves legacy names
+    /// (<c>Shifting</c>, <c>Meteor</c>, <c>Twinkling</c>) alongside the real extended wire codes
+    /// (<c>Combo=12</c>, <c>Ripple=13</c>, <c>Snake=14</c>, <c>Disco=15</c>).
+    /// </summary>
+    public static KeyboardEffect ParseEffect(string? name) => (name?.Trim().ToLowerInvariant()) switch
+    {
+        "direct" => KeyboardEffect.Direct,
+        "static" => KeyboardEffect.Static,
+        "breathing" => KeyboardEffect.Breathing,
+        "neon" => KeyboardEffect.Neon,
+        "wave" => KeyboardEffect.Wave,
+        "shifting" => KeyboardEffect.Shifting,
+        "zoom" => KeyboardEffect.Zoom,
+        "meteor" => KeyboardEffect.Meteor,
+        "twinkling" => KeyboardEffect.Twinkling,
+        "combo" => KeyboardEffect.Combo,
+        "ripple" => KeyboardEffect.Ripple,
+        "snake" => KeyboardEffect.Snake,
+        "disco" => KeyboardEffect.Disco,
         _ => KeyboardEffect.Static
     };
 
     /// <summary>
-    /// The controller's own mode-change acknowledgement. It blinks the keyboard and, through the
-    /// firmware, the power/mode key and the cover logo with it.
-    ///
-    /// The colour bytes are palette keys, not a colour: FF FF FF flashes white, 00 AE C7 orange,
-    /// 2E 09 C7 red, C7 00 FF violet and 10 DC 00 green; anything else falls back to orange. Those
-    /// are the values the OEM software sends, captured from its own packets and its OPMODE profile.
+    /// The controller's own mode-change acknowledgement (<c>OPMODE</c>, mode <c>0x06</c>).
     /// </summary>
     public static bool Blink(KeyboardColor modeColor)
     {
-        using var deviceHandle = HidDevice.Open(VendorId, ProductId, UsagePage, Usage);
-        if (deviceHandle == null) return false;
+        var info = GetCachedOrProbe();
+        if (info == null)
+            return false;
 
-        var packet = new byte[PacketLength];
-        packet[0] = ReportId;
-        packet[1] = KeyboardDevice;
-        packet[2] = (byte)KeyboardEffect.OperatingMode;
-        packet[3] = 0;
-        packet[4] = 0;
-        packet[5] = 2;
-        packet[6] = modeColor.R;
-        packet[7] = modeColor.G;
-        packet[8] = modeColor.B;
-        packet[9] = AllZones;
-        packet[10] = 0;
-
-        return deviceHandle.SetFeature(packet);
+        var packet = BuildBlinkPacket(modeColor, info.ZoneCount, info.ReportLength);
+        return SendSingleFeature(packet, "Blink");
     }
 
-    /// <summary>A matched HID interface opened for feature reports.</summary>
+    private static bool SendSingleFeature(byte[] packet, string operation)
+    {
+        if (SendFeatureOverrideForTest is { } testSender)
+        {
+            var testOk = testSender(packet);
+            if (!testOk) InvalidateCache();
+            return testOk;
+        }
+
+        var info = GetCachedOrProbe();
+        if (info == null)
+            return false;
+
+        using var handle = HidDevice.OpenPath(info.Path);
+        if (handle == null)
+        {
+            Logger.Warn($"Keyboard: LightingHID {operation} could not reopen device (Win32 error {Marshal.GetLastWin32Error()}); invalidating cache.");
+            InvalidateCache();
+            return false;
+        }
+
+        var ok = TrySetFeatureWithRetry(handle, packet);
+        if (!ok)
+        {
+            Logger.Warn($"Keyboard: LightingHID {operation} failed (Win32 error {Marshal.GetLastWin32Error()}); invalidating cache.");
+            InvalidateCache();
+        }
+
+        return ok;
+    }
+
+    private static void Sleep(int ms) => (SleepOverride ?? Thread.Sleep)(ms);
+
+    /// <summary>A matched HID interface opened for feature reports and preparsed usage queries.</summary>
     private sealed class HidDevice : IDisposable
     {
+        private const int HidPFeature = 2;
+        private const int HidPStatusSuccess = 0x00110000;
+
         private readonly SafeFileHandle _handle;
+        private IntPtr _preparsedData;
 
-        private HidDevice(SafeFileHandle handle) => _handle = handle;
+        public ushort VendorId { get; }
+        public ushort ProductId { get; }
+        public ushort UsagePage { get; }
+        public ushort Usage { get; }
+        public ushort FeatureReportByteLength { get; }
+        public ushort NumberFeatureValueCaps { get; }
 
-        public static HidDevice? Open(ushort vendorId, ushort productId, ushort usagePage, ushort usage)
+        private HidDevice(
+            SafeFileHandle handle,
+            IntPtr preparsedData,
+            ushort vendorId,
+            ushort productId,
+            HidCaps caps)
         {
-            try
+            _handle = handle;
+            _preparsedData = preparsedData;
+            VendorId = vendorId;
+            ProductId = productId;
+            UsagePage = caps.UsagePage;
+            Usage = caps.Usage;
+            FeatureReportByteLength = caps.FeatureReportByteLength;
+            NumberFeatureValueCaps = caps.NumberFeatureValueCaps;
+        }
+
+        public static HidDevice? OpenPath(string path)
+        {
+            var handle = CreateFileW(
+                path, 0x80000000u | 0x40000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+
+            if (handle.IsInvalid)
             {
-                foreach (var path in Paths())
-                {
-                    var handle = CreateFileW(
-                        path, 0x80000000u | 0x40000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-
-                    if (handle.IsInvalid)
-                    {
-                        handle.Dispose();
-                        continue;
-                    }
-
-                    if (Describe(handle) is not { } info ||
-                        info.VendorId != vendorId || info.ProductId != productId ||
-                        info.UsagePage != usagePage || info.Usage != usage)
-                    {
-                        handle.Dispose();
-                        continue;
-                    }
-
-                    return new HidDevice(handle);
-                }
+                handle.Dispose();
+                return null;
             }
-            catch (Exception ex)
+
+            var attributes = new HidAttributes { Size = Marshal.SizeOf<HidAttributes>() };
+            if (!HidD_GetAttributes(handle, ref attributes))
             {
-                Logger.Warn("Keyboard: could not open the lighting interface.", ex);
+                handle.Dispose();
+                return null;
+            }
+
+            if (!HidD_GetPreparsedData(handle, out var preparsed))
+            {
+                handle.Dispose();
+                return null;
+            }
+
+            var caps = new HidCaps();
+            if (HidP_GetCaps(preparsed, ref caps) < 0)
+            {
+                HidD_FreePreparsedData(preparsed);
+                handle.Dispose();
+                return null;
+            }
+
+            return new HidDevice(handle, preparsed, attributes.VendorId, attributes.ProductId, caps);
+        }
+
+        public bool SetFeature(byte[] packet) => HidD_SetFeature(_handle, packet, packet.Length);
+
+        public bool GetFeature(byte[] packet) => HidD_GetFeature(_handle, packet, packet.Length);
+
+        public uint? ReadFeatureUsageValue(byte reportId, ushort usage, byte[] report)
+        {
+            if (_preparsedData == IntPtr.Zero || NumberFeatureValueCaps == 0)
+                return null;
+
+            ushort capsLength = NumberFeatureValueCaps;
+            var valueCaps = new HidPValueCaps[capsLength];
+            if (HidP_GetValueCaps(HidPFeature, valueCaps, ref capsLength, _preparsedData) != HidPStatusSuccess)
+                return null;
+
+            for (var i = 0; i < capsLength; i++)
+            {
+                var cap = valueCaps[i];
+                if (cap.ReportID != reportId) continue;
+
+                var matches = cap.IsRange != 0
+                    ? usage >= cap.UsageMin && usage <= cap.UsageMax
+                    : cap.UsageMin == usage;
+                if (!matches) continue;
+
+                if (cap.ReportCount <= 1)
+                {
+                    if (HidP_GetUsageValue(
+                            HidPFeature, cap.UsagePage, cap.LinkCollection, usage,
+                            out var value, _preparsedData, report, (uint)report.Length) == HidPStatusSuccess)
+                    {
+                        return value;
+                    }
+                }
+                else
+                {
+                    var byteLen = Math.Max(2, (cap.BitSize * cap.ReportCount + 7) / 8);
+                    var raw = new byte[byteLen];
+                    if (HidP_GetUsageValueArray(
+                            HidPFeature, cap.UsagePage, cap.LinkCollection, usage,
+                            raw, (ushort)raw.Length, _preparsedData, report, (uint)report.Length) == HidPStatusSuccess)
+                    {
+                        uint decoded = 0;
+                        var bytesToRead = Math.Min(raw.Length, 4);
+                        for (var b = 0; b < bytesToRead; b++)
+                            decoded |= (uint)raw[b] << (b * 8);
+                        return decoded;
+                    }
+                }
             }
 
             return null;
         }
 
-        public bool SetFeature(byte[] packet) => HidD_SetFeature(_handle, packet, packet.Length);
+        public void Dispose()
+        {
+            if (_preparsedData != IntPtr.Zero)
+            {
+                HidD_FreePreparsedData(_preparsedData);
+                _preparsedData = IntPtr.Zero;
+            }
+            _handle.Dispose();
+        }
 
-        public void Dispose() => _handle.Dispose();
-
-        private static IReadOnlyList<string> Paths()
+        public static IReadOnlyList<string> Paths()
         {
             HidD_GetHidGuid(out var guid);
 
@@ -273,29 +669,6 @@ internal static class AcerKeyboard
 
             return new string(buffer).Split('\0', StringSplitOptions.RemoveEmptyEntries);
         }
-
-        private static DeviceInfo? Describe(SafeFileHandle handle)
-        {
-            var attributes = new HidAttributes { Size = Marshal.SizeOf<HidAttributes>() };
-            if (!HidD_GetAttributes(handle, ref attributes)) return null;
-
-            if (!HidD_GetPreparsedData(handle, out var preparsed)) return null;
-
-            var caps = new HidCaps();
-            try
-            {
-                if (HidP_GetCaps(preparsed, ref caps) < 0) return null;
-            }
-            finally
-            {
-                HidD_FreePreparsedData(preparsed);
-            }
-
-            return new DeviceInfo(attributes.VendorId, attributes.ProductId, caps.UsagePage, caps.Usage);
-        }
-
-        private readonly record struct DeviceInfo(
-            ushort VendorId, ushort ProductId, ushort UsagePage, ushort Usage);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct HidAttributes
@@ -327,6 +700,45 @@ internal static class AcerKeyboard
             public ushort NumberFeatureDataIndices;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct HidPValueCaps
+        {
+            public ushort UsagePage;
+            public byte ReportID;
+            public byte IsAlias;
+            public ushort BitField;
+            public ushort LinkCollection;
+            public ushort LinkUsage;
+            public ushort LinkUsagePage;
+            public byte IsRange;
+            public byte IsStringRange;
+            public byte IsDesignatorRange;
+            public byte IsAbsolute;
+            public byte HasNull;
+            public byte Reserved;
+            public ushort BitSize;
+            public ushort ReportCount;
+            public ushort Reserved2_0;
+            public ushort Reserved2_1;
+            public ushort Reserved2_2;
+            public ushort Reserved2_3;
+            public ushort Reserved2_4;
+            public uint UnitsExp;
+            public uint Units;
+            public int LogicalMin;
+            public int LogicalMax;
+            public int PhysicalMin;
+            public int PhysicalMax;
+            public ushort UsageMin;
+            public ushort UsageMax;
+            public ushort StringMin;
+            public ushort StringMax;
+            public ushort DesignatorMin;
+            public ushort DesignatorMax;
+            public ushort DataIndexMin;
+            public ushort DataIndexMax;
+        }
+
         [DllImport("hid.dll")]
         private static extern void HidD_GetHidGuid(out Guid guid);
 
@@ -355,6 +767,23 @@ internal static class AcerKeyboard
         private static extern int HidP_GetCaps(IntPtr data, ref HidCaps caps);
 
         [DllImport("hid.dll")]
+        private static extern int HidP_GetValueCaps(
+            int reportType, [Out] HidPValueCaps[] valueCaps, ref ushort valueCapsLength, IntPtr preparsedData);
+
+        [DllImport("hid.dll")]
+        private static extern int HidP_GetUsageValue(
+            int reportType, ushort usagePage, ushort linkCollection, ushort usage,
+            out uint usageValue, IntPtr preparsedData, byte[] report, uint reportLength);
+
+        [DllImport("hid.dll")]
+        private static extern int HidP_GetUsageValueArray(
+            int reportType, ushort usagePage, ushort linkCollection, ushort usage,
+            byte[] usageValue, ushort usageValueByteLength, IntPtr preparsedData, byte[] report, uint reportLength);
+
+        [DllImport("hid.dll", SetLastError = true)]
         private static extern bool HidD_SetFeature(SafeFileHandle handle, byte[] buffer, int length);
+
+        [DllImport("hid.dll", SetLastError = true)]
+        private static extern bool HidD_GetFeature(SafeFileHandle handle, byte[] buffer, int length);
     }
 }

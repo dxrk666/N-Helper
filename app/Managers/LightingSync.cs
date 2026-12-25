@@ -24,7 +24,7 @@ internal static class LightingSync
     public const string TargetBoth = "Both";
     public const string TargetKeyboard = "Keyboard";
 
-    private const int ZoneCount = AcerKeyboard.ZoneCount;
+    private const int ZoneCount = AcerKeyboard.DefaultZoneCount;
     private const int ScreenRateMs = 125;
     private const int SoundRateMs = 40;
     private const int PulseRateMs = 40;
@@ -277,7 +277,7 @@ internal static class LightingSync
             var syncVal = SettingsManager.Get("KbSyncEnabled", -1);
             var syncOn = syncVal >= 0 ? syncVal == 1 : SettingsManager.Get("KbScreenSync", 0) == 1;
             if (syncOn) return;
-            LightingPresetRestorer.RestoreSavedPreset(forceNudge);
+            LightingPresetRestorer.RestoreSavedPreset(forceNudge, respectDynamicLighting: true);
         }
     }
 
@@ -782,7 +782,7 @@ internal static class LightingSync
         IReadOnlyList<KeyboardColor> zones, IReadOnlyList<int> levels,
         KeyboardColor logo, int logoBrightness, bool writeLogo)
     {
-        _lastFrameWritten = KeyboardLighting.SetZoneColors(zones, levels);
+        _lastFrameWritten = KeyboardLighting.SetZoneColors(zones, levels, settleMs: 0);
         if (!_lastFrameWritten && !_writeWarned)
         {
             Logger.Warn("Lighting sync: the keyboard refused a frame.");
