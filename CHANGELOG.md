@@ -5,27 +5,25 @@ All notable changes to **N-Helper** are documented in this file.
 ## [1.3.5] - 2026-12-25
 
 - **Capabilities & Power Modes:**
-  - Hardened hardware capability discovery to fail closed (`LcdOverdriveSupported`, `BatteryLimit80Supported`, `CalibrationSupported`), suppressed BIOS MUX when WMI advertises Advanced Optimus / DDS bit 2 (`0x04`), enforced low-byte WMI status checks across `GetGamingMiscSetting(0x0A)`, `GetGamingProfile(0)`, `APGeAction` backlight reads, and `GetBatteryHealthControlStatus`, relabeled `0x0901` as `Gpu2FanRpm`, added GPU temperature `0x0A01` → `0x0B01` fallback, and excluded informational `SYS1`/`SYS2` bits from `Set`/`GetGamingFanBehavior` masks and `Auto` readback.
-  - Added live dynamic EC HID / WMI AC & Battery Boost power-limit refresh on AC/DC transitions, USB-C PD `StatusChange` swaps, and `APGeEvent 8`/`9` (with 80 ms burst coalescing, serialized `DynamicRefreshGate`, and `_powerGate` stale-overwrite protection), backed by SMBIOS Type `0xAC` record `0x0E` (`Two_AC_Support` / `PD_Support`), `APGeAction(0x0A)`, and `GetGamingSysInfo(0x02)` (`BatteryBoost`).
-  - Enforced strict EC HID / `ActionFunction7` routing in `AcerPowerModeService` without falling through into legacy WMI `0x0B`, and aligned EC HID request buffer lengths dynamically to `Max(FeatureLength, 65)`.
-  - Added a D3-safe 30-second NVIDIA GPU OC watchdog (`NvidiaGpuManager.EnsureClocksAppliedAsync` via `TryRunGpuClockWatchdogAsync` synchronized under `_powerGate`) with outcome-aware cooldown gating (`Applied` / `NotNeeded` / `NvapiError` advance the cooldown, while `Skipped` retries without waking a sleeping dGPU).
+  - Fail-closed defaults for `LcdOverdriveSupported`, `BatteryLimit80Supported`, and `CalibrationSupported`; suppress BIOS MUX when WMI advertises Advanced Optimus / DDS (`0x04`); validate low-byte WMI status across `GetGamingMiscSetting(0x0A)`, `GetGamingProfile(0)`, `APGeAction`, and `GetBatteryHealthControlStatus`.
+  - Relabel `0x0901` as `Gpu2FanRpm`, fall back GPU temperature `0x0A01` → `0x0B01`, and exclude `SYS1`/`SYS2` bits from `Set`/`GetGamingFanBehavior` control masks and `Auto` readback.
+  - Live EC HID / WMI AC and Battery Boost power-limit refresh on AC/DC switches, USB-C PD `StatusChange`, and `APGeEvent 8`/`9` via SMBIOS `0xAC` rec `0x0E` (`Two_AC_Support` / `PD_Support`), `APGeAction(0x0A)`, and `GetGamingSysInfo(0x02)`.
+  - Strict EC HID and `ActionFunction7` mode routing (no fallback to legacy WMI `0x0B`), dynamic EC HID buffer sizing (`Max(FeatureLength, 65)`), and a D3-safe 30 s NVIDIA GPU OC watchdog with separate cooldown handling for `Applied`/`NvapiError` vs `Skipped`.
 - **Battery & Power:**
-  - Hardened `BatteryControl` WMI parsing to validate full little-endian `uint16` `uReturn`, reject unsupported `uFunctionList == 0xFF`, and require exact `uFunctionStatus[i] == 1` active checks.
-  - Unified the `BatteryLimit80` registry key across battery calibration, startup, and resume guards so saved charge-limit preferences and firmware state stay consistent across calibration cycles and reboots.
-  - Added Windows power-scheme protection during Battery Calibration (`BATACTIONCRIT`, `BATLEVELCRIT`, `BATLEVELRESERVE`, `HIBERNATEIDLE`, `STANDBYIDLE`) with persisted backups and crash-recovery restoration, plus `APGeEvent 0x0B` completion handling and immediate AC→DC unplug cancellation/restore.
-  - Enforced `(uiOutput & 0xFF) == 0` firmware status validation across all `APGeAction` (`SetFunction`) writes, and parsed the 4-bit CoolBoost/OperatingMode marker mask (`(raw >> 16) & 0x0F`) with EC HID isolation (`CoolBoostSupported` disabled on EC HID models) and Startup/Resume CoolBoost sync.
+  - Strict `BatteryControl` parsing: full little-endian `uint16` `uReturn`, reject `uFunctionList == 0xFF`, require exact `uFunctionStatus[i] == 1`.
+  - Unify `BatteryLimit80` registry state across calibration, startup, and resume guards; protect Windows power-scheme settings (`BATACTIONCRIT`, `BATLEVELCRIT`, `BATLEVELRESERVE`, `HIBERNATEIDLE`, `STANDBYIDLE`) during calibration with persisted backup and crash-recovery restore; handle `APGeEvent 0x0B` and immediate AC→DC cancel/restore.
+  - Validate `(uiOutput & 0xFF) == 0` on all `APGeAction` writes; decode the 4-bit CoolBoost / OperatingMode mask (`(raw >> 16) & 0x0F`), isolate CoolBoost on EC HID models, and sync CoolBoost on startup and resume.
 - **Lighting:**
-  - Preserved live keyboard backlight brightness across 30-second auto-off toggles and power-mode switches, gated EC HID backlight / 30s auto-off to firmware `>= 0.6`, and probed the `0x84` hotkey before accepting the legacy WMI path.
-  - Updated WMI zoned RGB `SetGamingLED` to use array payloads for SMBIOS `>= 2.86` (preserving scalar fallback only on `< 2.86` BIOSes) with official inter-zone settle delays across WMI (`30 ms`) and LightingHID (`20 ms`).
-  - Generalized `AcerKeyboard` LightingHID (`UsagePage 0xFF5A`) discovery across VIDs/PIDs with `HidP_GetCaps` exception safety, monotonic cache-generation invalidation on system resume, and post-resume preset restore.
-  - Added Windows 11 Dynamic Lighting gating (`WindowsDynamicLighting`, `Software\Microsoft\Lighting\AmbientLightingEnabled`) on RGB keyboards, and added Raw Input Fn backlight sync (`0x7C`/`0x7D`/`0x89`/`0x8A`) with unsigned `ulong` buffer-bounds validation.
+  - Preserve live keyboard backlight brightness across 30 s auto-off toggles and mode switches; require EC HID `>= 0.6` for EC backlight/auto-off and verify `0x84` hotkey support before enabling legacy WMI fallback.
+  - Use array payloads for WMI `SetGamingLED` on SMBIOS `>= 2.86` (scalar fallback `< 2.86`) with inter-zone settle delays (`30 ms` WMI, `20 ms` LightingHID).
+  - Generic `UsagePage 0xFF5A` LightingHID discovery with `HidP_GetCaps` exception cleanup, monotonic cache-generation invalidation on resume, Windows 11 Dynamic Lighting gating, and Raw Input Fn backlight sync (`0x7C`/`0x7D`/`0x89`/`0x8A`) with unsigned `ulong` bounds checks.
 - **Display & Misc:**
-  - Changed `GpuMuxSupported` and `DtsAvailable` defaults to fail closed, independently gated `MainPopupForm` battery care controls, and switched popup height updates to atomic `SetBounds` anchoring to prevent transient dips below the taskbar.
-  - Added strict `gmOutput` status verification for `LCD Overdrive` writes, read-only `LCD Overdrive` sync on system resume, and `LcdOverdriveSupported` gating in App Profile rules.
-  - Replaced hardcoded `60 Hz` battery refresh-rate switching with adaptive selection (`DisplayManager.SelectAutoRefreshRate`: `60 Hz` → highest rate `<= 60 Hz` → lowest supported rate).
-  - Added async `BootLogo.IsSupported` UI gating in `ExtraForm`, retryable D3-safe `NvidiaDds` probing (`HasDefinitiveResult`) with targeted Resume re-probe, WMI Boot Sound (`Get`/`SetGamingMiscSetting(0x06)`) 2-bit POST Animation + Mute codec for SMBIOS `>= 2.96`, and `EcProbe` v15.
+  - Fail-closed `GpuMuxSupported` and `DtsAvailable` defaults; atomic `SetBounds` popup anchoring to prevent transient dips below the taskbar.
+  - Strict `gmOutput` check on `LCD Overdrive` writes, read-only `LCD Overdrive` resume sync, and `LcdOverdriveSupported` gating in App Profile rules.
+  - Adaptive battery refresh-rate selection (`60 Hz` → highest `<= 60 Hz` → lowest supported rate) replacing hardcoded `60 Hz`.
+  - Async `BootLogo.IsSupported` gating in `ExtraForm`, retryable D3-safe `NvidiaDds` probe with targeted resume re-probe, WMI Boot Sound (`0x06`) 2-bit codec for SMBIOS `>= 2.96`, and `EcProbe` v15.
 - **Tests:**
-  - Added `AcerEcHidTests`, `DisplayManagerTests`, `LightingHardeningTests`, and `V135HardeningTests`, and expanded `AcerWmiServicesTests`, `BatteryCalibrationTests`, `EngineCoordinatorsTests`, `KeyboardRgbAndTimeoutTests`, `UiHardeningTests`, `V131FixesTests`, `V132FixesTests`, and `V134FanLatchTests` (**868** tests total, +81 over `v1.3.4`).
+  - 868 tests total (+81 over `v1.3.4`), adding `AcerEcHidTests`, `DisplayManagerTests`, `LightingHardeningTests`, and `V135HardeningTests`.
 
 ## [1.3.4] - 2026-12-24
 

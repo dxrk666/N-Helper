@@ -78,9 +78,9 @@ N-Helper probes your laptop's real hardware interfaces (Acer WMI, EC HID, CPU ve
 | **AMD Ryzen CPU** | Live `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM`, and **Ryzen SMU** wattage/temp limits (5 presets) via [PawnIO](https://pawnio.eu/) for **Ryzen 4000/5000** (Renoir / Lucienne / Cezanne, mailbox `0x03B10564`, All-Core Curve Optimizer `0x55` on Cezanne) and **Rembrandt / Phoenix / Hawk Point+** (`0x03B10578`, CO `0x4C`) |
 | **Intel Core CPU** | Lower-only **PL1 / PL2** power caps (`MSR 0x610`, bounded by `MCHBAR 0x59A0`), Windows EPP, and CPU Boost via PawnIO |
 | **NVIDIA GPU & MUX** | Strict **D3 sleep** respect, BIOS MUX (`Hybrid / Discrete`), **Advanced Optimus (DDS)** detection, WhisperMode, OC, plus independent **Thermal Target** and **Clock Cap** at stock `0/0` offsets (without arming GPU OC or waking D3 GPUs) |
-| **Display** | Refresh rate control (`60–240 Hz`), **Auto AC / Battery** switching, and **LCD Overdrive** |
-| **Keyboard & Audio** | Auto **4-Zone RGB** (ENEK HID / WMI effects, color, brightness) or **Single-Color** stepped brightness + 30s Auto-Off; **DTS:X / TrueHarmony** presets |
-| **Battery & System** | **80% Charge Limit**, Calibration, Health (`mWh` & cycles), USB Charging, Keep Awake, Mic Pin, Acer Services toggle, BIOS WMI viewer, Boot Logo, JSON Backup, redacted Diagnostics ZIP |
+| **Display** | Refresh rate control, adaptive **Auto AC / Battery** switching, and **LCD Overdrive** |
+| **Keyboard & Audio** | Auto **4-Zone RGB** (LightingHID `0xFF5A` / WMI effects, color, brightness; respects **Windows 11 Dynamic Lighting**) or **Single-Color** stepped brightness + 30s Auto-Off; **DTS:X / TrueHarmony** presets |
+| **Battery & System** | **80% Charge Limit**, Calibration (power-scheme protected), Health (`mWh` & cycles), USB Charging, Keep Awake, Mic Pin, Acer Services toggle, BIOS WMI viewer, Boot Logo, JSON Backup, redacted Diagnostics ZIP |
 | **Gaming & Safety** | **Per-App Profiles**, **Scenes** (AC/DC auto-switch), non-injected **Telemetry OSD 2.0** (`Compact` & `Card` with live dGPU `MHz`, auto-hidden in D3), push-based **Auto Anti-Cheat Pause**, and **CrashGuard** recovery |
 | **Personalization** | Dark / Light / System themes, **4 Brand Accents** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), optional **Popup Fade In** (off by default), **EN / RU** UI, manual GitHub update check |
 
@@ -133,7 +133,7 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) 
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Run full unit test suite (700+ tests)
+# Run full unit test suite (868 tests)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Build lightweight single-file executable (~2.5 MB)

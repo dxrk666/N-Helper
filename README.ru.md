@@ -78,9 +78,9 @@ N-Helper определяет реальные интерфейсы ноутбу
 | **AMD Ryzen** | Живые `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM` и лимиты **Ryzen SMU** (5 пресетов) через [PawnIO](https://pawnio.eu/) для **Ryzen 4000/5000** (Renoir / Lucienne / Cezanne, mailbox `0x03B10564`, All-Core Curve Optimizer `0x55` на Cezanne) и **Rembrandt / Phoenix / Hawk Point+** (`0x03B10578`, CO `0x4C`) |
 | **Intel Core** | Понижающие лимиты **PL1 / PL2** (`MSR 0x610`, не выше потолка `MCHBAR 0x59A0`), Windows EPP и CPU Boost через PawnIO |
 | **NVIDIA GPU и MUX** | Строгий сон **D3**, BIOS MUX (`Гибрид / Дискрет.`), **Advanced Optimus (DDS)**, WhisperMode, разгон, а также независимые **Thermal Target** и **Clock Cap** на стоковых офсетах `0/0` (без активации GPU OC и пробуждения GPU из D3) |
-| **Экран** | Частота обновления (`60–240 Гц`), автопереключение **Сеть / Батарея** и **LCD Overdrive** |
-| **Клавиатура и звук** | Авто **4-Zone RGB** (ENEK HID / WMI эффекты, цвет, яркость) или **одноцветная** яркость + автовыключение 30с; **DTS:X / TrueHarmony** |
-| **Батарея и система** | **Лимит заряда 80%**, калибровка, здоровье (`mWh` и циклы), USB-зарядка, Keep Awake, Mic Pin, службы Acer, BIOS WMI, Boot Logo, бэкап JSON, обезличенный ZIP диагностики |
+| **Экран** | Частота обновления, адаптивное автопереключение **Сеть / Батарея** и **LCD Overdrive** |
+| **Клавиатура и звук** | Авто **4-Zone RGB** (LightingHID `0xFF5A` / WMI эффекты, цвет, яркость; учёт **Windows 11 Dynamic Lighting**) или **одноцветная** яркость + автовыключение 30с; **DTS:X / TrueHarmony** |
+| **Батарея и система** | **Лимит заряда 80%**, калибровка (с защитой схемы питания), здоровье (`mWh` и циклы), USB-зарядка, Keep Awake, Mic Pin, службы Acer, BIOS WMI, Boot Logo, бэкап JSON, обезличенный ZIP диагностики |
 | **Игры и безопасность** | **Автопрофили приложений**, **Сцены** (AC/DC), **Telemetry OSD 2.0** без DLL-инъекций (`Compact` и `Card` с частотой dGPU в `MHz`, автоскрытие в D3), push-режим **Авто-Античит** и **CrashGuard** |
 | **Оформление** | Тёмная / Светлая / Системная темы, **4 акцента** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), опциональный **Popup Fade In** (выкл. по умолчанию), **RU / EN**, ручная проверка обновлений |
 
@@ -133,7 +133,7 @@ N-Helper работает универсально на игровых ноут�
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Прогон всех юнит-тестов (700+ тестов)
+# Прогон всех юнит-тестов (868 тестов)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Сборка лёгкого single-file exe (~2.5 МБ)
