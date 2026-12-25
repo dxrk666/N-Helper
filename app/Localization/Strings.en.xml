@@ -824,6 +824,7 @@
     <sys:String x:Key="NH_TipMicPin">Pin microphone input level against apps that auto-adjust gain</sys:String>
     <sys:String x:Key="NH_TipBios">Inspect and edit Acer WMI BIOS settings (opt-in safety guards)</sys:String>
     <sys:String x:Key="NH_TipBootLogo">Customize or restore the Acer EFI boot logo</sys:String>
+    <sys:String x:Key="NH_TipBootLogoUnsupported">Custom EFI boot logo is not supported by this model's firmware</sys:String>
     <sys:String x:Key="NH_TipDiag">Export redacted diagnostics archive (.zip) for troubleshooting</sys:String>
 
     <!-- 4-Zone RGB & Unified Backlight Auto-Off -->

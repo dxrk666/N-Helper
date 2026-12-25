@@ -591,6 +591,7 @@ public class AcerWmiServicesTests
     public void DisplayMux_SetLcdOverdrive_InvokesSetGamingProfileWithExpectedPayload(bool on)
     {
         var transport = new FakeAcerWmiTransport();
+        transport.RawGamingInvocations[(AcerWmiProtocol.SetGamingProfile, AcerWmiProtocol.LcdOverdrivePayload(on))] = 0UL;
         var service = new AcerDisplayMuxWmiService(transport);
 
         var ok = service.SetLcdOverdrive(on);
@@ -599,6 +600,193 @@ public class AcerWmiServicesTests
         var invocation = Assert.Single(transport.GamingInvocations);
         Assert.Equal(AcerWmiProtocol.SetGamingProfile, invocation.Method);
         Assert.Equal(AcerWmiProtocol.LcdOverdrivePayload(on), invocation.Input);
+    }
+
+    [Fact]
+    public void SetLcdOverdrive_ChecksGmOutputStatusByte()
+    {
+        var payloadOn = AcerWmiProtocol.LcdOverdrivePayload(true);
+        var payloadOff = AcerWmiProtocol.LcdOverdrivePayload(false);
+
+        // Status byte == 0 -> accepted
+        var okTransport = new FakeAcerWmiTransport();
+        okTransport.RawGamingInvocations[(AcerWmiProtocol.SetGamingProfile, payloadOn)] = 0x0000UL;
+        okTransport.RawGamingInvocations[(AcerWmiProtocol.SetGamingProfile, payloadOff)] = 0x0001_0000UL;
+        var okService = new AcerDisplayMuxWmiService(okTransport);
+        Assert.True(okService.SetLcdOverdrive(true));
+        Assert.True(okService.SetLcdOverdrive(false));
+
+        // Non-zero status byte (1, 0xFF, 0xFFFFFFFF) or null -> rejected
+        ulong?[] failureOutputs = { 0x0001UL, 0x00FFUL, 0xFFFFFFFFUL, null };
+        foreach (var failureOutput in failureOutputs)
+        {
+            var failTransport = new FakeAcerWmiTransport();
+            if (failureOutput.HasValue)
+                failTransport.RawGamingInvocations[(AcerWmiProtocol.SetGamingProfile, payloadOn)] = failureOutput.Value;
+
+            var failService = new AcerDisplayMuxWmiService(failTransport);
+            Assert.False(failService.SetLcdOverdrive(true));
+            var call = Assert.Single(failTransport.GamingInvocations);
+            Assert.Equal(AcerWmiProtocol.SetGamingProfile, call.Method);
+            Assert.Equal(payloadOn, call.Input);
+        }
+    }
+
+    [Fact]
+    public void GetLcdOverdrive_RejectsStatusErrorAndNonBinaryByte6()
+    {
+        // Status error (low byte != 0) -> returns null
+        ulong[] errorPayloads =
+        {
+            0x0001_0000_0000_0001UL,
+            0x0000_0000_0000_00FFUL,
+            0xFFFFFFFFUL
+        };
+        foreach (var raw in errorPayloads)
+        {
+            var transport = new FakeAcerWmiTransport();
+            transport.GamingMethodReads[(AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery)] = raw;
+            var service = new AcerDisplayMuxWmiService(transport);
+
+            Assert.Null(service.GetLcdOverdrive());
+            Assert.False(AcerWmiProtocol.LcdOverdriveSupported(raw));
+            Assert.False(AcerWmiProtocol.LcdOverdriveOn(raw));
+        }
+
+        // Status == 0, non-binary byte 6 (0x02, 0x03, 0xFE, 0xFF) -> (Supported: false, On: false) (Acer 1.2.2111.5)
+        byte[] unsupportedByte6 = { 0x02, 0x03, 0xFE, 0xFF };
+        foreach (var b6 in unsupportedByte6)
+        {
+            var raw = (ulong)b6 << 48;
+            var transport = new FakeAcerWmiTransport();
+            transport.GamingMethodReads[(AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery)] = raw;
+            var service = new AcerDisplayMuxWmiService(transport);
+
+            var result = service.GetLcdOverdrive();
+            Assert.NotNull(result);
+            Assert.Equal((Supported: false, On: false), result!.Value);
+            Assert.False(AcerWmiProtocol.LcdOverdriveSupported(raw));
+            Assert.False(AcerWmiProtocol.LcdOverdriveOn(raw));
+        }
+
+        // Status == 0, binary byte 6 (0x00 / 0x01) -> supported off/on
+        var supportedTransport = new FakeAcerWmiTransport();
+        var supportedService = new AcerDisplayMuxWmiService(supportedTransport);
+
+        supportedTransport.GamingMethodReads[(AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery)] = 0x00UL << 48;
+        Assert.Equal((Supported: true, On: false), supportedService.GetLcdOverdrive());
+
+        supportedTransport.GamingMethodReads[(AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery)] = 0x01UL << 48;
+        Assert.Equal((Supported: true, On: true), supportedService.GetLcdOverdrive());
+    }
+
+    [Fact]
+    public void BootSound_Codec_HandlesLegacyAnd296TwoBitTable()
+    {
+        // 1. Bijection for SMBIOS >= 2.96 2-bit table: [3, 0, 1, 2]
+        var cases296 = new (bool Anim, bool Muted, ulong ExpectedVal)[]
+        {
+            (false, false, 3UL),
+            (false, true, 0UL),
+            (true, false, 1UL),
+            (true, true, 2UL)
+        };
+
+        foreach (var (anim, muted, expectedVal) in cases296)
+        {
+            var payload = AcerWmiProtocol.BootSoundPayload(anim, muted, supportsMute: true);
+            Assert.Equal((expectedVal << 8) | AcerWmiProtocol.BootSoundSetting, payload);
+
+            var ok = AcerWmiProtocol.TryDecodeBootSound(expectedVal << 8, supportsMute: true, out var decodedAnim, out var decodedMuted);
+            Assert.True(ok);
+            Assert.Equal(anim, decodedAnim);
+            Assert.Equal(muted, decodedMuted);
+        }
+
+        // 2. Legacy 1-bit mode (SMBIOS < 2.96)
+        Assert.Equal(0x0006UL, AcerWmiProtocol.BootSoundPayload(animationEnabled: false, soundMuted: false, supportsMute: false));
+        Assert.Equal(0x0006UL, AcerWmiProtocol.BootSoundPayload(animationEnabled: false, soundMuted: true, supportsMute: false));
+        Assert.Equal(0x0106UL, AcerWmiProtocol.BootSoundPayload(animationEnabled: true, soundMuted: false, supportsMute: false));
+        Assert.Equal(0x0106UL, AcerWmiProtocol.BootSoundPayload(animationEnabled: true, soundMuted: true, supportsMute: false));
+
+        Assert.True(AcerWmiProtocol.TryDecodeBootSound(0x0000UL, supportsMute: false, out var legOffAnim, out var legOffMuted));
+        Assert.False(legOffAnim);
+        Assert.True(legOffMuted);
+
+        Assert.True(AcerWmiProtocol.TryDecodeBootSound(0x0100UL, supportsMute: false, out var legOnAnim, out var legOnMuted));
+        Assert.True(legOnAnim);
+        Assert.False(legOnMuted);
+
+        // 3. Rejects non-zero status byte and val >= 4
+        ulong[] invalidOutputs = { 0x0001UL, 0x01FFUL, 0x0400UL, 0xFF00UL, 0x0001_0100UL };
+        foreach (var raw in invalidOutputs)
+        {
+            Assert.False(AcerWmiProtocol.TryDecodeBootSound(raw, supportsMute: true, out _, out _));
+            Assert.False(AcerWmiProtocol.TryDecodeBootSound(raw, supportsMute: false, out _, out _));
+        }
+
+        // 4. Service GetBootSound / SetBootSound integration with gmOutput status validation
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        transport.RawGamingInvocations[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.BootSoundSetting)] = 0x0200UL;
+        Assert.Equal((AnimationEnabled: true, SoundMuted: true), service.GetBootSound(supportsMute: true));
+
+        transport.RawGamingInvocations[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.BootSoundSetting)] = 0x0400UL;
+        Assert.Null(service.GetBootSound(supportsMute: true));
+
+        transport.RawGamingInvocations[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.BootSoundSetting)] = 0x0101UL;
+        Assert.Null(service.GetBootSound(supportsMute: true));
+
+        var writePayload = AcerWmiProtocol.BootSoundPayload(animationEnabled: true, soundMuted: true, supportsMute: true);
+        transport.RawGamingInvocations[(AcerWmiProtocol.SetGamingMiscSetting, writePayload)] = 0x0000UL;
+        Assert.True(service.SetBootSound(animationEnabled: true, soundMuted: true, supportsMute: true));
+
+        transport.RawGamingInvocations[(AcerWmiProtocol.SetGamingMiscSetting, writePayload)] = 0x0001UL;
+        Assert.False(service.SetBootSound(animationEnabled: true, soundMuted: true, supportsMute: true));
+
+        transport.RawGamingInvocations.Remove((AcerWmiProtocol.SetGamingMiscSetting, writePayload));
+        Assert.False(service.SetBootSound(animationEnabled: true, soundMuted: true, supportsMute: true));
+    }
+
+    [Fact]
+    public void AcerSmbios_ParsesGamingVersionMajorMinor_ForBootSoundSwitch()
+    {
+        static byte[] BuildType0xAc(byte major, byte minor) => new byte[]
+        {
+            0xAC, 0x06, 0x00, 0x00,
+            major, minor,
+            0x00, 0x00,
+            0x7F, 0x04, 0x00, 0x00, 0x00, 0x00
+        };
+
+        var v295 = AcerSmbios.Parse(BuildType0xAc(0x02, 0x5F));
+        Assert.Equal((byte)2, v295.GamingVersionMajor);
+        Assert.Equal((byte)0x5F, v295.GamingVersionMinor);
+        Assert.False(v295.SupportsBootSoundMute);
+
+        var v296 = AcerSmbios.Parse(BuildType0xAc(0x02, 0x60));
+        Assert.Equal((byte)2, v296.GamingVersionMajor);
+        Assert.Equal((byte)0x60, v296.GamingVersionMinor);
+        Assert.True(v296.SupportsBootSoundMute);
+
+        var v300 = AcerSmbios.Parse(BuildType0xAc(0x03, 0x00));
+        Assert.Equal((byte)3, v300.GamingVersionMajor);
+        Assert.Equal((byte)0x00, v300.GamingVersionMinor);
+        Assert.True(v300.SupportsBootSoundMute);
+
+        // Truncated Type 0xAC (formatted length < 6) must not parse version bytes or enable mute switch
+        var truncated = AcerSmbios.Parse(new byte[]
+        {
+            0xAC, 0x05, 0x00, 0x00, 0x03,
+            0x00, 0x00,
+            0x7F, 0x04, 0x00, 0x00, 0x00, 0x00
+        });
+        Assert.Null(truncated.GamingVersionMajor);
+        Assert.Null(truncated.GamingVersionMinor);
+        Assert.False(truncated.SupportsBootSoundMute);
+
+        Assert.False(AcerSmbios.Empty.SupportsBootSoundMute);
     }
 
     [Fact]

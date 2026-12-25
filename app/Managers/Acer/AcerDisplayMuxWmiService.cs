@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using NHelper.Diagnostics;
 
 namespace NHelper.Managers.Acer;
 
@@ -31,11 +32,71 @@ internal sealed class AcerDisplayMuxWmiService
         return (supported, supported && AcerWmiProtocol.LcdOverdriveOn(raw));
     }
 
-    /// <summary>Turns LCD overdrive on or off.</summary>
-    public bool SetLcdOverdrive(bool on) =>
-        _transport.InvokeGaming(
+    /// <summary>Turns LCD overdrive on or off, verifying the firmware status byte in gmOutput.</summary>
+    public bool SetLcdOverdrive(bool on)
+    {
+        var raw = _transport.InvokeGamingRaw(
             AcerWmiProtocol.SetGamingProfile,
             AcerWmiProtocol.LcdOverdrivePayload(on));
+
+        if (raw is not { } result)
+        {
+            Logger.Warn($"WMI: SetLcdOverdrive({on}) returned no gmOutput.");
+            return false;
+        }
+
+        var status = (byte)(result & AcerWmiProtocol.ByteMask);
+        if (status != 0)
+        {
+            Logger.Warn($"WMI: SetLcdOverdrive({on}) refused by firmware (status=0x{status:X2}, raw=0x{result:X}).");
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the POST animation / boot sound state (<c>GetGamingMiscSetting(0x06)</c>).
+    /// Returns <see langword="null"/> when WMI fails, status byte is non-zero, or value &gt;= 4.
+    /// </summary>
+    public (bool AnimationEnabled, bool SoundMuted)? GetBootSound(bool supportsMute)
+    {
+        var raw = ReadMisc(AcerWmiProtocol.BootSoundSetting);
+        if (raw is not { } result)
+            return null;
+
+        return AcerWmiProtocol.TryDecodeBootSound(result, supportsMute, out var animationEnabled, out var soundMuted)
+            ? (animationEnabled, soundMuted)
+            : null;
+    }
+
+    /// <summary>
+    /// Writes the POST animation / boot sound state (<c>SetGamingMiscSetting(0x06)</c>),
+    /// requiring a zero status byte in <c>gmOutput</c>.
+    /// </summary>
+    public bool SetBootSound(bool animationEnabled, bool soundMuted, bool supportsMute)
+    {
+        var payload = AcerWmiProtocol.BootSoundPayload(animationEnabled, soundMuted, supportsMute);
+        var raw = _transport.InvokeGamingRaw(AcerWmiProtocol.SetGamingMiscSetting, payload);
+
+        if (raw is not { } result)
+        {
+            Logger.Warn(
+                $"WMI: SetBootSound(anim={animationEnabled}, muted={soundMuted}, supportsMute={supportsMute}) returned no gmOutput.");
+            return false;
+        }
+
+        var status = (byte)(result & AcerWmiProtocol.ByteMask);
+        if (status != 0)
+        {
+            Logger.Warn(
+                $"WMI: SetBootSound(anim={animationEnabled}, muted={soundMuted}, supportsMute={supportsMute}) " +
+                $"refused by firmware (status=0x{status:X2}, raw=0x{result:X}).");
+            return false;
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// Reads the GPU MUX support mask (misc 0x09) and the stored mode (misc 0x02). Read-only: the

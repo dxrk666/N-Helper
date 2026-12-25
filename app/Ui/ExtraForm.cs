@@ -34,6 +34,9 @@ public sealed class ExtraForm : NForm
     internal Func<bool, int, bool>? UsbChargingWriterOverride { get; set; }
     internal Func<Task<AcerServiceManager.AcerServiceOperationResult>>? AcerDisableServicesOverride { get; set; }
     internal Func<Task<AcerServiceManager.AcerServiceOperationResult>>? AcerRestoreServicesOverride { get; set; }
+    internal Func<bool>? BootLogoSupportReaderOverride { get; set; }
+    private int _bootLogoProbeState;
+    private int _bootLogoSupportState;
     private bool _micPinInFlight;
     private int _activeTabIndex;
     private int _acerStateLoadVersion;
@@ -376,7 +379,13 @@ public sealed class ExtraForm : NForm
         _cmbRuleSmu = new NComboBox { Location = new Point(S(190), y), Size = new Size(S(96), S(28)), Enabled = _engine.IsAmdCpu };
         _cmbRuleSmu.SelectedIndex = 0;
 
-        _chkRuleOverdrive = new CheckBox { Location = new Point(S(292), y + S(4)), Size = new Size(S(46), S(20)), Text = "OD" };
+        _chkRuleOverdrive = new CheckBox
+        {
+            Location = new Point(S(292), y + S(4)),
+            Size = new Size(S(46), S(20)),
+            Text = "OD",
+            Enabled = _engine.LcdOverdriveSupported
+        };
         _chkRuleWinLock = new CheckBox { Location = new Point(S(340), y + S(4)), Size = new Size(S(78), S(20)), Text = "WinLock" };
 
         _btnAddRule = new NTileButton
@@ -1033,6 +1042,7 @@ public sealed class ExtraForm : NForm
             Size = new Size(quarter, S(34)),
             TileLayout = NTileLayout.TextOnly,
             Secondary = true,
+            Enabled = false,
             CornerRadius = 7
         };
         _btnBootLogo.Click += OnBootLogoClick;
@@ -1459,7 +1469,7 @@ public sealed class ExtraForm : NForm
         _toolTip.SetToolTip(_tglKeepAwake, Loc.Get("NH_TipKeepAwake"));
         _toolTip.SetToolTip(_tglMicPin, Loc.Get("NH_TipMicPin"));
         _toolTip.SetToolTip(_btnBios, Loc.Get("NH_TipBios"));
-        _toolTip.SetToolTip(_btnBootLogo, Loc.Get("NH_TipBootLogo"));
+        UpdateBootLogoTooltip();
         _toolTip.SetToolTip(_btnDiag, Loc.Get("NH_TipDiag"));
         _toolTip.SetToolTip(_tglAutoHide, Loc.Get("NH_PinTooltip"));
         _toolTip.SetToolTip(_lblPopupFadeIn, Loc.Get("NH_PopupFadeInTip"));
@@ -1498,6 +1508,9 @@ public sealed class ExtraForm : NForm
         {
             // Profiles & Scenes
             _tglAppProfiles.Checked = AppProfileStore.Enabled;
+            _chkRuleOverdrive.Enabled = _engine.LcdOverdriveSupported;
+            if (!_engine.LcdOverdriveSupported)
+                _chkRuleOverdrive.Checked = false;
             _rules = _engine.IsPreviewMode
                 ? new List<AppProfileRule>
                 {
@@ -1577,6 +1590,7 @@ public sealed class ExtraForm : NForm
                 int version = ++_acerStateLoadVersion;
                 _ = RefreshAcerServiceStatusAsync(version);
             }
+            EnsureBootLogoSupportProbed();
 
             // Look & Backup
             _cmbTheme.SelectedIndex = (int)NTheme.Preference;
@@ -1784,6 +1798,11 @@ public sealed class ExtraForm : NForm
         string[] smuMap = { "", "Cool", "Quiet", "Balanced", "Performance", "Max" };
         var smuKey = _engine.IsAmdCpu ? smuMap[Math.Clamp(_cmbRuleSmu.SelectedIndex, 0, smuMap.Length - 1)] : "";
 
+        var existing = _rules.FirstOrDefault(r => string.Equals(r.Executable, exe, StringComparison.OrdinalIgnoreCase));
+        bool? lcdOverdrive = _engine.LcdOverdriveSupported
+            ? (_chkRuleOverdrive.Checked ? true : null)
+            : existing?.LcdOverdrive;
+
         _rules.RemoveAll(r => string.Equals(r.Executable, exe, StringComparison.OrdinalIgnoreCase));
         _rules.Add(new AppProfileRule
         {
@@ -1792,7 +1811,7 @@ public sealed class ExtraForm : NForm
             Profile = prof,
             RefreshHz = hz,
             AmdSmuPreset = smuKey,
-            LcdOverdrive = _chkRuleOverdrive.Checked ? true : null,
+            LcdOverdrive = lcdOverdrive,
             WinKeyLock = _chkRuleWinLock.Checked,
             Enabled = true
         });
@@ -2203,11 +2222,108 @@ public sealed class ExtraForm : NForm
         }
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (Volatile.Read(ref _bootLogoSupportState) != 0 && !IsDisposed && !Disposing)
+            ApplyBootLogoSupportUi();
+    }
+
+    private void EnsureBootLogoSupportProbed()
+    {
+        if (IsDisposed || Disposing)
+            return;
+
+        if (_engine.IsPreviewMode && BootLogoSupportReaderOverride == null)
+        {
+            Interlocked.Exchange(ref _bootLogoSupportState, 1);
+            Interlocked.Exchange(ref _bootLogoProbeState, 2);
+            ApplyBootLogoSupportUi();
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _bootLogoProbeState, 1, 0) != 0)
+        {
+            if (Volatile.Read(ref _bootLogoSupportState) != 0)
+                ApplyBootLogoSupportUi();
+            return;
+        }
+
+        _ = RefreshBootLogoSupportCoreAsync();
+    }
+
+    internal Task RefreshBootLogoSupportAsync()
+    {
+        if (IsDisposed || Disposing)
+            return Task.CompletedTask;
+
+        Interlocked.Exchange(ref _bootLogoProbeState, 1);
+        return RefreshBootLogoSupportCoreAsync();
+    }
+
+    private Task RefreshBootLogoSupportCoreAsync()
+    {
+        var reader = BootLogoSupportReaderOverride ?? (() => BootLogo.IsSupported);
+        return Task.Run(() =>
+        {
+            bool supported;
+            try
+            {
+                supported = reader();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: BootLogo support probe failed.", ex);
+                supported = false;
+            }
+
+            Interlocked.Exchange(ref _bootLogoSupportState, supported ? 1 : 2);
+            Interlocked.Exchange(ref _bootLogoProbeState, 2);
+
+            if (IsDisposed || Disposing)
+                return;
+
+            if (IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed && !Disposing)
+                            ApplyBootLogoSupportUi();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }
+        });
+    }
+
+    private void ApplyBootLogoSupportUi()
+    {
+        if (IsDisposed || Disposing || _btnBootLogo == null)
+            return;
+
+        _btnBootLogo.Enabled = Volatile.Read(ref _bootLogoSupportState) == 1;
+        UpdateBootLogoTooltip();
+    }
+
+    private void UpdateBootLogoTooltip()
+    {
+        if (IsDisposed || Disposing || _btnBootLogo == null)
+            return;
+
+        var key = Volatile.Read(ref _bootLogoSupportState) == 2
+            ? "NH_TipBootLogoUnsupported"
+            : "NH_TipBootLogo";
+        _toolTip.SetToolTip(_btnBootLogo, Loc.Get(key));
+    }
+
     private async void OnBootLogoClick(object? sender, EventArgs e)
     {
         try
         {
-            if (_engine.IsPreviewMode) return;
+            if (_engine.IsPreviewMode || Volatile.Read(ref _bootLogoSupportState) != 1) return;
             _btnBootLogo.Enabled = false;
             try
             {
@@ -2264,7 +2380,8 @@ public sealed class ExtraForm : NForm
             }
             finally
             {
-                if (!IsDisposed) _btnBootLogo.Enabled = true;
+                if (!IsDisposed && !Disposing)
+                    _btnBootLogo.Enabled = Volatile.Read(ref _bootLogoSupportState) == 1;
             }
         }
         catch (Exception ex)

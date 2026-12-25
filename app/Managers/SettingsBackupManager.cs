@@ -53,7 +53,6 @@ public static class SettingsBackupManager
         "KbBrightnessReadBlind",
         "KbLogoAvailable",
         "KbTimeoutRefused",
-        "LcdOverdriveRefused",
         "DtsAvailable",
         "DtsLastState",
         "WindowTop",

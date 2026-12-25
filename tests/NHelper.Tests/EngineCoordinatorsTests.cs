@@ -1922,6 +1922,163 @@ public class EngineCoordinatorsTests
     }
 
     // -------------------------------------------------------------------------
+    // Stage 5: Fail-Closed Defaults, LCD Overdrive Guards & Resume Read-Only Sync
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void Engine_Defaults_GpuMuxAndDtsAreFailClosed()
+    {
+        using var dgpuEngine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true);
+        Assert.False(dgpuEngine.GpuMuxSupported);
+        Assert.False(dgpuEngine.IsAdvancedOptimus);
+        Assert.False(dgpuEngine.DtsAvailable);
+        Assert.False(dgpuEngine.LcdOverdriveSupported);
+
+        using var igpuEngine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: false);
+        Assert.False(igpuEngine.GpuMuxSupported);
+        Assert.False(igpuEngine.IsAdvancedOptimus);
+        Assert.False(igpuEngine.DtsAvailable);
+        Assert.False(igpuEngine.LcdOverdriveSupported);
+    }
+
+    [Fact]
+    public void SetLcdOverdrive_NoOpWhenUnsupported_AndDoesNotMutateOnRefusal()
+    {
+        using var engine = NHelperEngine.CreateUninitializedForTest();
+        var wmiCalls = new List<bool>();
+        bool wmiResult = false;
+        int stateChangedCount = 0;
+
+        engine.SetLcdOverdriveOverrideForTest = enable =>
+        {
+            wmiCalls.Add(enable);
+            return wmiResult;
+        };
+        engine.StateChanged += () => stateChangedCount++;
+
+        // 1. Unsupported panel: strict no-op, zero WMI calls, no mutation, no StateChanged
+        Assert.False(engine.LcdOverdriveSupported);
+        engine.SetLcdOverdrive(true);
+        Assert.Empty(wmiCalls);
+        Assert.False(engine.LcdOverdriveEnabled);
+        Assert.Equal(0, stateChangedCount);
+
+        // 2. Supported panel, firmware refuses (returns false): WMI invoked, state NOT mutated, no StateChanged
+        engine.SetLcdOverdriveStateForTest(supported: true, enabled: false);
+        wmiResult = false;
+        engine.SetLcdOverdrive(true);
+        Assert.Equal(new[] { true }, wmiCalls);
+        Assert.False(engine.LcdOverdriveEnabled);
+        Assert.Equal(0, stateChangedCount);
+
+        // 3. Supported panel, firmware accepts (returns true): state updates and StateChanged fires once
+        wmiResult = true;
+        engine.SetLcdOverdrive(true);
+        Assert.Equal(new[] { true, true }, wmiCalls);
+        Assert.True(engine.LcdOverdriveEnabled);
+        Assert.Equal(1, stateChangedCount);
+
+        // 4. Subsequent refusal on turn-off keeps LcdOverdriveEnabled = true and does not raise StateChanged
+        wmiResult = false;
+        engine.SetLcdOverdrive(false);
+        Assert.Equal(new[] { true, true, false }, wmiCalls);
+        Assert.True(engine.LcdOverdriveEnabled);
+        Assert.Equal(1, stateChangedCount);
+    }
+
+    [Fact]
+    public async Task AppProfileCoordinator_SkipsLcdOverdriveWhenUnsupported()
+    {
+        var host = new FakeAppProfileHost
+        {
+            LcdOverdriveSupported = false,
+            LcdOverdriveEnabled = false
+        };
+        var rule = new AppProfileRule
+        {
+            Executable = "shooter.exe",
+            DisplayName = "Shooter",
+            Profile = PowerProfile.Performance,
+            LcdOverdrive = true,
+            Enabled = true
+        };
+
+        using var cts = new CancellationTokenSource();
+        using var coord = new AppProfileCoordinator(
+            host,
+            cts.Token,
+            isEnabled: () => true,
+            loadRules: () => new List<AppProfileRule> { rule },
+            findScene: _ => null,
+            persistActiveRule: _ => { });
+
+        // Rule enter on unsupported hardware must NOT invoke SetLcdOverdrive
+        await coord.EvaluateRunningProcessesAsync(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "shooter" });
+        Assert.Equal("shooter.exe", coord.ActiveAppRuleExe);
+        Assert.Empty(host.SetLcdOverdriveCalls);
+        Assert.False(host.LcdOverdriveEnabled);
+
+        // Rule exit must also NOT invoke SetLcdOverdrive
+        await coord.EvaluateRunningProcessesAsync(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        Assert.Null(coord.ActiveAppRuleExe);
+        Assert.Empty(host.SetLcdOverdriveCalls);
+        Assert.False(host.LcdOverdriveEnabled);
+
+        // On supported hardware, the same rule applies and restores LCD Overdrive
+        host.LcdOverdriveSupported = true;
+        await coord.EvaluateRunningProcessesAsync(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "shooter" });
+        Assert.Equal(new[] { true }, host.SetLcdOverdriveCalls);
+        Assert.True(host.LcdOverdriveEnabled);
+
+        await coord.EvaluateRunningProcessesAsync(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        Assert.Equal(new[] { true, false }, host.SetLcdOverdriveCalls);
+        Assert.False(host.LcdOverdriveEnabled);
+    }
+
+    [Fact]
+    public async Task HandleResume_RefreshesLcdOverdriveReadOnlyWithoutWriting()
+    {
+        using var engine = NHelperEngine.CreateUninitializedForTest();
+        engine.SetPowerModeOverrideForTest = _ => Task.CompletedTask;
+        engine.SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true);
+        engine.SetLcdOverdriveStateForTest(supported: true, enabled: true);
+
+        int getCalls = 0;
+        var setCalls = new List<bool>();
+        int stateChangedCount = 0;
+        (bool Supported, bool On)? probeResult = (Supported: true, On: false);
+
+        engine.GetLcdOverdriveOverrideForTest = () =>
+        {
+            getCalls++;
+            return probeResult;
+        };
+        engine.SetLcdOverdriveOverrideForTest = enable =>
+        {
+            setCalls.Add(enable);
+            return true;
+        };
+        engine.StateChanged += () => stateChangedCount++;
+
+        // 1. Firmware cleared OD across sleep -> resume refreshes read-only without calling SetLcdOverdrive
+        await engine.HandleResumeForTestAsync();
+        Assert.Equal(1, getCalls);
+        Assert.Empty(setCalls);
+        Assert.True(engine.LcdOverdriveSupported);
+        Assert.False(engine.LcdOverdriveEnabled);
+        Assert.True(stateChangedCount >= 1);
+
+        // 2. Transient WMI null on resume -> keeps existing state rather than wiping it
+        engine.SetLcdOverdriveStateForTest(supported: true, enabled: true);
+        probeResult = null;
+        await engine.HandleResumeForTestAsync();
+        Assert.Equal(2, getCalls);
+        Assert.Empty(setCalls);
+        Assert.True(engine.LcdOverdriveSupported);
+        Assert.True(engine.LcdOverdriveEnabled);
+    }
+
+    // -------------------------------------------------------------------------
     // Test Doubles
     // -------------------------------------------------------------------------
 

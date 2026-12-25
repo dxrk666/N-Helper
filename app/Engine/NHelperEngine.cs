@@ -211,7 +211,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public bool IsFanModeLocked => AcerWmiManager.FansLockedForMode(CurrentProfile);
     public AppFanMode EffectiveFanMode => ResolveEffectiveFanMode(CurrentProfile, CurrentFanMode);
     public bool IsAcPower { get; private set; } = true;
-    public bool GpuMuxSupported { get; private set; } = true;
+    public bool GpuMuxSupported { get; private set; }
     public GpuMuxMode CurrentMuxMode { get; private set; } = GpuMuxMode.Hybrid;
     public bool WhisperModeEnabled { get; private set; }
     public RefreshMode CurrentRefreshMode { get; private set; } = RefreshMode.Auto;
@@ -224,7 +224,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public bool KeyboardAutoOffRefused { get; private set; }
     public bool IsKeyboardAutoOffAvailable => KeyboardAutoOffSupported && !KeyboardAutoOffRefused;
     public string CurrentDtsPreset { get; private set; } = "APO4-Automatic";
-    public bool DtsAvailable { get; private set; } = true;
+    public bool DtsAvailable { get; private set; }
     public bool BatteryLimit80Supported { get; private set; }
     public bool BatteryLimit80Enabled { get; private set; }
     public SystemInfoManager.BatteryHealthInfo? BatteryHealth { get; private set; }
@@ -263,6 +263,13 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<bool?>? GetCoolBoostOverrideForTest { get; set; }
     internal Func<bool, bool>? SetCoolBoostOverrideForTest { get; set; }
     internal Func<bool>? CoolBoostSupportedOverrideForTest { get; set; }
+    internal Func<(bool Supported, bool On)?>? GetLcdOverdriveOverrideForTest { get; set; }
+    internal Func<bool, bool>? SetLcdOverdriveOverrideForTest { get; set; }
+    internal void SetLcdOverdriveStateForTest(bool supported, bool enabled)
+    {
+        LcdOverdriveSupported = supported;
+        LcdOverdriveEnabled = supported && enabled;
+    }
     internal Func<bool, Task<bool>>? SetChargeLimitOverrideForTest { get; set; }
     internal Func<bool>? IsCalibrationActiveOverrideForTest { get; set; }
     internal Func<PowerProfile, bool, PowerProfile>? ClampModeOverrideForTest { get; set; }
@@ -1857,9 +1864,20 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public void SetLcdOverdrive(bool enable)
     {
+        if (!LcdOverdriveSupported)
+            return;
+
+        bool ok = SetLcdOverdriveOverrideForTest != null
+            ? SetLcdOverdriveOverrideForTest(enable)
+            : _previewMode || AcerWmiManager.SetLcdOverdrive(enable);
+
+        if (!ok)
+        {
+            Logger.Warn($"Engine: SetLcdOverdrive({enable}) failed or was refused by firmware; keeping LcdOverdriveEnabled={LcdOverdriveEnabled}.");
+            return;
+        }
+
         LcdOverdriveEnabled = enable;
-        if (!_previewMode)
-            AcerWmiManager.SetLcdOverdrive(enable);
         StateChanged?.Invoke();
     }
 
@@ -3296,7 +3314,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             }
 
             if (resumeApplied && !canceled && !IsDisposed && !token.IsCancellationRequested)
+            {
                 RestoreLightingOnResume();
+                RefreshLcdOverdriveReadOnlyOnResume();
+            }
 
             StateChanged?.Invoke();
         }
@@ -3304,6 +3325,40 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         catch (Exception ex)
         {
             Logger.Warn("Engine: resume recovery handler failed.", ex);
+        }
+    }
+
+    private void RefreshLcdOverdriveReadOnlyOnResume()
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        if (SkipHostSideEffectsForTest && GetLcdOverdriveOverrideForTest == null)
+            return;
+
+        try
+        {
+            var od = GetLcdOverdriveOverrideForTest != null
+                ? GetLcdOverdriveOverrideForTest()
+                : AcerWmiManager.GetLcdOverdrive();
+
+            if (!od.HasValue)
+                return;
+
+            var supported = od.Value.Supported;
+            var enabled = supported && od.Value.On;
+            if (LcdOverdriveSupported != supported || LcdOverdriveEnabled != enabled)
+            {
+                Logger.Info(
+                    $"Engine: LCD Overdrive synced on resume (supported={supported}, enabled={enabled}; " +
+                    $"was supported={LcdOverdriveSupported}, enabled={LcdOverdriveEnabled}).");
+                LcdOverdriveSupported = supported;
+                LcdOverdriveEnabled = enabled;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: read-only LCD Overdrive sync on resume failed.", ex);
         }
     }
 

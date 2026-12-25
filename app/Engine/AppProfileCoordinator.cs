@@ -375,7 +375,7 @@ internal sealed class AppProfileCoordinator : IDisposable
                 _appRuleTouchedRefresh = true;
                 _host.ApplyTemporaryRefreshRate(matched.RefreshHz);
             }
-            if (matched.LcdOverdrive.HasValue)
+            if (matched.LcdOverdrive.HasValue && _host.LcdOverdriveSupported)
                 _host.SetLcdOverdrive(matched.LcdOverdrive.Value);
             if (matched.WinKeyLock)
                 _host.SetWinKeyLock(true, showOsd: false);

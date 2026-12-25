@@ -908,8 +908,12 @@ public class UiHardeningTests
 
             // Part 1: Real visible on-screen popup anchored above the taskbar shifts Top upward when _batteryCard expands.
             using (var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true))
-            using (var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false))
             {
+                // Prime baseline secondary state (DDS + DTS active, battery care unsupported) so this test isolates _batteryCard expansion/collapse.
+                engine.ProbeSecondaryInitialHardwareStateForTestAsync(MakeDeps(batterySupported: false))
+                    .GetAwaiter().GetResult();
+
+                using var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false);
                 var batteryCard = GetPrivateField<Panel>(popup, "_batteryCard");
                 var primaryWa = Screen.PrimaryScreen!.WorkingArea;
 
@@ -1594,6 +1598,364 @@ public class UiHardeningTests
             NTheme.SetCaptureOverride(null);
             Loc.SetCaptureOverride(null);
         }
+    }
+
+    [Fact]
+    public void MainPopupForm_ExpandsCleanlyWhenGpuMuxAndDtsBecomeSupportedAfterProbe()
+    {
+        RunOnSta(() =>
+        {
+            static void PumpUntil(Func<bool> condition, int timeoutMs = 5000)
+            {
+                var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                while (!condition() && DateTime.UtcNow < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(10);
+                }
+                Assert.True(condition(), "Timed out waiting for async UI state update.");
+            }
+
+            static void AssertVisibleSectionsStackedWithoutOverlapOrClipping(MainPopupForm popup)
+            {
+                var header = GetPrivateField<Panel>(popup, "_headerPanel");
+                Panel[] orderedSections =
+                {
+                    GetPrivateField<Panel>(popup, "_secPerf"),
+                    GetPrivateField<Panel>(popup, "_secGpu"),
+                    GetPrivateField<Panel>(popup, "_secScreen"),
+                    GetPrivateField<Panel>(popup, "_secKbdAudio"),
+                    GetPrivateField<Panel>(popup, "_secBattery"),
+                    GetPrivateField<Panel>(popup, "_secFooter")
+                };
+
+                int prevBottom = header.Bottom;
+                foreach (var sec in orderedSections)
+                {
+                    if (!sec.Visible) continue;
+                    Assert.True(sec.Top >= prevBottom, $"Section overlaps previous section (top={sec.Top}, prevBottom={prevBottom}).");
+                    Assert.True(sec.Bottom <= popup.ClientSize.Height, $"Section clipped at bottom (bottom={sec.Bottom}, clientH={popup.ClientSize.Height}).");
+                    prevBottom = sec.Bottom;
+                }
+            }
+
+            static void AssertGeometryEventsNeverDip(
+                List<(string EventName, int Top, int Height, int Bottom)> events,
+                Rectangle wa,
+                int margin,
+                int initialBottom,
+                bool requireResizeEvent,
+                string waveLabel)
+            {
+                if (requireResizeEvent)
+                {
+                    Assert.Contains(events, ev => ev.EventName == "SizeChanged");
+                }
+
+                foreach (var ev in events)
+                {
+                    Assert.True(
+                        ev.Bottom <= wa.Bottom,
+                        $"{waveLabel} {ev.EventName} dipped below working area (Top={ev.Top}, Height={ev.Height}, Bottom={ev.Bottom}, wa.Bottom={wa.Bottom}).");
+                    if (ev.Height <= wa.Height - 2 * margin)
+                    {
+                        Assert.Equal(initialBottom, ev.Bottom);
+                    }
+                }
+            }
+
+            static BatteryHealthStatus? MakeFullBatterySupport() =>
+                BatteryCalibrationManager.ParseBatteryHealthStatus(
+                    new byte[] { 0, 0 }, (byte)0x03, new byte[] { 1, 0, 0, 0, 0 });
+
+            using var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: true);
+            Assert.False(engine.GpuMuxSupported);
+            Assert.False(engine.IsAdvancedOptimus);
+            Assert.False(engine.DtsAvailable);
+            Assert.False(engine.LcdOverdriveSupported);
+            Assert.False(engine.BatteryLimit80Supported);
+            Assert.False(engine.CalibrationSupported);
+
+            using var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false);
+            var secGpu = GetPrivateField<Panel>(popup, "_secGpu");
+            var tblGpu = GetPrivateField<TableLayoutPanel>(popup, "_tblGpu");
+            var btnGpuHybrid = GetPrivateField<NTileButton>(popup, "_btnGpuHybrid");
+            var btnGpuDiscrete = GetPrivateField<NTileButton>(popup, "_btnGpuDiscrete");
+            var btnGpuOptimus = GetPrivateField<NTileButton>(popup, "_btnGpuOptimus");
+            var btnWhisper = GetPrivateField<NTileButton>(popup, "_btnWhisper");
+            var secScreen = GetPrivateField<Panel>(popup, "_secScreen");
+            var tblScreen = GetPrivateField<TableLayoutPanel>(popup, "_tblScreen");
+            var btnOverdrive = GetPrivateField<NTileButton>(popup, "_btnOverdrive");
+            var secKbdAudio = GetPrivateField<Panel>(popup, "_secKbdAudio");
+            var lblDts = GetPrivateField<Label>(popup, "_lblDts");
+            var cmbDts = GetPrivateField<NComboBox>(popup, "_cmbDts");
+            var batteryCard = GetPrivateField<Panel>(popup, "_batteryCard");
+            var tglBat80 = GetPrivateField<NToggle>(popup, "_tglBat80");
+            var btnCalibrate = GetPrivateField<NTileButton>(popup, "_btnCalibrate");
+
+            var primaryWa = Screen.PrimaryScreen!.WorkingArea;
+            popup.ShowInTaskbar = false;
+            popup.StartPosition = FormStartPosition.Manual;
+            popup.Opacity = 0.0;
+            popup.Location = new Point(primaryWa.Left + 40, primaryWa.Top + 40);
+            popup.Show();
+
+            var geometryEvents = new List<(string EventName, int Top, int Height, int Bottom)>();
+            EventHandler onSizeChanged = (_, _) => geometryEvents.Add(("SizeChanged", popup.Top, popup.Height, popup.Bottom));
+            EventHandler onLocationChanged = (_, _) => geometryEvents.Add(("LocationChanged", popup.Top, popup.Height, popup.Bottom));
+
+            try
+            {
+                var wa = Screen.FromControl(popup).WorkingArea;
+                int margin = (int)Math.Round(10 * (popup.DeviceDpi > 0 ? popup.DeviceDpi / 96f : 1f));
+                popup.Location = new Point(
+                    Math.Max(wa.Left + margin, wa.Right - popup.Width - margin),
+                    Math.Max(wa.Top + margin, wa.Bottom - popup.Height - margin));
+
+                // Initial fail-closed state: only Whisper in GPU row; battery card & DTS hidden & disabled
+                Assert.True(secGpu.Visible);
+                Assert.Single(tblGpu.Controls);
+                Assert.Same(btnWhisper, tblGpu.GetControlFromPosition(0, 0));
+                Assert.False(btnGpuHybrid.Enabled);
+                Assert.False(btnGpuDiscrete.Enabled);
+                Assert.Null(btnOverdrive.Parent);
+                Assert.False(lblDts.Visible);
+                Assert.False(cmbDts.Visible);
+                Assert.False(cmbDts.Enabled);
+                Assert.False(batteryCard.Visible);
+                AssertVisibleSectionsStackedWithoutOverlapOrClipping(popup);
+
+                int initialHeight = popup.Height;
+                int initialTop = popup.Top;
+                int initialBottom = popup.Bottom;
+                int initialKbdHeight = secKbdAudio.Height;
+
+                popup.SizeChanged += onSizeChanged;
+                popup.LocationChanged += onLocationChanged;
+
+                // Wave 1: fast WMI probes discover GPU MUX, LCD Overdrive, Battery 80% + Calibration (DTS still unavailable)
+                var wave1Task = Task.Run(async () =>
+                {
+                    await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+                        new NHelperEngine.SecondaryHardwareProbeDeps(
+                            GetLcdOverdrive: () => (Supported: true, On: false),
+                            GetKeyboardBacklightState: () => (Brightness: 50, TimeoutSeconds: 30),
+                            GetBatteryHealthControlStatus: MakeFullBatterySupport,
+                            IsNvidiaDdsSupported: () => false,
+                            ReadGpuMuxAsync: () => Task.FromResult<GpuMuxState?>(new GpuMuxState(Mask: 3, Mode: 2)),
+                            ReadDtsCurrentPreset: () => null));
+                    ((IAppProfileHost)engine).NotifyStateChanged();
+                });
+                PumpUntilCompleted(wave1Task);
+                PumpUntil(() => batteryCard.Visible && tblGpu.Controls.Count == 3 && ReferenceEquals(btnOverdrive.Parent, tblScreen));
+
+                Assert.True(engine.GpuMuxSupported);
+                Assert.False(engine.IsAdvancedOptimus);
+                Assert.True(engine.LcdOverdriveSupported);
+                Assert.True(engine.BatteryLimit80Supported);
+                Assert.True(engine.CalibrationSupported);
+                Assert.False(engine.DtsAvailable);
+
+                Assert.Equal(3, tblGpu.Controls.Count);
+                Assert.Same(btnGpuHybrid, tblGpu.GetControlFromPosition(0, 0));
+                Assert.Same(btnGpuDiscrete, tblGpu.GetControlFromPosition(1, 0));
+                Assert.Same(btnWhisper, tblGpu.GetControlFromPosition(2, 0));
+                Assert.True(btnGpuHybrid.Enabled);
+                Assert.True(btnGpuDiscrete.Enabled);
+                Assert.True(btnGpuDiscrete.Active);
+                Assert.True(tblGpu.Bottom <= secGpu.Height);
+
+                Assert.True(secScreen.Visible);
+                Assert.Same(tblScreen, btnOverdrive.Parent);
+                Assert.True(tblScreen.Bottom <= secScreen.Height);
+
+                Assert.True(batteryCard.Visible);
+                Assert.True(tglBat80.Visible);
+                Assert.True(tglBat80.Enabled);
+                Assert.True(btnCalibrate.Visible);
+                Assert.True(btnCalibrate.Enabled);
+                Assert.True(tglBat80.Right <= btnCalibrate.Left);
+
+                Assert.False(lblDts.Visible);
+                Assert.False(cmbDts.Visible);
+                Assert.False(cmbDts.Enabled);
+
+                Assert.True(popup.Height > initialHeight);
+                int expectedWave1Top = MainPopupForm.ComputeAnchoredTop(initialTop, initialHeight, popup.Height, wa, margin);
+                Assert.Equal(expectedWave1Top, popup.Top);
+                if (popup.Height <= wa.Height - 2 * margin)
+                {
+                    Assert.Equal(initialBottom, popup.Bottom);
+                    Assert.True(popup.Bottom <= wa.Bottom);
+                }
+                AssertGeometryEventsNeverDip(geometryEvents, wa, margin, initialBottom, requireResizeEvent: true, "Wave 1");
+                AssertVisibleSectionsStackedWithoutOverlapOrClipping(popup);
+
+                int wave1Height = popup.Height;
+                int wave1Top = popup.Top;
+                geometryEvents.Clear();
+
+                // Wave 2: delayed DTS probe arrives and expands the keyboard/audio section atomically
+                var wave2Task = Task.Run(async () =>
+                {
+                    await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+                        new NHelperEngine.SecondaryHardwareProbeDeps(
+                            GetLcdOverdrive: () => (Supported: true, On: false),
+                            GetKeyboardBacklightState: () => (Brightness: 50, TimeoutSeconds: 30),
+                            GetBatteryHealthControlStatus: MakeFullBatterySupport,
+                            IsNvidiaDdsSupported: () => false,
+                            ReadGpuMuxAsync: () => Task.FromResult<GpuMuxState?>(new GpuMuxState(Mask: 3, Mode: 2)),
+                            ReadDtsCurrentPreset: () => "APO4-Game3"));
+                    ((IAppProfileHost)engine).NotifyStateChanged();
+                });
+                PumpUntilCompleted(wave2Task);
+                PumpUntil(() => lblDts.Visible && cmbDts.Visible && popup.Height > wave1Height);
+
+                Assert.True(engine.DtsAvailable);
+                Assert.Equal("APO4-Game3", engine.CurrentDtsPreset);
+                Assert.True(lblDts.Visible);
+                Assert.True(cmbDts.Visible);
+                Assert.True(cmbDts.Enabled);
+                Assert.True(secKbdAudio.Height > initialKbdHeight);
+                Assert.True(cmbDts.Bottom <= secKbdAudio.Height);
+
+                Assert.True(popup.Height > wave1Height);
+                int expectedWave2Top = MainPopupForm.ComputeAnchoredTop(wave1Top, wave1Height, popup.Height, wa, margin);
+                Assert.Equal(expectedWave2Top, popup.Top);
+                if (popup.Height <= wa.Height - 2 * margin)
+                {
+                    Assert.Equal(initialBottom, popup.Bottom);
+                    Assert.True(popup.Bottom <= wa.Bottom);
+                }
+                AssertGeometryEventsNeverDip(geometryEvents, wa, margin, initialBottom, requireResizeEvent: true, "Wave 2");
+                AssertVisibleSectionsStackedWithoutOverlapOrClipping(popup);
+
+                geometryEvents.Clear();
+
+                // Wave 3: Advanced Optimus (DDS) switch replaces GPU row cleanly with [Optimus, Whisper]
+                var wave3Task = Task.Run(async () =>
+                {
+                    await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+                        new NHelperEngine.SecondaryHardwareProbeDeps(
+                            GetLcdOverdrive: () => (Supported: true, On: false),
+                            GetKeyboardBacklightState: () => (Brightness: 50, TimeoutSeconds: 30),
+                            GetBatteryHealthControlStatus: MakeFullBatterySupport,
+                            IsNvidiaDdsSupported: () => true,
+                            ReadDtsCurrentPreset: () => "APO4-Game3"));
+                    ((IAppProfileHost)engine).NotifyStateChanged();
+                });
+                PumpUntilCompleted(wave3Task);
+                PumpUntil(() => tblGpu.Controls.Count == 2 && ReferenceEquals(tblGpu.GetControlFromPosition(0, 0), btnGpuOptimus));
+
+                Assert.False(engine.GpuMuxSupported);
+                Assert.True(engine.IsAdvancedOptimus);
+                Assert.Equal(2, tblGpu.Controls.Count);
+                Assert.Same(btnGpuOptimus, tblGpu.GetControlFromPosition(0, 0));
+                Assert.Same(btnWhisper, tblGpu.GetControlFromPosition(1, 0));
+                Assert.True(btnGpuOptimus.Active);
+                Assert.True(tblGpu.Bottom <= secGpu.Height);
+                AssertGeometryEventsNeverDip(geometryEvents, wa, margin, initialBottom, requireResizeEvent: false, "Wave 3");
+                AssertVisibleSectionsStackedWithoutOverlapOrClipping(popup);
+            }
+            finally
+            {
+                popup.SizeChanged -= onSizeChanged;
+                popup.LocationChanged -= onLocationChanged;
+                popup.Hide();
+            }
+        });
+    }
+
+    [Fact]
+    public void ExtraForm_AsyncBootLogoProbe_GatesButtonAndSurvivesRapidDispose()
+    {
+        RunOnSta(() =>
+        {
+            static void PumpUntil(Func<bool> condition, int timeoutMs = 5000)
+            {
+                var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                while (!condition() && DateTime.UtcNow < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(10);
+                }
+                Assert.True(condition(), "Timed out waiting for async BootLogo probe UI update.");
+            }
+
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange);
+
+            // Case 1 (unsupported) & Case 2 (supported)
+            using (var extra = new ExtraForm(engine, () => { }))
+            {
+                _ = extra.Handle;
+                Assert.True(extra.IsHandleCreated);
+
+                var btnBootLogo = GetPrivateField<NTileButton>(extra, "_btnBootLogo");
+                var toolTip = GetPrivateField<ToolTip>(extra, "_toolTip");
+
+                extra.BootLogoSupportReaderOverride = () => false;
+                var unsupportedTask = extra.RefreshBootLogoSupportAsync();
+                PumpUntilCompleted(unsupportedTask);
+                PumpUntil(() =>
+                    !btnBootLogo.Enabled &&
+                    string.Equals(toolTip.GetToolTip(btnBootLogo), Loc.Get("NH_TipBootLogoUnsupported"), StringComparison.Ordinal));
+
+                Assert.False(btnBootLogo.Enabled);
+                Assert.Equal(Loc.Get("NH_TipBootLogoUnsupported"), toolTip.GetToolTip(btnBootLogo));
+
+                // Localization refresh preserves unsupported tooltip while unsupported
+                extra.ApplyLocalization();
+                Assert.False(btnBootLogo.Enabled);
+                Assert.Equal(Loc.Get("NH_TipBootLogoUnsupported"), toolTip.GetToolTip(btnBootLogo));
+
+                extra.BootLogoSupportReaderOverride = () => true;
+                var supportedTask = extra.RefreshBootLogoSupportAsync();
+                PumpUntilCompleted(supportedTask);
+                PumpUntil(() =>
+                    btnBootLogo.Enabled &&
+                    string.Equals(toolTip.GetToolTip(btnBootLogo), Loc.Get("NH_TipBootLogo"), StringComparison.Ordinal));
+
+                Assert.True(btnBootLogo.Enabled);
+                Assert.Equal(Loc.Get("NH_TipBootLogo"), toolTip.GetToolTip(btnBootLogo));
+            }
+
+            // Case 3: rapid close & dispose while background probe is still running
+            using var probeStarted = new ManualResetEventSlim();
+            using var allowProbeFinish = new ManualResetEventSlim();
+            var rapidExtra = new ExtraForm(engine, () => { });
+            rapidExtra.ShowInTaskbar = false;
+            rapidExtra.StartPosition = FormStartPosition.Manual;
+            rapidExtra.Opacity = 0.0;
+            rapidExtra.Location = new Point(-32000, -32000);
+            rapidExtra.Show();
+            try
+            {
+                rapidExtra.BootLogoSupportReaderOverride = () =>
+                {
+                    probeStarted.Set();
+                    Assert.True(allowProbeFinish.Wait(TimeSpan.FromSeconds(5)));
+                    return true;
+                };
+
+                var midProbeTask = rapidExtra.RefreshBootLogoSupportAsync();
+                Assert.True(probeStarted.Wait(TimeSpan.FromSeconds(5)));
+
+                rapidExtra.Close();
+                rapidExtra.Dispose();
+                Assert.True(rapidExtra.IsDisposed);
+
+                allowProbeFinish.Set();
+                PumpUntilCompleted(midProbeTask);
+                Application.DoEvents();
+                Assert.True(midProbeTask.IsCompletedSuccessfully);
+            }
+            finally
+            {
+                allowProbeFinish.Set();
+                if (!rapidExtra.IsDisposed)
+                    rapidExtra.Dispose();
+            }
+        });
     }
 
     private static void PumpUntilCompleted(Task task, int timeoutMs = 5000)

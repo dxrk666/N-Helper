@@ -53,6 +53,19 @@ public sealed record AcerSmbios(
 
     public static AcerSmbios Empty { get; } = new(null, null, Array.Empty<AcerSmbiosRecord>(), Array.Empty<AcerHotkeyRecord>());
 
+    /// <summary>Major version byte from SMBIOS Type 0xAC[4], if present.</summary>
+    public byte? GamingVersionMajor => GamingMajor;
+
+    /// <summary>Minor version byte from SMBIOS Type 0xAC[5], if present.</summary>
+    public byte? GamingVersionMinor => GamingMinor;
+
+    /// <summary>
+    /// True on SMBIOS gaming interface &gt;= 2.96 (bytes 02 60 or major &gt; 2), where
+    /// <c>Get/SetGamingMiscSetting(0x06)</c> uses the 2-bit POST Animation + Boot Sound Mute table.
+    /// </summary>
+    public bool SupportsBootSoundMute =>
+        GamingVersionMajor > 2 || (GamingVersionMajor == 2 && GamingVersionMinor >= 0x60);
+
     /// <summary>E.g. 2.83 on an AN515-57 (bytes 02 53).</summary>
     public double? GamingVersion =>
         GamingMajor is { } major && GamingMinor is { } minor ? major + minor / 100.0 : null;

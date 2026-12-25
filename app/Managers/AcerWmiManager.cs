@@ -221,6 +221,12 @@ public static class AcerWmiManager
 
     public static bool SetLcdOverdrive(bool on) => DisplayMux.SetLcdOverdrive(on);
 
+    public static (bool AnimationEnabled, bool SoundMuted)? GetBootSound(bool supportsMute) =>
+        DisplayMux.GetBootSound(supportsMute);
+
+    public static bool SetBootSound(bool animationEnabled, bool soundMuted, bool supportsMute) =>
+        DisplayMux.SetBootSound(animationEnabled, soundMuted, supportsMute);
+
     public static Task<(byte Mask, byte Mode)?> ReadGpuMuxAsync() =>
         DisplayMux.ReadGpuMuxAsync();
 

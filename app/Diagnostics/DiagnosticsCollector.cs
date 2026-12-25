@@ -700,7 +700,6 @@ public static class DiagnosticsCollector
                            $"LastPowerMode={Text(settings, "LastPowerMode")}, " +
                            $"LastFanMode={Text(settings, "LastFanMode")}, " +
                            $"RefreshMode={Text(settings, "RefreshMode")}, " +
-                           $"LcdOverdriveRefused={Text(settings, "LcdOverdriveRefused")}, " +
                            $"KbTimeoutRefused={Text(settings, "KbTimeoutRefused")}");
 
         builder.AppendLine($"Log files included: {logCount}");

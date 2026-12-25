@@ -1423,13 +1423,20 @@ public sealed class MainPopupForm : NForm
             if (ClientSize != targetSize)
             {
                 int prevHeight = Height;
-                ClientSize = targetSize;
-                if (Visible && !IsDisposed && Height != prevHeight && Location.X > -10000 && Location.Y > -10000)
+                int chromeW = Width - ClientSize.Width;
+                int chromeH = Height - ClientSize.Height;
+                int newWidth = targetSize.Width + chromeW;
+                int newHeight = targetSize.Height + chromeH;
+
+                if (Visible && !IsDisposed && newHeight != prevHeight && Location.X > -10000 && Location.Y > -10000)
                 {
                     var wa = Screen.FromControl(this).WorkingArea;
-                    int targetTop = ComputeAnchoredTop(Top, prevHeight, Height, wa, S(10));
-                    if (Top != targetTop)
-                        Top = targetTop;
+                    int targetTop = ComputeAnchoredTop(Top, prevHeight, newHeight, wa, S(10));
+                    SetBounds(Left, targetTop, newWidth, newHeight);
+                }
+                else
+                {
+                    ClientSize = targetSize;
                 }
             }
 

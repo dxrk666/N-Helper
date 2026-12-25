@@ -45,6 +45,60 @@ internal static class AcerWmiProtocol
 
     public static ulong GpuMuxPayload(byte mode) => GpuMuxSetting | ((ulong)mode << 8);
 
+    // Get/SetGamingMiscSetting(0x06): POST Animation & Boot Sound.
+    // Legacy (SMBIOS < 2.96): 0 = off, 1 = on.
+    // 2-bit (SMBIOS >= 2.96): 0 = anim OFF + muted, 1 = anim ON + unmuted, 2 = anim ON + muted, 3 = anim OFF + unmuted.
+    public const uint BootSoundSetting = 0x06;
+    private static readonly ulong[] BootSound296EncodeTable = { 3UL, 0UL, 1UL, 2UL };
+
+    /// <summary>
+    /// Decodes <c>GetGamingMiscSetting(0x06)</c> into POST animation and boot sound mute flags.
+    /// Requires status low byte <c>(output &amp; 0xFF) == 0</c> and <c>(output &gt;&gt; 8) &lt; 4</c>.
+    /// </summary>
+    public static bool TryDecodeBootSound(
+        ulong output,
+        bool supportsMute,
+        out bool animationEnabled,
+        out bool soundMuted)
+    {
+        if ((output & ByteMask) != 0)
+        {
+            animationEnabled = false;
+            soundMuted = false;
+            return false;
+        }
+
+        var val = output >> 8;
+        if (val >= 4)
+        {
+            animationEnabled = false;
+            soundMuted = false;
+            return false;
+        }
+
+        if (!supportsMute)
+        {
+            animationEnabled = val == 1;
+            soundMuted = !animationEnabled;
+            return true;
+        }
+
+        animationEnabled = val is 1 or 2;
+        soundMuted = val is 0 or 2;
+        return true;
+    }
+
+    /// <summary>
+    /// Encodes POST animation and boot sound mute flags into a <c>SetGamingMiscSetting(0x06)</c> payload.
+    /// </summary>
+    public static ulong BootSoundPayload(bool animationEnabled, bool soundMuted, bool supportsMute)
+    {
+        ulong val = supportsMute
+            ? BootSound296EncodeTable[(animationEnabled ? 2 : 0) + (soundMuted ? 1 : 0)]
+            : (animationEnabled ? 1UL : 0UL);
+        return ((val & 3UL) << 8) | BootSoundSetting;
+    }
+
     // CoolBoost, where APGeAction function 7 is it (marker 1): sub-function 2 reads the state from
     // byte 1, and a set carries it in byte 2.
     public const uint CoolBoostRead = 0x0207;

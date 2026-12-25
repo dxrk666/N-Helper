@@ -821,7 +821,7 @@ public static class DisplayManager
         ApplyDisplay(gdi, IsOnAc());
     }
 
-    /// <summary>Auto for one display: the chosen rate on AC, 60 Hz on battery.</summary>
+    /// <summary>Auto for one display: the chosen rate on AC, or the best battery-saving rate on DC.</summary>
     public static void SetAuto(string? gdiDeviceName = null)
     {
         var gdi = ResolveGdi(gdiDeviceName);
@@ -937,15 +937,65 @@ public static class DisplayManager
         ApplyFor(display, isAcPower);
     }
 
+    /// <summary>
+    /// Selects the target refresh rate for <see cref="RefreshMode.Auto"/>.
+    /// On AC, honors <paramref name="chosenAcHz"/> when set, otherwise the highest supported rate.
+    /// On battery (DC), prefers 60 Hz when offered, else the highest supported rate &lt;= 60 Hz,
+    /// else the lowest supported rate, falling back to 60 Hz only when <paramref name="rates"/> is empty.
+    /// </summary>
+    internal static int SelectAutoRefreshRate(IReadOnlyList<int> rates, bool isAcPower, int chosenAcHz)
+    {
+        if (isAcPower)
+        {
+            if (chosenAcHz > 0)
+                return chosenAcHz;
+
+            int maxRate = 0;
+            if (rates is not null)
+            {
+                foreach (var hz in rates)
+                {
+                    if (hz > maxRate)
+                        maxRate = hz;
+                }
+            }
+            return maxRate;
+        }
+
+        if (rates is null || rates.Count == 0)
+            return 60;
+
+        int bestAtOrBelow60 = 0;
+        int lowestPositive = 0;
+        foreach (var hz in rates)
+        {
+            if (hz <= 0) continue;
+            if (hz == 60) return 60;
+            if (hz < 60 && hz > bestAtOrBelow60)
+                bestAtOrBelow60 = hz;
+            if (lowestPositive == 0 || hz < lowestPositive)
+                lowestPositive = hz;
+        }
+
+        if (bestAtOrBelow60 > 0)
+            return bestAtOrBelow60;
+        if (lowestPositive > 0)
+            return lowestPositive;
+        return 60;
+    }
+
     private static void ApplyFor(DisplayTarget display, bool isAcPower)
     {
         var mode = GetMode(display.GdiName);
         var chosen = GetChosenRefreshRate(display.GdiName);
         var max = display.Rates.Count > 0 ? display.Rates.Max() : display.CurrentHz;
 
-        var targetHz = mode == RefreshMode.Auto && !isAcPower
-            ? 60
+        var targetHz = mode == RefreshMode.Auto
+            ? SelectAutoRefreshRate(display.Rates, isAcPower, chosen)
             : chosen > 0 ? chosen : max;
+
+        if (targetHz <= 0)
+            targetHz = max;
 
         ApplyRefreshRate(display, targetHz, mode);
     }

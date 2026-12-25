@@ -25,6 +25,7 @@ internal static class NvidiaDds
     private static bool _probed;
     private static bool? _supported;
     private static bool _sleepSkipLogged;
+    private static bool _transientFailureLogged;
 
     /// <summary>
     /// true = DDS confirmed; false = nvcpl answered but has no DDS; null = it could not be asked
@@ -45,36 +46,55 @@ internal static class NvidiaDds
                 return null;
             }
 
-            _probed = true;
+            var path = ResolveNvCplPath();
+            if (path is null)
+            {
+                Logger.Info("NVIDIA DDS: nvcpl.dll was not found.");
+                _supported = null;
+                _probed = true;
+                return null;
+            }
 
+            bool logDetails = !_transientFailureLogged;
+            bool? result;
             try
             {
-                _supported = Probe();
+                result = Probe(path, logDetails);
             }
             catch (Exception ex)
             {
-                Logger.Warn("NVIDIA DDS: the probe failed.", ex);
-                _supported = null;
+                if (logDetails)
+                    Logger.Warn("NVIDIA DDS: the probe failed.", ex);
+                result = null;
             }
 
-            Logger.Info($"NVIDIA DDS: {(_supported switch { true => "supported", false => "not supported", _ => "not detected" })}.");
-            return _supported;
+            if (result.HasValue)
+            {
+                _supported = result.Value;
+                _probed = true;
+                _transientFailureLogged = false;
+                Logger.Info($"NVIDIA DDS: {(result.Value ? "supported" : "not supported")}.");
+                return _supported;
+            }
+
+            // nvcpl.dll exists on disk, so a null result may be transient (e.g. driver update/reset).
+            // Leave _probed = false to allow later retries without spamming logs on repeated failures.
+            if (!_transientFailureLogged)
+            {
+                _transientFailureLogged = true;
+                Logger.Info("NVIDIA DDS: probe returned no definitive answer; will allow retry later.");
+            }
+            return null;
         }
     }
 
-    private static bool? Probe()
+    private static bool? Probe(string path, bool logFailures)
     {
-        var path = ResolveNvCplPath();
-        if (path is null)
-        {
-            Logger.Info("NVIDIA DDS: nvcpl.dll was not found.");
-            return null;
-        }
-
         var module = LoadLibraryA(path);
         if (module == IntPtr.Zero)
         {
-            Logger.Info($"NVIDIA DDS: nvcpl.dll could not be loaded from {path}.");
+            if (logFailures)
+                Logger.Info($"NVIDIA DDS: nvcpl.dll could not be loaded from {path}.");
             return null;
         }
 
@@ -84,7 +104,8 @@ internal static class NvidiaDds
             var getInfoPtr = GetProcAddress(module, "NvCplApiGetInfo");
             if (initPtr == IntPtr.Zero || getInfoPtr == IntPtr.Zero)
             {
-                Logger.Info("NVIDIA DDS: the NvCplApi exports are not present.");
+                if (logFailures)
+                    Logger.Info("NVIDIA DDS: the NvCplApi exports are not present.");
                 return null;
             }
 
@@ -97,7 +118,8 @@ internal static class NvidiaDds
 
             if (init() != 0)
             {
-                Logger.Info("NVIDIA DDS: NvCplApiInit was refused.");
+                if (logFailures)
+                    Logger.Info("NVIDIA DDS: NvCplApiInit was refused.");
                 return null;
             }
 
@@ -111,7 +133,8 @@ internal static class NvidiaDds
 
                     if (getInfo(InfoTypeDdsStatus, 0, data, ref size) != 0)
                     {
-                        Logger.Info("NVIDIA DDS: NvCplApiGetInfo(0x17) did not answer.");
+                        if (logFailures)
+                            Logger.Info("NVIDIA DDS: NvCplApiGetInfo(0x17) did not answer.");
                         return null;
                     }
 
