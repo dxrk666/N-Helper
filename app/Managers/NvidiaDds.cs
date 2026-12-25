@@ -27,6 +27,35 @@ internal static class NvidiaDds
     private static bool _sleepSkipLogged;
     private static bool _transientFailureLogged;
 
+    internal static Func<bool>? IsGpuAsleepOverrideForTest { get; set; }
+    internal static Func<string?>? ResolveNvCplPathOverrideForTest { get; set; }
+    internal static Func<string, bool, bool?>? ProbeOverrideForTest { get; set; }
+
+    /// <summary>
+    /// True once a definitive probe result has been latched (DDS confirmed true/false, or
+    /// <c>nvcpl.dll</c> absent on disk). False before probing or after a retryable D3-sleep
+    /// or transient driver failure.
+    /// </summary>
+    internal static bool HasDefinitiveResult
+    {
+        get
+        {
+            lock (Gate)
+                return _probed;
+        }
+    }
+
+    internal static void ResetForTest()
+    {
+        lock (Gate)
+        {
+            _probed = false;
+            _supported = null;
+            _sleepSkipLogged = false;
+            _transientFailureLogged = false;
+        }
+    }
+
     /// <summary>
     /// true = DDS confirmed; false = nvcpl answered but has no DDS; null = it could not be asked
     /// (no nvcpl.dll, no exports, GPU asleep in D3, or the call failed). Only <c>true</c> hides the BIOS MUX.
@@ -36,7 +65,10 @@ internal static class NvidiaDds
         lock (Gate)
         {
             if (_probed) return _supported;
-            if (GpuPowerState.IsAsleep)
+            bool gpuAsleep = IsGpuAsleepOverrideForTest != null
+                ? IsGpuAsleepOverrideForTest()
+                : GpuPowerState.IsAsleep;
+            if (gpuAsleep)
             {
                 if (!_sleepSkipLogged)
                 {
@@ -46,7 +78,9 @@ internal static class NvidiaDds
                 return null;
             }
 
-            var path = ResolveNvCplPath();
+            var path = ResolveNvCplPathOverrideForTest != null
+                ? ResolveNvCplPathOverrideForTest()
+                : ResolveNvCplPath();
             if (path is null)
             {
                 Logger.Info("NVIDIA DDS: nvcpl.dll was not found.");
@@ -59,7 +93,9 @@ internal static class NvidiaDds
             bool? result;
             try
             {
-                result = Probe(path, logDetails);
+                result = ProbeOverrideForTest != null
+                    ? ProbeOverrideForTest(path, logDetails)
+                    : Probe(path, logDetails);
             }
             catch (Exception ex)
             {

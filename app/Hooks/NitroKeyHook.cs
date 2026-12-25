@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -264,6 +265,62 @@ public partial class NitroKeyHook : IDisposable
         _ => AcerRawHidEventKind.None
     };
 
+    internal delegate void RawHidReportVisitor(ReadOnlySpan<byte> report);
+
+    /// <summary>
+    /// Parses a complete <c>RAWINPUT</c> buffer (<c>RAWINPUTHEADER</c> followed by <c>RAWHID</c>)
+    /// using unsigned 64-bit bounds arithmetic so malformed or huge <c>dwSizeHid</c>, <c>dwCount</c>,
+    /// or <c>headerSize</c> values cannot overflow signed <c>int</c> indexing.
+    /// </summary>
+    internal static void EnumerateRawHidReports(
+        ReadOnlySpan<byte> buffer,
+        uint headerSize,
+        RawHidReportVisitor onReport)
+    {
+        ArgumentNullException.ThrowIfNull(onReport);
+
+        // RAWHID is two DWORDs (dwSizeHid, dwCount), then bRawData.
+        const ulong DataOffset = 8;
+        ulong bufferLength = (ulong)buffer.Length;
+        if (headerSize < 4 || bufferLength < 4)
+            return;
+
+        if (BinaryPrimitives.ReadUInt32LittleEndian(buffer) != RimTypeHid)
+            return;
+
+        ulong reportOffset = (ulong)headerSize + DataOffset;
+        if (bufferLength < reportOffset || bufferLength - reportOffset < 2UL)
+            return;
+
+        uint dwSizeHid = BinaryPrimitives.ReadUInt32LittleEndian(buffer.Slice((int)headerSize, 4));
+        uint dwCount = BinaryPrimitives.ReadUInt32LittleEndian(buffer.Slice((int)headerSize + 4, 4));
+
+        if (dwSizeHid >= 2 && dwCount >= 1)
+        {
+            ulong sizeHid = dwSizeHid;
+            ulong available = bufferLength - reportOffset;
+            if (sizeHid > available)
+                return;
+
+            for (ulong i = 0; i < dwCount; i++)
+            {
+                ulong byteOffset = i * sizeHid;
+                if (byteOffset > available - sizeHid)
+                    break;
+
+                ulong offset = reportOffset + byteOffset;
+                if (offset > bufferLength || sizeHid > bufferLength - offset)
+                    break;
+
+                onReport(buffer.Slice((int)offset, (int)sizeHid));
+            }
+        }
+        else
+        {
+            onReport(buffer.Slice((int)reportOffset, (int)(bufferLength - reportOffset)));
+        }
+    }
+
     /// <summary>
     /// A raw-input buffer is the header followed by RAWHID: its sizes, then one or more reports.
     /// </summary>
@@ -275,30 +332,10 @@ public partial class NitroKeyHook : IDisposable
             return;
 
         var buffer = new byte[size];
-        if (GetRawInputData(handle, RidInput, buffer, ref size, headerSize) != size) return;
-        if (BitConverter.ToUInt32(buffer, 0) != RimTypeHid) return;
+        if (GetRawInputData(handle, RidInput, buffer, ref size, headerSize) != size || size > (uint)buffer.Length)
+            return;
 
-        // RAWHID is two DWORDs (dwSizeHid, dwCount), then bRawData.
-        const int DataOffset = 8;
-        var reportOffset = (int)headerSize + DataOffset;
-        if (size < reportOffset + 2) return;
-
-        var dwSizeHid = BitConverter.ToUInt32(buffer, (int)headerSize);
-        var dwCount = BitConverter.ToUInt32(buffer, (int)headerSize + 4);
-
-        if (dwSizeHid >= 2 && dwCount >= 1)
-        {
-            for (uint i = 0; i < dwCount; i++)
-            {
-                var offset = reportOffset + (int)(i * dwSizeHid);
-                if (offset < reportOffset || offset + (int)dwSizeHid > size) break;
-                DispatchGamingHidReport(buffer.AsSpan(offset, (int)dwSizeHid));
-            }
-        }
-        else
-        {
-            DispatchGamingHidReport(buffer.AsSpan(reportOffset, (int)size - reportOffset));
-        }
+        EnumerateRawHidReports(buffer.AsSpan(0, (int)size), headerSize, DispatchGamingHidReport);
     }
 
     private void DispatchGamingHidReport(ReadOnlySpan<byte> report)

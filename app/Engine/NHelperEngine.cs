@@ -274,7 +274,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<bool>? IsCalibrationActiveOverrideForTest { get; set; }
     internal Func<PowerProfile, bool, PowerProfile>? ClampModeOverrideForTest { get; set; }
     internal Func<DynamicPowerLimitsRefreshResult>? RefreshDynamicPowerLimitsOverrideForTest { get; set; }
-    internal Func<PowerProfile, Task<bool>>? EnsureGpuClocksOverrideForTest { get; set; }
+    internal Func<PowerProfile, Task<GpuClockEnsureResult>>? EnsureGpuClocksOverrideForTest { get; set; }
+    internal Func<bool>? ResumeGpuAsleepOverrideForTest { get; set; }
+    internal Func<bool>? ResumeNvidiaDdsHasDefinitiveResultOverrideForTest { get; set; }
+    internal Func<bool?>? ResumeNvidiaDdsIsSupportedOverrideForTest { get; set; }
     internal int DynamicPowerLimitCoalesceMsForTest { get; set; } = DefaultDynamicPowerLimitCoalesceMs;
     internal int BacklightSyncCoalesceMsForTest { get; set; } = DefaultBacklightSyncCoalesceMs;
     internal int PostModeLightingDelayMsForTest { get; set; } = 2000;
@@ -2610,7 +2613,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     void ITelemetryHost.UpdateAcPower(bool isAcPower) => IsAcPower = isAcPower;
 
-    Task<bool> ITelemetryHost.TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
+    Task<GpuClockEnsureResult> ITelemetryHost.TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
         TryRunGpuClockWatchdogAsync(cancellationToken);
 
     Task ITelemetryHost.HandleTelemetrySnapshotAsync(
@@ -2633,26 +2636,26 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         SafeInvokeStateChanged();
     }
 
-    internal async Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken = default)
+    internal async Task<GpuClockEnsureResult> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken = default)
     {
         if ((IsPreviewMode && EnsureGpuClocksOverrideForTest == null) ||
             IsDisposed ||
             cancellationToken.IsCancellationRequested ||
             _stopToken.IsCancellationRequested)
         {
-            return false;
+            return GpuClockEnsureResult.Skipped;
         }
 
         if (EnsureGpuClocksOverrideForTest == null && _gpuManager == null)
-            return false;
+            return GpuClockEnsureResult.Skipped;
 
         if (!await _powerGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
-            return false;
+            return GpuClockEnsureResult.Skipped;
 
         try
         {
             if (IsDisposed || cancellationToken.IsCancellationRequested || _stopToken.IsCancellationRequested)
-                return false;
+                return GpuClockEnsureResult.Skipped;
 
             var profile = CurrentProfile;
             if (EnsureGpuClocksOverrideForTest != null)
@@ -2660,7 +2663,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
             var gpuManager = _gpuManager;
             if (gpuManager == null || gpuManager.IsGpuSleeping)
-                return false;
+                return GpuClockEnsureResult.Skipped;
 
             return await gpuManager.EnsureClocksAppliedAsync(profile).ConfigureAwait(false);
         }
@@ -3313,19 +3316,73 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 }
             }
 
+            bool ddsChanged = false;
             if (resumeApplied && !canceled && !IsDisposed && !token.IsCancellationRequested)
             {
                 RestoreLightingOnResume();
                 RefreshLcdOverdriveReadOnlyOnResume();
+                ddsChanged = ReprobeNvidiaDdsIfPendingOnResume();
             }
 
-            StateChanged?.Invoke();
+            if (!ddsChanged)
+                SafeInvokeStateChanged();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             Logger.Warn("Engine: resume recovery handler failed.", ex);
         }
+    }
+
+    private bool ReprobeNvidiaDdsIfPendingOnResume()
+    {
+        if (!HasNvidiaGpu || IsDisposed || _stopToken.IsCancellationRequested)
+            return false;
+
+        if (SkipHostSideEffectsForTest &&
+            ResumeNvidiaDdsIsSupportedOverrideForTest == null &&
+            ResumeNvidiaDdsHasDefinitiveResultOverrideForTest == null &&
+            ResumeGpuAsleepOverrideForTest == null)
+        {
+            return false;
+        }
+
+        if (IsAdvancedOptimus)
+            return false;
+
+        bool hasDefinitiveResult = ResumeNvidiaDdsHasDefinitiveResultOverrideForTest != null
+            ? ResumeNvidiaDdsHasDefinitiveResultOverrideForTest()
+            : NvidiaDds.HasDefinitiveResult;
+        if (hasDefinitiveResult)
+            return false;
+
+        bool gpuAsleep = ResumeGpuAsleepOverrideForTest != null
+            ? ResumeGpuAsleepOverrideForTest()
+            : GpuPowerState.IsAsleep;
+        if (gpuAsleep)
+            return false;
+
+        try
+        {
+            var ddsSupported = ResumeNvidiaDdsIsSupportedOverrideForTest != null
+                ? ResumeNvidiaDdsIsSupportedOverrideForTest()
+                : NvidiaDds.IsSupported();
+
+            if (ddsSupported == true)
+            {
+                IsAdvancedOptimus = true;
+                GpuMuxSupported = false;
+                Logger.Info("Engine: NVIDIA DDS (Advanced Optimus) confirmed on resume; hiding BIOS MUX.");
+                SafeInvokeStateChanged();
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Engine: NVIDIA DDS re-probe on resume failed.", ex);
+        }
+
+        return false;
     }
 
     private void RefreshLcdOverdriveReadOnlyOnResume()

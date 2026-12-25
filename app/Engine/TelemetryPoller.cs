@@ -52,7 +52,7 @@ internal interface ITelemetryHost
     long CalibrationStateVersion { get; }
 
     void UpdateAcPower(bool isAcPower);
-    Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken);
+    Task<GpuClockEnsureResult> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken);
     Task HandleTelemetrySnapshotAsync(
         NTelemetrySnapshot snapshot,
         CancellationToken cancellationToken,
@@ -78,13 +78,18 @@ internal sealed class TelemetryPoller : IDisposable
 
     internal Func<AmdExtendedTelemetry>? ReadAmdExtendedTelemetryOverrideForTest { get; set; }
     internal Func<long>? TickCountMsProviderForTest { get; set; }
-    internal Func<PowerProfile, Task<bool>>? EnsureGpuClocksOverrideForTest { get; set; }
+    internal Func<PowerProfile, Task<GpuClockEnsureResult>>? EnsureGpuClocksOverrideForTest { get; set; }
     internal Func<bool>? IsGpuClockWatchdogNeededOverrideForTest { get; set; }
     internal Func<bool>? IsGpuSleepingOverrideForTest { get; set; }
     internal Func<BatteryHealthStatus?>? GetBatteryHealthControlStatusOverrideForTest { get; set; }
     internal Func<bool>? IsAcPowerOverrideForTest { get; set; }
     internal bool UseHostGpuWatchdogForTest { get; set; }
     internal bool SkipExternalProbesForTest { get; set; }
+
+    internal static bool ShouldAdvanceGpuWatchdogCooldown(GpuClockEnsureResult outcome) =>
+        outcome is GpuClockEnsureResult.Applied
+            or GpuClockEnsureResult.NotNeeded
+            or GpuClockEnsureResult.NvapiError;
 
     public TelemetryPoller(ITelemetryHost host, CancellationToken stopToken)
     {
@@ -275,10 +280,10 @@ internal sealed class TelemetryPoller : IDisposable
                 {
                     try
                     {
-                        bool applied = EnsureGpuClocksOverrideForTest != null
+                        var outcome = EnsureGpuClocksOverrideForTest != null
                             ? await EnsureGpuClocksOverrideForTest(_host.CurrentProfile).ConfigureAwait(false)
                             : await _host.TryRunGpuClockWatchdogAsync(_stopToken).ConfigureAwait(false);
-                        if (applied)
+                        if (ShouldAdvanceGpuWatchdogCooldown(outcome))
                             Volatile.Write(ref _lastGpuClockWatchdogTickMs, nowMs);
                     }
                     catch (OperationCanceledException) { throw; }

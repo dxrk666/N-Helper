@@ -793,7 +793,7 @@ public class V131FixesTests
             [PowerProfile.Turbo] = (100, 200)
         };
 
-        Task<bool> RunWatchdog(PowerProfile profile) =>
+        Task<GpuClockEnsureResult> RunWatchdog(PowerProfile profile) =>
             NvidiaGpuManager.EnsureClocksAppliedCoreAsync(
                 profile,
                 isClockManagementEnabled: () => managingClocks,
@@ -822,14 +822,14 @@ public class V131FixesTests
                 });
 
         // 1. User switched to Balanced / battery (target 0/0) while dGPU sleeps in D3 -> must NOT touch or wake GPU
-        Assert.False(await RunWatchdog(PowerProfile.Balanced));
+        Assert.Equal(GpuClockEnsureResult.Skipped, await RunWatchdog(PowerProfile.Balanced));
         Assert.Equal(0, readCalls);
         Assert.Empty(writes);
         Assert.True(hasOwnedOffsets);
 
         // 2. dGPU wakes from D3 -> watchdog reads clocks and applies deferred stock 0/0 reset
         gpuSleeping = false;
-        Assert.True(await RunWatchdog(PowerProfile.Balanced));
+        Assert.Equal(GpuClockEnsureResult.Applied, await RunWatchdog(PowerProfile.Balanced));
         Assert.Equal(1, readCalls);
         Assert.Equal(new[] { (0, 0, "watchdog") }, writes);
         Assert.False(hasOwnedOffsets);
@@ -837,7 +837,7 @@ public class V131FixesTests
         Assert.Equal(0, currentMem);
 
         // 3. Subsequent tick while stock & no owned offsets -> skips GPU read/write completely
-        Assert.True(await RunWatchdog(PowerProfile.Balanced));
+        Assert.Equal(GpuClockEnsureResult.NotNeeded, await RunWatchdog(PowerProfile.Balanced));
         Assert.Equal(1, readCalls);
         Assert.Single(writes);
 
@@ -848,12 +848,12 @@ public class V131FixesTests
         currentMem = 200;
         gpuSleeping = true;
 
-        Assert.False(await RunWatchdog(PowerProfile.Turbo));
+        Assert.Equal(GpuClockEnsureResult.Skipped, await RunWatchdog(PowerProfile.Turbo));
         Assert.Equal(1, readCalls);
         Assert.Single(writes);
 
         gpuSleeping = false;
-        Assert.True(await RunWatchdog(PowerProfile.Turbo));
+        Assert.Equal(GpuClockEnsureResult.Applied, await RunWatchdog(PowerProfile.Turbo));
         Assert.Equal(2, readCalls);
         Assert.Equal((0, 0, "watchdog-reset"), writes[^1]);
         Assert.False(hasOwnedOffsets);
@@ -863,7 +863,7 @@ public class V131FixesTests
         currentCore = 0;
         currentMem = 0;
         int writesBefore = writes.Count;
-        Assert.True(await RunWatchdog(PowerProfile.Balanced));
+        Assert.Equal(GpuClockEnsureResult.Applied, await RunWatchdog(PowerProfile.Balanced));
         Assert.Equal(writesBefore, writes.Count);
         Assert.Equal(1, clearOwnedCalls);
         Assert.False(hasOwnedOffsets);
@@ -883,7 +883,7 @@ public class V131FixesTests
             EnsureGpuClocksOverrideForTest = p =>
             {
                 pollerCalls.Add(p);
-                return Task.FromResult(true);
+                return Task.FromResult(GpuClockEnsureResult.Applied);
             }
         };
 
@@ -916,7 +916,7 @@ public class V131FixesTests
         var releaseSwitch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool blockBalancedSwitch = false;
         var watchdogCalls = new List<PowerProfile>();
-        bool watchdogResult = true;
+        var watchdogResult = GpuClockEnsureResult.Applied;
 
         using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
         {
@@ -958,10 +958,10 @@ public class V131FixesTests
 
         try
         {
-            // Direct TryRunGpuClockWatchdogAsync returns false immediately without blocking or deadlocking
+            // Direct TryRunGpuClockWatchdogAsync returns Skipped immediately without blocking or deadlocking
             var directTask = engine.TryRunGpuClockWatchdogAsync(cts.Token);
             Assert.Same(directTask, await Task.WhenAny(directTask, Task.Delay(250)));
-            Assert.False(await directTask);
+            Assert.Equal(GpuClockEnsureResult.Skipped, await directTask);
             Assert.Empty(watchdogCalls);
 
             // TelemetryPoller tick skips while _powerGate is held and must NOT advance the 30s throttle timestamp
@@ -986,14 +986,14 @@ public class V131FixesTests
         await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Single(watchdogCalls);
 
-        // If a due watchdog run returns false (e.g. dGPU dipped back into D3), do not advance the 30s timestamp
-        watchdogResult = false;
+        // If a due watchdog run returns Skipped (e.g. dGPU dipped back into D3), do not advance the 30s timestamp
+        watchdogResult = GpuClockEnsureResult.Skipped;
         nowMs += 1;
         await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(new[] { PowerProfile.Balanced, PowerProfile.Balanced }, watchdogCalls);
 
-        // Retries immediately on the next tick (+1.5s) and resumes throttling after returning true
-        watchdogResult = true;
+        // Retries immediately on the next tick (+1.5s) and resumes throttling after returning Applied
+        watchdogResult = GpuClockEnsureResult.Applied;
         nowMs += 1_500;
         await poller.PollHardwareOnceAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(new[] { PowerProfile.Balanced, PowerProfile.Balanced, PowerProfile.Balanced }, watchdogCalls);
@@ -1136,8 +1136,8 @@ public class V131FixesTests
 
         public void UpdateAcPower(bool isAcPower) { }
 
-        public Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(false);
+        public Task<GpuClockEnsureResult> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(GpuClockEnsureResult.Skipped);
 
         public Task HandleTelemetrySnapshotAsync(
             NTelemetrySnapshot snapshot,

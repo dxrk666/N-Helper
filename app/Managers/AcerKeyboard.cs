@@ -94,17 +94,20 @@ internal static class AcerKeyboard
 
     private static readonly object CacheGate = new();
     private static bool _probed;
+    private static long _cacheGeneration;
     private static CachedDeviceInfo? _cachedDevice;
 
     internal static Action<int>? SleepOverride { get; set; }
     internal static Func<byte[], bool>? SendFeatureOverrideForTest { get; set; }
     internal static CachedDeviceInfo? CachedDeviceOverrideForTest { get; set; }
+    internal static Func<CachedDeviceInfo?>? ProbeDeviceOverrideForTest { get; set; }
 
     /// <summary>Invalidates cached HID discovery metadata (call on resume or write errors).</summary>
     public static void InvalidateCache()
     {
         lock (CacheGate)
         {
+            _cacheGeneration++;
             _probed = false;
             _cachedDevice = null;
         }
@@ -119,6 +122,15 @@ internal static class AcerKeyboard
         }
     }
 
+    internal static long CacheGenerationForTest
+    {
+        get
+        {
+            lock (CacheGate)
+                return _cacheGeneration;
+        }
+    }
+
     /// <summary>True when this machine exposes a LightingHID (<c>0xFF5A</c>) keyboard interface.</summary>
     public static bool IsAvailable() => GetCachedOrProbe() != null;
 
@@ -128,21 +140,30 @@ internal static class AcerKeyboard
     /// <summary>True when Report <c>0xA1</c> confirmed the lid logo device (<c>0x83</c>).</summary>
     public static bool HasLidDevice => GetCachedOrProbe()?.HasLidDevice ?? false;
 
-    private static CachedDeviceInfo? GetCachedOrProbe()
+    internal static CachedDeviceInfo? GetCachedOrProbe()
     {
         if (CachedDeviceOverrideForTest is { } testDevice)
             return testDevice;
 
+        long generation;
         lock (CacheGate)
         {
             if (_probed)
                 return _cachedDevice;
+            generation = _cacheGeneration;
         }
 
-        var discovered = ProbeDevice();
+        var discovered = (ProbeDeviceOverrideForTest ?? ProbeDevice)();
 
         lock (CacheGate)
         {
+            if (_cacheGeneration != generation)
+            {
+                // InvalidateCache() ran while this probe was in flight outside the lock; discard the
+                // stale result instead of repopulating the cache.
+                return _probed ? _cachedDevice : null;
+            }
+
             if (!_probed)
             {
                 _cachedDevice = discovered;
@@ -525,6 +546,45 @@ internal static class AcerKeyboard
 
     private static void Sleep(int ms) => (SleepOverride ?? Thread.Sleep)(ms);
 
+    internal static bool TryReadHidCaps<TCaps>(
+        IntPtr preparsed,
+        IDisposable handle,
+        Func<IntPtr, (int Status, TCaps Caps)> getCaps,
+        Action<IntPtr> freePreparsed,
+        out TCaps caps)
+        where TCaps : struct
+    {
+        caps = default;
+        var succeeded = false;
+        try
+        {
+            var result = getCaps(preparsed);
+            if (result.Status >= 0)
+            {
+                caps = result.Caps;
+                succeeded = true;
+                return true;
+            }
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Keyboard: HidP_GetCaps failed while inspecting HID interface.", ex);
+            return false;
+        }
+        finally
+        {
+            if (!succeeded)
+            {
+                if (preparsed != IntPtr.Zero)
+                {
+                    try { freePreparsed(preparsed); } catch { }
+                }
+                try { handle.Dispose(); } catch { }
+            }
+        }
+    }
+
     /// <summary>A matched HID interface opened for feature reports and preparsed usage queries.</summary>
     private sealed class HidDevice : IDisposable
     {
@@ -570,23 +630,35 @@ internal static class AcerKeyboard
             }
 
             var attributes = new HidAttributes { Size = Marshal.SizeOf<HidAttributes>() };
-            if (!HidD_GetAttributes(handle, ref attributes))
+            IntPtr preparsed;
+            try
             {
+                if (!HidD_GetAttributes(handle, ref attributes) ||
+                    !HidD_GetPreparsedData(handle, out preparsed))
+                {
+                    handle.Dispose();
+                    return null;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Keyboard: HID attribute/preparsed query failed.", ex);
                 handle.Dispose();
                 return null;
             }
 
-            if (!HidD_GetPreparsedData(handle, out var preparsed))
+            if (!TryReadHidCaps(
+                    preparsed,
+                    handle,
+                    static p =>
+                    {
+                        var c = new HidCaps();
+                        var status = HidP_GetCaps(p, ref c);
+                        return (status, c);
+                    },
+                    static p => HidD_FreePreparsedData(p),
+                    out var caps))
             {
-                handle.Dispose();
-                return null;
-            }
-
-            var caps = new HidCaps();
-            if (HidP_GetCaps(preparsed, ref caps) < 0)
-            {
-                HidD_FreePreparsedData(preparsed);
-                handle.Dispose();
                 return null;
             }
 

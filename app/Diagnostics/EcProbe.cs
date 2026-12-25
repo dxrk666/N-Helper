@@ -32,6 +32,7 @@ public sealed record EcProbeResult(string JsonPath, string SummaryPath, int Erro
 /// </summary>
 public static class EcProbe
 {
+    internal const int ProbeVersion = 15;
     private const string ReadOnlyPrefix = "Get";
 
     // Addresses N-Helper already knows about. They are probed as-is: a model that uses
@@ -108,20 +109,23 @@ public static class EcProbe
     private static async Task<EcProbeResult?> RunConfirmedAsync(CancellationToken cancellationToken) =>
         await RunAsyncInternal(cancellationToken).ConfigureAwait(false);
 
+    internal static Dictionary<string, object?> CreateReportHeader() =>
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            // Bumped whenever a section or field is added: reports are compared across models, and
+            // a reader has to know which shape it is looking at.
+            ["probeVersion"] = ProbeVersion,
+            ["capturedAt"] = DateTimeOffset.Now.ToString("O", CultureInfo.InvariantCulture),
+            ["readOnly"] = true,
+            ["note"] = "Read-only Acer EC/firmware fingerprint. No Set* method is called by this probe."
+        };
+
     private static EcProbeResult Run(CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(OutputDirectory);
 
         var errors = new List<string>();
-        var report = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
-        {
-            // Bumped whenever a section or field is added: reports are compared across models, and
-            // a reader has to know which shape it is looking at.
-            ["probeVersion"] = 14,
-            ["capturedAt"] = DateTimeOffset.Now.ToString("O", CultureInfo.InvariantCulture),
-            ["readOnly"] = true,
-            ["note"] = "Read-only Acer EC/firmware fingerprint. No Set* method is called by this probe."
-        };
+        var report = CreateReportHeader();
 
         report["machine"] = CollectMachine(errors);
         cancellationToken.ThrowIfCancellationRequested();

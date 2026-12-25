@@ -2321,8 +2321,8 @@ public class V132FixesTests
 
         public void UpdateAcPower(bool isAcPower) { }
 
-        public Task<bool> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(false);
+        public Task<GpuClockEnsureResult> TryRunGpuClockWatchdogAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(GpuClockEnsureResult.Skipped);
 
         public Task HandleTelemetrySnapshotAsync(
             NTelemetrySnapshot snapshot,

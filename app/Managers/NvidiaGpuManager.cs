@@ -19,6 +19,33 @@ using NHelper.Localization;
 
 namespace NHelper.Managers;
 
+/// <summary>
+/// Outcome of a D3-safe GPU clock watchdog check.
+/// Distinguishes between completed/NVAPI-error attempts (which advance the 30-second cooldown)
+/// and transient skips such as a D3-sleeping dGPU or contended <c>_powerGate</c> (which retry
+/// on the next free tick).
+/// </summary>
+public enum GpuClockEnsureResult
+{
+    /// <summary>Offsets matched or were successfully reapplied.</summary>
+    Applied = 0,
+
+    /// <summary>No clock management active and no owned offsets need enforcement or clearing.</summary>
+    NotNeeded = 1,
+
+    /// <summary>
+    /// Attempted on an awake (D0) GPU, but NVAPI failed (e.g., P0 state unavailable, read-only
+    /// P-states, or driver rejected the write). Cooldown advances to prevent 1.5s retry spam.
+    /// </summary>
+    NvapiError = 2,
+
+    /// <summary>
+    /// Skipped without advancing the 30-second cooldown (dGPU asleep in D3, <c>_powerGate</c> busy,
+    /// or manager unavailable/disposed) so the watchdog retries promptly on the next free awake tick.
+    /// </summary>
+    Skipped = 3
+}
+
 public class NvidiaGpuManager : IDisposable
 {
     private static readonly FieldInfo ClockEntryFlagsField =
@@ -1172,8 +1199,12 @@ public class NvidiaGpuManager : IDisposable
     /// (so a deferred 0/0 stock reset after unplugging/switching while the dGPU slept in D3
     /// is applied once the dGPU wakes). Never wakes a D3-sleeping dGPU.
     /// </summary>
-    public Task<bool> EnsureClocksAppliedAsync(PowerProfile profile) =>
-        EnsureClocksAppliedCoreAsync(
+    public Task<GpuClockEnsureResult> EnsureClocksAppliedAsync(PowerProfile profile)
+    {
+        if (_disposed)
+            return Task.FromResult(GpuClockEnsureResult.Skipped);
+
+        return EnsureClocksAppliedCoreAsync(
             profile,
             isClockManagementEnabled: IsClockManagementEnabled,
             hasOwnedOffsets: HasOwnedOffsets,
@@ -1189,8 +1220,9 @@ public class NvidiaGpuManager : IDisposable
             trySetClocks: (c, m, source) => (TrySetClocksCore(c, m, out var err, source), err),
             clearOwnedRecord: () => RecordAppliedOffsets(0, 0),
             runOffThread: true);
+    }
 
-    internal static Task<bool> EnsureClocksAppliedCoreAsync(
+    internal static Task<GpuClockEnsureResult> EnsureClocksAppliedCoreAsync(
         PowerProfile profile,
         Func<bool> isClockManagementEnabled,
         Func<bool> hasOwnedOffsets,
@@ -1207,7 +1239,7 @@ public class NvidiaGpuManager : IDisposable
         bool ownsOffsets = hasOwnedOffsets();
 
         if (!managingClocks && !ownsOffsets)
-            return Task.FromResult(true);
+            return Task.FromResult(GpuClockEnsureResult.NotNeeded);
 
         int core = 0;
         int memory = 0;
@@ -1220,42 +1252,47 @@ public class NvidiaGpuManager : IDisposable
         // earlier AC profile or a manual apply. The only thing a probe could achieve here is to
         // wake a sleeping dGPU, so skip it entirely.
         if (core == 0 && memory == 0 && !ownsOffsets)
-            return Task.FromResult(true);
+            return Task.FromResult(GpuClockEnsureResult.NotNeeded);
 
         // Strictly honor D3 sleep before invoking any NVAPI read/write.
         if (isGpuSleeping())
-            return Task.FromResult(false);
+            return Task.FromResult(GpuClockEnsureResult.Skipped);
 
-        bool Execute()
+        GpuClockEnsureResult Execute()
         {
             if (isGpuSleeping())
-                return false;
+                return GpuClockEnsureResult.Skipped;
 
             var (readOk, currentCore, currentMemory, _) = tryGetClocks();
             if (!readOk)
-                return false;
+            {
+                return isGpuSleeping()
+                    ? GpuClockEnsureResult.Skipped
+                    : GpuClockEnsureResult.NvapiError;
+            }
 
             if (currentCore == core && currentMemory == memory)
             {
                 if (core == 0 && memory == 0 && ownsOffsets)
                     clearOwnedRecord();
-                return true;
+                return GpuClockEnsureResult.Applied;
             }
 
             string source = managingClocks ? "watchdog" : "watchdog-reset";
             Logger.Warn($"GPU OC: {source}: offsets drifted from {core:+#;-#;0}/{memory:+#;-#;0} " +
                         $"to {currentCore:+#;-#;0}/{currentMemory:+#;-#;0}; reapplying.");
             var (writeOk, error) = trySetClocks(core, memory, source);
-            return writeOk || LogEnsureFailure(error);
+            if (writeOk)
+                return GpuClockEnsureResult.Applied;
+
+            if (isGpuSleeping())
+                return GpuClockEnsureResult.Skipped;
+
+            Logger.Warn($"GPU OC: watchdog re-apply failed: {error}");
+            return GpuClockEnsureResult.NvapiError;
         }
 
         return runOffThread ? Task.Run(Execute) : Task.FromResult(Execute());
-    }
-
-    private static bool LogEnsureFailure(string? error)
-    {
-        Logger.Warn($"GPU OC: watchdog re-apply failed: {error}");
-        return false;
     }
 
     public async Task<int> ApplyPowerProfileOcAsync(
