@@ -11,6 +11,7 @@ namespace NHelper.Managers.Acer;
 internal sealed class AcerPowerModeService
 {
     internal const int WmiWriteSettleMs = 30;
+    internal const long InconclusiveRefreshCooldownMs = 5_000;
 
     private readonly IAcerWmiTransport _transport;
     private readonly Func<AcerCapabilities> _getCapabilities;
@@ -18,6 +19,10 @@ internal sealed class AcerPowerModeService
     private readonly Action _invalidateCapabilities;
     private readonly Action<int> _settleSleep;
     private readonly Func<PowerProfile, EcHidInfo, bool> _setPowerModeViaEcHid;
+    private readonly Func<PowerProfile, bool> _setPowerModeViaWindowsPlan;
+    private readonly Func<PowerProfile?> _getPowerModeViaWindowsPlan;
+    private readonly Func<long> _clockMs;
+    private long _lastInconclusiveRefreshMs = long.MinValue;
 
     public AcerPowerModeService(
         IAcerWmiTransport transport,
@@ -25,7 +30,10 @@ internal sealed class AcerPowerModeService
         Func<AcerCapabilities>? refreshCapabilities = null,
         Action? invalidateCapabilities = null,
         Action<int>? settleSleep = null,
-        Func<PowerProfile, EcHidInfo, bool>? setPowerModeViaEcHid = null)
+        Func<PowerProfile, EcHidInfo, bool>? setPowerModeViaEcHid = null,
+        Func<PowerProfile, bool>? setPowerModeViaWindowsPlan = null,
+        Func<PowerProfile?>? getPowerModeViaWindowsPlan = null,
+        Func<long>? clockMs = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _getCapabilities = getCapabilities ?? (() => AcerCapabilitiesProvider.Current);
@@ -33,6 +41,33 @@ internal sealed class AcerPowerModeService
         _invalidateCapabilities = invalidateCapabilities ?? AcerCapabilitiesProvider.Invalidate;
         _settleSleep = settleSleep ?? Thread.Sleep;
         _setPowerModeViaEcHid = setPowerModeViaEcHid ?? TrySetPowerModeViaEcHid;
+        _setPowerModeViaWindowsPlan = setPowerModeViaWindowsPlan ?? CpuPowerManager.SetWindowsPowerPlan;
+        _getPowerModeViaWindowsPlan = getPowerModeViaWindowsPlan ?? CpuPowerManager.GetActiveWindowsPowerPlanProfile;
+        _clockMs = clockMs ?? (() => Environment.TickCount64);
+    }
+
+    private AcerCapabilities GetCapabilitiesWithInconclusiveRefresh(bool forceRefresh = false)
+    {
+        var capabilities = _getCapabilities();
+        if (capabilities.PowerModeChannel != PowerModeChannel.None || !capabilities.Wmi.ProbeInconclusive)
+            return capabilities;
+
+        long now = _clockMs();
+        if (forceRefresh)
+        {
+            Interlocked.Exchange(ref _lastInconclusiveRefreshMs, now);
+            return _refreshCapabilities();
+        }
+
+        while (true)
+        {
+            long last = Interlocked.Read(ref _lastInconclusiveRefreshMs);
+            if (last != long.MinValue && now >= last && now - last < InconclusiveRefreshCooldownMs)
+                return capabilities;
+
+            if (Interlocked.CompareExchange(ref _lastInconclusiveRefreshMs, now, last) == last)
+                return _refreshCapabilities();
+        }
     }
 
     /// <summary>
@@ -44,7 +79,8 @@ internal sealed class AcerPowerModeService
     {
         try
         {
-            var capabilities = _getCapabilities();
+            var capabilities = GetCapabilitiesWithInconclusiveRefresh(forceRefresh: false);
+
             var supported =
                 (capabilities.PowerModeChannel is PowerModeChannel.EcHid or PowerModeChannel.Wmi) &&
                 capabilities.SupportsTurbo;
@@ -76,7 +112,8 @@ internal sealed class AcerPowerModeService
     {
         try
         {
-            var capabilities = _getCapabilities();
+            var capabilities = GetCapabilitiesWithInconclusiveRefresh(forceRefresh: false);
+
             var supported =
                 (capabilities.PowerModeChannel is PowerModeChannel.EcHid or PowerModeChannel.Wmi) &&
                 capabilities.SupportsEco;
@@ -117,7 +154,7 @@ internal sealed class AcerPowerModeService
     /// </summary>
     public IReadOnlyList<PowerProfile> AllowedProfileChoices(bool isOnline)
     {
-        var allowed = _getCapabilities().AllowedModes(isOnline);
+        var allowed = GetCapabilitiesWithInconclusiveRefresh(forceRefresh: false).AllowedModes(isOnline);
         var order = new[]
         {
             PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced,
@@ -132,9 +169,15 @@ internal sealed class AcerPowerModeService
     /// <summary>The profile to run on this source: an unlisted mode becomes Balanced (or Quiet).</summary>
     public PowerProfile ClampModeForSource(PowerProfile profile, bool isOnline)
     {
-        if (IsModeAllowed(profile, isOnline)) return profile;
         var allowed = AllowedProfileChoices(isOnline);
-        return allowed.Contains(PowerProfile.Balanced) ? PowerProfile.Balanced : PowerProfile.Quiet;
+        if (allowed.Count == 0 || allowed.Contains(profile))
+            return profile;
+
+        return allowed.Contains(PowerProfile.Balanced)
+            ? PowerProfile.Balanced
+            : allowed.Contains(PowerProfile.Quiet)
+                ? PowerProfile.Quiet
+                : allowed[0];
     }
 
     /// <summary>Quiet and Eco keep the fans on Auto, as Acer's software does.</summary>
@@ -145,7 +188,7 @@ internal sealed class AcerPowerModeService
     {
         return Task.Run(() =>
         {
-            var capabilities = _getCapabilities();
+            var capabilities = GetCapabilitiesWithInconclusiveRefresh(forceRefresh: true);
 
             switch (capabilities.PowerModeChannel)
             {
@@ -163,6 +206,13 @@ internal sealed class AcerPowerModeService
                     Logger.Warn(
                         $"Power mode {profile} was not applied: this model keeps the mode on APGeAction " +
                         "function 7, which N-Helper does not write yet.");
+                    return false;
+
+                case PowerModeChannel.WindowsPowerPlan:
+                    if (_setPowerModeViaWindowsPlan(profile))
+                        return true;
+
+                    Logger.Warn($"WindowsPowerPlan: failed to set power mode {profile}.");
                     return false;
 
                 case PowerModeChannel.None:
@@ -238,6 +288,26 @@ internal sealed class AcerPowerModeService
     }
 
     /// <summary>
+    /// Reads the active Windows Power Plan profile on legacy models using
+    /// <see cref="PowerModeChannel.WindowsPowerPlan"/>; returns null on EC HID / WMI models.
+    /// </summary>
+    public PowerProfile? GetWindowsPowerPlanMode()
+    {
+        if (_getCapabilities().PowerModeChannel != PowerModeChannel.WindowsPowerPlan)
+            return null;
+
+        try
+        {
+            return _getPowerModeViaWindowsPlan();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("WindowsPowerPlan: could not read the active power plan.", ex);
+            return null;
+        }
+    }
+
+    /// <summary>
     /// CoolBoost is offered only on non-EC-HID models where APGeAction function 7's own marker says
     /// that function is CoolBoost. On 2024+ EC HID models or firmware where function 7 is the
     /// operating mode instead, writing CoolBoost would conflict with power modes, so both the
@@ -247,7 +317,7 @@ internal sealed class AcerPowerModeService
     {
         get
         {
-            var caps = _getCapabilities();
+            var caps = GetCapabilitiesWithInconclusiveRefresh(forceRefresh: false);
             return caps.PowerModeChannel != PowerModeChannel.EcHid &&
                    caps.Wmi.ActionFunction == AcerActionFunction.CoolBoost;
         }

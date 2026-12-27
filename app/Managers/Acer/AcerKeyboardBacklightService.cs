@@ -21,6 +21,9 @@ internal sealed class AcerKeyboardBacklightService
 
     private const ulong KeyboardAutoOffFlags = 0x00080002;
     private const int FallbackAutoOffHotkey = 0x84;
+    internal const string AcerAgentServiceRegPath = @"SOFTWARE\OEM\AcerAgentService";
+    internal const string NitroSense3RegPath = @"SOFTWARE\OEM\NitroSense";
+    internal const string BacklightHotkeyValueName = "BK_Hotkey_Number";
 
     private readonly IAcerWmiTransport _transport;
     private readonly Action<int> _sleep;
@@ -30,6 +33,7 @@ internal sealed class AcerKeyboardBacklightService
     private readonly Func<int?>? _smbiosHotkeyProvider;
     private readonly Func<string?>? _ecHidVersionProvider;
     private readonly Func<int?>? _registryHotkeyProvider;
+    private readonly Func<int?>? _nitroSense3RegistryHotkeyProvider;
     private readonly Func<string?>? _modelProvider;
     private readonly object _flashGate = new();
     internal const int ModeFlashSyncPauseMs = 1550;
@@ -59,7 +63,8 @@ internal sealed class AcerKeyboardBacklightService
         Func<int?>? smbiosHotkeyProvider = null,
         Func<string?>? ecHidVersionProvider = null,
         Func<int?>? registryHotkeyProvider = null,
-        Func<string?>? modelProvider = null)
+        Func<string?>? modelProvider = null,
+        Func<int?>? nitroSense3RegistryHotkeyProvider = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _sleep = sleep ?? Thread.Sleep;
@@ -69,6 +74,7 @@ internal sealed class AcerKeyboardBacklightService
         _smbiosHotkeyProvider = smbiosHotkeyProvider;
         _ecHidVersionProvider = ecHidVersionProvider;
         _registryHotkeyProvider = registryHotkeyProvider;
+        _nitroSense3RegistryHotkeyProvider = nitroSense3RegistryHotkeyProvider;
         _modelProvider = modelProvider;
     }
 
@@ -695,7 +701,56 @@ internal sealed class AcerKeyboardBacklightService
     private static ulong BuildKeyboardBacklightCommand(int level, int hotkey, int timeoutSeconds) =>
         ((ulong)level << 32) | ((ulong)hotkey << 8) | ((ulong)timeoutSeconds << 40) | KeyboardAutoOffFlags;
 
-    private int? ResolveKeyboardAutoOffHotkey(out ulong? probedRaw)
+    internal static int? ReadRegistryBacklightHotkey(string subKeyPath)
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(subKeyPath);
+            if (key?.GetValue(BacklightHotkeyValueName) is int value && value is > 0 and <= 0xFF)
+                return value;
+        }
+        catch
+        {
+            // Absent or unreadable on machines without Acer OEM software.
+        }
+
+        return null;
+    }
+
+    internal static int? ResolveBacklightHotkeyPriority(
+        int? smbiosHotkey,
+        int? acerAgentRegistryHotkey,
+        int? nitroSense3RegistryHotkey,
+        Func<int, (bool Ok, ulong Raw)>? probeFallback0x84,
+        out ulong? probedRaw)
+    {
+        probedRaw = null;
+
+        if (smbiosHotkey is > 0 and <= 0xFF)
+            return smbiosHotkey.Value;
+
+        if (acerAgentRegistryHotkey is > 0 and <= 0xFF)
+            return acerAgentRegistryHotkey.Value;
+
+        if (nitroSense3RegistryHotkey is > 0 and <= 0xFF)
+            return nitroSense3RegistryHotkey.Value;
+
+        if (probeFallback0x84 != null)
+        {
+            var (ok, raw) = probeFallback0x84(FallbackAutoOffHotkey);
+            if (ok && (raw & AcerWmiProtocol.ByteMask) == 0)
+            {
+                probedRaw = raw;
+                return FallbackAutoOffHotkey;
+            }
+        }
+
+        return null;
+    }
+
+    internal int? ResolveKeyboardAutoOffHotkey() => ResolveKeyboardAutoOffHotkey(out _);
+
+    internal int? ResolveKeyboardAutoOffHotkey(out ulong? probedRaw)
     {
         probedRaw = null;
 
@@ -710,59 +765,68 @@ internal sealed class AcerKeyboardBacklightService
             return provided;
         }
 
+        int? smbiosHotkey = null;
         try
         {
-            var smbiosHotkey = _smbiosHotkeyProvider != null
+            smbiosHotkey = _smbiosHotkeyProvider != null
                 ? _smbiosHotkeyProvider()
                 : AcerCapabilitiesProvider.Current.Smbios.BacklightHotkey;
-            if (smbiosHotkey is > 0 and <= 0xFF)
-            {
-                _autoOffHotkeyCache = smbiosHotkey.Value;
-                return smbiosHotkey.Value;
-            }
         }
         catch
         {
             // Fall through to registry or probed fallback 0x84.
         }
 
-        try
+        int? acerAgentHotkey = null;
+        if (smbiosHotkey is not (> 0 and <= 0xFF))
         {
-            int? regHotkey = null;
-            if (_registryHotkeyProvider != null)
+            try
             {
-                regHotkey = _registryHotkeyProvider();
+                acerAgentHotkey = _registryHotkeyProvider != null
+                    ? _registryHotkeyProvider()
+                    : ReadRegistryBacklightHotkey(AcerAgentServiceRegPath);
             }
-            else
+            catch
             {
-                using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
-                    @"SOFTWARE\OEM\AcerAgentService");
-                if (key?.GetValue("BK_Hotkey_Number") is int value)
-                    regHotkey = value;
-            }
-
-            if (regHotkey is > 0 and <= 0xFF)
-            {
-                _autoOffHotkeyCache = regHotkey.Value;
-                return regHotkey.Value;
+                // Fall through to NitroSense 3.1 registry or probed fallback 0x84.
             }
         }
-        catch
+
+        int? nitroSense3Hotkey = null;
+        if (smbiosHotkey is not (> 0 and <= 0xFF) && acerAgentHotkey is not (> 0 and <= 0xFF))
         {
-            // Fall through to probed fallback 0x84.
+            try
+            {
+                if (_nitroSense3RegistryHotkeyProvider != null)
+                {
+                    nitroSense3Hotkey = _nitroSense3RegistryHotkeyProvider();
+                }
+                else if (_registryHotkeyProvider == null)
+                {
+                    nitroSense3Hotkey = ReadRegistryBacklightHotkey(NitroSense3RegPath);
+                }
+            }
+            catch
+            {
+                // Fall through to probed fallback 0x84.
+            }
         }
 
-        // Neither SMBIOS 0xAA nor registry provided BK_Hotkey_Number: accept the 0x84 fallback
-        // only when APGeAction.GetFunction((0x84 << 8) | 0x80001) answers with status byte 0.
-        if (_transport.TryReadActionFunction((FallbackAutoOffHotkey << 8) | 0x80001u, out var raw) &&
-            (raw & AcerWmiProtocol.ByteMask) == 0)
-        {
-            _autoOffHotkeyCache = FallbackAutoOffHotkey;
-            probedRaw = raw;
-            return FallbackAutoOffHotkey;
-        }
+        var resolved = ResolveBacklightHotkeyPriority(
+            smbiosHotkey,
+            acerAgentHotkey,
+            nitroSense3Hotkey,
+            fallback =>
+            {
+                var ok = _transport.TryReadActionFunction((uint)((fallback << 8) | 0x80001), out var raw);
+                return (ok, raw);
+            },
+            out probedRaw);
 
-        return null;
+        if (resolved.HasValue)
+            _autoOffHotkeyCache = resolved.Value;
+
+        return resolved;
     }
 
     private int CachedBacklightTimeout()

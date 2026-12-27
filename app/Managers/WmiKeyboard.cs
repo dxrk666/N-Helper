@@ -47,6 +47,8 @@ internal static class WmiKeyboard
     private static bool _ledInputIsArray;
     private static int _ledArrayLength = 8;
     private static int _zones = AcerWmiProtocol.KeyboardZones;
+    private static bool _isLegacyWriteOnly;
+    private static bool _isLegacy31Protocol;
 
     /// <summary>
     /// The record and zone mask last written, so a high-FPS sync loop that rewrites the same
@@ -55,8 +57,10 @@ internal static class WmiKeyboard
     private static readonly object RecordGate = new();
     private static byte[]? _writtenRecord;
     private static byte? _writtenZoneMask;
+    private static int _lastBrightness = -1;
 
     internal static Func<bool>? IsHardwareSupportedOverride { get; set; }
+    internal static Func<string, bool>? HasGamingMethodOverride { get; set; }
     internal static Func<string, ulong, ulong?>? ReadGamingScalarOverride { get; set; }
     internal static Func<string, bool>? GamingInputIsArrayOverride { get; set; }
     internal static Func<string, byte[]?>? ReadGamingArrayOverride { get; set; }
@@ -74,6 +78,7 @@ internal static class WmiKeyboard
         {
             _writtenRecord = null;
             _writtenZoneMask = null;
+            _lastBrightness = -1;
         }
     }
 
@@ -96,6 +101,8 @@ internal static class WmiKeyboard
         _ledInputIsArray = false;
         _ledArrayLength = 8;
         _zones = AcerWmiProtocol.KeyboardZones;
+        _isLegacyWriteOnly = false;
+        _isLegacy31Protocol = false;
         InvalidateCache();
     }
 
@@ -127,33 +134,137 @@ internal static class WmiKeyboard
     /// <summary>False where this BIOS declares the record's input as a number, leaving only zone colours.</summary>
     public static bool EffectWritable => IsAvailable() && _effectWritable;
 
+    /// <summary>
+    /// True on legacy NitroSense 3.1 firmware where <c>GetGamingRgbKb</c> is absent or returns a
+    /// non-zero status, making the 4-zone WMI RGB interface write-only.
+    /// </summary>
+    public static bool IsLegacyWriteOnly => IsAvailable() && _isLegacyWriteOnly;
+
+    /// <summary>
+    /// True when legacy NitroSense 3.1 <c>SetGamingKBBacklight</c> packet layout and
+    /// <c>KBBacklight -> LED -> RgbKb</c> write order apply (<c>GamingVersion &lt; 2.86</c> or
+    /// <c>GetGamingRgbKb</c> absent from MOF).
+    /// </summary>
+    internal static bool IsLegacy31Protocol => IsAvailable() && _isLegacy31Protocol;
+
+    private static bool HasGamingMethod(AcerCapabilities caps, string methodName)
+    {
+        if (HasGamingMethodOverride != null)
+            return HasGamingMethodOverride(methodName);
+
+        if (caps.Wmi.GamingClassPresent)
+            return caps.Wmi.GamingMethods.Contains(methodName, StringComparer.Ordinal);
+
+        if (IsHardwareSupportedOverride != null)
+            return true;
+
+        if (AcerWmiManager.Transport.TryGetClassMethods(AcerWmiProtocol.GamingClass, out var methods) &&
+            methods is { Length: > 0 })
+        {
+            return methods.Contains(methodName, StringComparer.Ordinal);
+        }
+
+        return false;
+    }
+
     private static bool Probe()
     {
         try
         {
-            var smbios = AcerCapabilitiesProvider.Current.Smbios;
+            var caps = AcerCapabilitiesProvider.Current;
+            var smbios = caps.Smbios;
 
-            // 0x0A: 1 single colour, 2 RGB. 0x08: 0 is per-key USB, 1/3/4 are EC zoned keyboards.
-            if (smbios.KeyboardColor != 2) return false;
-            if (smbios.KeyboardType is null or 0) return false;
-            _zones = smbios.KeyboardType is 1 or 3 or 4 ? smbios.KeyboardType.Value : AcerWmiProtocol.KeyboardZones;
-
-            if (!(IsHardwareSupportedOverride ?? AcerWmiManager.IsHardwareSupported)()) return false;
-
-            var zone = (ReadGamingScalarOverride ?? AcerWmiManager.ReadGamingScalar)(
-                AcerWmiProtocol.GetGamingRgbKb, AcerWmiProtocol.KeyboardZoneQuery(1));
-            if (zone is not { } answer || (answer & AcerWmiProtocol.ByteMask) != 0)
+            // Strict single-color guard: KeyboardColor == 1 (e.g. ANV16-41) NEVER misdetects as RGB
+            // even if SMBIOS Type 0xAB or SetGamingRgbKb exists.
+            bool isRgbBySmbios = smbios.KeyboardColor == 2 ||
+                (smbios.KeyboardColor != 1 && smbios.LegacyRgbKeyboard);
+            if (!isRgbBySmbios)
                 return false;
+
+            // SMBIOS 0xAC record 0x08 == 0 explicitly identifies a per-key USB keyboard (not EC WMI zoned).
+            // Legacy BIOSes missing record 0x08 report null or 5 and default to 4 zones below.
+            if (smbios.KeyboardType == 0)
+                return false;
+
+            _zones = smbios.KeyboardType is 1 or 3 or 4
+                ? smbios.KeyboardType.Value
+                : AcerWmiProtocol.KeyboardZones;
+
+            if (!(IsHardwareSupportedOverride ?? AcerWmiManager.IsHardwareSupported)())
+                return false;
+
+            bool hasSetRgb = HasGamingMethod(caps, AcerWmiProtocol.SetGamingRgbKb);
+            bool hasSetBacklight = HasGamingMethod(caps, AcerWmiProtocol.SetGamingKBBacklight);
+            if (!hasSetRgb || !hasSetBacklight)
+            {
+                Logger.Info(
+                    $"Keyboard: WMI 4-zone RGB methods missing (SetGamingRgbKb={hasSetRgb}, " +
+                    $"SetGamingKBBacklight={hasSetBacklight}).");
+                return false;
+            }
+
+            bool hasGetGamingRgbKb = HasGamingMethod(caps, AcerWmiProtocol.GetGamingRgbKb);
+            bool isLegacyVersion = smbios.IsLegacyGamingVersion;
+
+            ulong? zoneAnswer = null;
+            bool getRgbSucceeded = false;
+            if (hasGetGamingRgbKb)
+            {
+                zoneAnswer = (ReadGamingScalarOverride ?? AcerWmiManager.ReadGamingScalar)(
+                    AcerWmiProtocol.GetGamingRgbKb, AcerWmiProtocol.KeyboardZoneQuery(1));
+                getRgbSucceeded = zoneAnswer is { } ans && (ans & AcerWmiProtocol.ByteMask) == 0;
+            }
+
+            if (!getRgbSucceeded)
+            {
+                if (!hasGetGamingRgbKb || isLegacyVersion)
+                {
+                    _isLegacyWriteOnly = true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                _isLegacyWriteOnly = false;
+            }
+
+            _isLegacy31Protocol = !hasGetGamingRgbKb || isLegacyVersion;
 
             var checkArray = GamingInputIsArrayOverride ?? AcerWmiManager.GamingInputIsArray;
             _effectWritable = checkArray(AcerWmiProtocol.SetGamingKBBacklight);
+            if (!_effectWritable && GamingInputIsArrayOverride == null)
+            {
+                Logger.Info(
+                    $"Keyboard: WMI SetGamingKBBacklight input is not reported as array " +
+                    $"(shape={AcerWmiManager.GamingInputShape(AcerWmiProtocol.SetGamingKBBacklight)}).");
+            }
+
             _ledArrayLength = smbios.LedArrayLength;
             _ledInputIsArray = checkArray(AcerWmiProtocol.SetGamingLED);
 
-            var (r, g, b) = AcerWmiProtocol.KeyboardZoneAnswer(answer);
-            var record = ReadRecord();
+            string zoneSummary;
+            if (getRgbSucceeded && zoneAnswer is { } validAnswer)
+            {
+                var (r, g, b) = AcerWmiProtocol.KeyboardZoneAnswer(validAnswer);
+                zoneSummary = $"zone 1 #{r:X2}{g:X2}{b:X2}";
+            }
+            else
+            {
+                zoneSummary = "write-only legacy 3.1";
+            }
 
-            Logger.Info($"Keyboard: WMI {_zones}-zone lighting, zone 1 #{r:X2}{g:X2}{b:X2}, " +
+            byte[]? record = null;
+            if (!_isLegacyWriteOnly &&
+                (ReadGamingArrayOverride != null || HasGamingMethod(caps, AcerWmiProtocol.GetGamingKBBacklight)))
+            {
+                record = ReadRecord();
+            }
+
+            Logger.Info($"Keyboard: WMI {_zones}-zone lighting ({zoneSummary}, " +
+                        $"protocol={(_isLegacy31Protocol ? "legacy-3.1" : "modern")}), " +
                         $"record {(record is null ? "unreadable" : Convert.ToHexString(record))}, " +
                         $"effect record {(_effectWritable ? "writable" : "not writable here, colours only")}, " +
                         $"zone switches {(_ledInputIsArray ? $"array ({_ledArrayLength}B)" : _ledArrayLength <= 8 ? "scalar (8B)" : $"array ({_ledArrayLength}B)")}.");
@@ -194,9 +305,9 @@ internal static class WmiKeyboard
     }
 
     /// <summary>
-    /// One colour per zone in Static mode. Official sequence:
-    /// <c>SetGamingLED</c> (with 30 ms settle) -> <c>SetGamingKBBacklight</c> (with 30 ms settle) ->
-    /// <c>SetGamingRgbKb</c> per zone (with <paramref name="settleMs"/> settle, default 30 ms).
+    /// One colour per zone in Static mode.
+    /// Modern 2.86+ sequence: <c>SetGamingLED</c> -> <c>SetGamingKBBacklight</c> -> <c>SetGamingRgbKb</c> per zone.
+    /// Legacy NitroSense 3.1 sequence: <c>SetGamingKBBacklight</c> -> <c>SetGamingLED</c> -> <c>SetGamingRgbKb</c> per zone.
     /// Pass <c>settleMs: 0</c> for high-FPS lighting sync frames.
     /// </summary>
     public static bool SetZoneColors(
@@ -208,23 +319,84 @@ internal static class WmiKeyboard
         if (!IsAvailable()) return false;
 
         var pauseMs = settleMs ?? DefaultSettleMs;
+        var clampedBrightness = Math.Clamp(brightness, 0, 100);
         var zoneMask = ComputeZoneMask(colors, _zones);
         var ok = true;
 
+        bool wakingFromZero;
         bool shouldWriteLed;
         lock (RecordGate)
         {
-            shouldWriteLed = force || pauseMs > 0 || _writtenZoneMask != zoneMask;
+            wakingFromZero = _lastBrightness == 0 && clampedBrightness > 0;
+            shouldWriteLed = force || wakingFromZero || pauseMs > 0 || _writtenZoneMask != zoneMask;
         }
 
-        if (shouldWriteLed)
-            ok &= WriteLedSwitches(zoneMask, pauseMs);
+        bool forceRecord = force || wakingFromZero;
 
-        if (_effectWritable)
-            ok &= WriteRecord(KeyboardEffect.Static, brightness, 0, leftwards: false, default, force);
+        if (_isLegacy31Protocol)
+        {
+            if (_effectWritable)
+                ok &= WriteRecord(KeyboardEffect.Static, clampedBrightness, 0, leftwards: false, default, forceRecord);
 
-        ok &= WriteZones(colors, _zones, pauseMs);
+            if (shouldWriteLed)
+                ok &= WriteLedSwitches(zoneMask, pauseMs);
+
+            ok &= WriteZones(colors, _zones, pauseMs);
+        }
+        else
+        {
+            if (shouldWriteLed)
+                ok &= WriteLedSwitches(zoneMask, pauseMs);
+
+            if (_effectWritable)
+                ok &= WriteRecord(KeyboardEffect.Static, clampedBrightness, 0, leftwards: false, default, forceRecord);
+
+            ok &= WriteZones(colors, _zones, pauseMs);
+        }
+
+        if (ok)
+        {
+            lock (RecordGate)
+            {
+                _lastBrightness = clampedBrightness;
+            }
+        }
+
         return ok;
+    }
+
+    /// <summary>
+    /// Sets 4-zone RGB brightness through <c>SetGamingKBBacklight</c>. In Static mode sends
+    /// <c>SetGamingKBBacklight(pct &lt;&lt; 16)</c> directly, and when waking from <c>0%</c> to
+    /// <c>&gt;0%</c> re-applies <c>SetGamingLED</c> + <c>SetGamingRgbKb</c> in protocol order.
+    /// In Dynamic mode re-sends the active dynamic effect packet with the new brightness.
+    /// </summary>
+    public static bool SetBrightness(
+        int brightness,
+        KeyboardEffect activeEffect,
+        IReadOnlyList<KeyboardColor> zoneColors,
+        KeyboardColor effectColor,
+        int speed = 5,
+        bool leftwards = false)
+    {
+        if (!IsAvailable()) return false;
+
+        var clamped = Math.Clamp(brightness, 0, 100);
+        bool wakingFromZero;
+        lock (RecordGate)
+        {
+            wakingFromZero = _lastBrightness == 0 && clamped > 0;
+        }
+
+        if (activeEffect == KeyboardEffect.Static || !_effectWritable)
+        {
+            if (wakingFromZero || !_effectWritable)
+                return SetZoneColors(zoneColors, clamped, force: true);
+
+            return WriteRecord(KeyboardEffect.Static, clamped, 0, leftwards: false, default, force: true);
+        }
+
+        return SetEffect(activeEffect, clamped, speed, leftwards, effectColor, force: true);
     }
 
     /// <summary>
@@ -347,11 +519,20 @@ internal static class WmiKeyboard
     }
 
     /// <summary>
-    /// The 16-byte NitroSense <c>SetGamingKBBacklight</c> record:
-    /// <c>[0]=mode, [1]=speed, [2]=brightness, [3]=0, [4]=direction, [5..7]=RGB, [8]=0x03, [9]=0x01, [10..15]=0x00</c>.
+    /// Builds the 16-byte <c>SetGamingKBBacklight</c> record for either the modern (2.86+ with
+    /// <c>GetGamingRgbKb</c>) or legacy NitroSense 3.1 protocol:
+    /// <list type="bullet">
+    /// <item>Modern: <c>[3]=0</c> for Wave, <c>[8]=0x03, [9]=0x01, [10..15]=0x00</c>.</item>
+    /// <item>Legacy 3.1: <c>[3]=0x08</c> for Wave, <c>[8]=[0], [9]=0x01, [10..15]=[2..7]</c>.</item>
+    /// </list>
     /// </summary>
-    internal static byte[] Record(
-        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color)
+    internal static byte[] BuildRecord(
+        KeyboardEffect effect,
+        int brightness,
+        int speed,
+        bool leftwards,
+        KeyboardColor color,
+        bool isLegacy31Protocol)
     {
         var record = new byte[16];
         record[0] = EffectCode(effect);
@@ -359,7 +540,7 @@ internal static class WmiKeyboard
             ? 0
             : Math.Clamp(speed, AcerKeyboard.MinSpeed, AcerKeyboard.MaxSpeed));
         record[2] = (byte)Math.Clamp(brightness, 0, 100);
-        record[3] = 0;
+        record[3] = (byte)(isLegacy31Protocol && effect == KeyboardEffect.Wave ? 0x08 : 0x00);
         record[4] = (byte)(TakesDirection(effect) ? (leftwards ? 2 : 1) : 0);
 
         if (TakesColor(effect))
@@ -369,15 +550,34 @@ internal static class WmiKeyboard
             record[7] = color.B;
         }
 
-        record[8] = 0x03;
-        record[9] = 0x01;
+        if (isLegacy31Protocol)
+        {
+            record[8] = record[0];
+            record[9] = 0x01;
+            for (var i = 0; i < 6; i++)
+                record[10 + i] = record[2 + i];
+        }
+        else
+        {
+            record[8] = 0x03;
+            record[9] = 0x01;
+        }
+
         return record;
     }
+
+    /// <summary>
+    /// The 16-byte NitroSense <c>SetGamingKBBacklight</c> record using the currently probed protocol.
+    /// </summary>
+    internal static byte[] Record(
+        KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color) =>
+        BuildRecord(effect, brightness, speed, leftwards, color, _isLegacy31Protocol);
 
     private static bool WriteRecord(
         KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color, bool force = false)
     {
-        var record = Record(effect, brightness, speed, leftwards, color);
+        var clampedBrightness = Math.Clamp(brightness, 0, 100);
+        var record = Record(effect, clampedBrightness, speed, leftwards, color);
 
         // A sync frame rewrites the same record 25 times a second; only a different one (or a forced write) goes out.
         lock (RecordGate)
@@ -393,6 +593,7 @@ internal static class WmiKeyboard
         lock (RecordGate)
         {
             _writtenRecord = record;
+            _lastBrightness = clampedBrightness;
         }
 
         // Acer's service waits 30 ms before the next lighting write on the same controller.

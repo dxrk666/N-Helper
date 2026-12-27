@@ -102,6 +102,8 @@ public static class AcerWmiManager
 
     public static PowerProfile? GetEcPowerMode() => PowerModes.GetEcPowerMode();
 
+    public static PowerProfile? GetWindowsPowerPlanMode() => PowerModes.GetWindowsPowerPlanMode();
+
     public static bool CoolBoostSupported => PowerModes.CoolBoostSupported;
 
     public static bool? GetCoolBoost() => PowerModes.GetCoolBoost();

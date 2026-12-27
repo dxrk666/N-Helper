@@ -37,12 +37,16 @@ internal static class FirmwareEvents
     private static ManagementEventWatcher? _watcher;
     private static bool _stopping;
     private static int _touchpadHotkey = -1;
+    private static int _backlightHotkey = -1;
 
     /// <summary>Raised on a worker thread for each Mode-key press.</summary>
     public static event Action? ModeKeyPressed;
 
     /// <summary>Raised on a worker thread when the firmware reports a hardware Fn+Touchpad toggle.</summary>
     public static event Action<bool>? TouchpadToggled;
+
+    /// <summary>Raised on a worker thread when the firmware reports a hardware Fn backlight hotkey event (<c>APGeEvent</c> kind 1 with <c>BK_Hotkey_Number</c>).</summary>
+    public static event Action<byte>? BacklightHotkeyChanged;
 
     /// <summary>Raised on a worker thread when the firmware reports an AC/adapter status change (<c>APGeEvent</c> kind 8).</summary>
     public static event Action<byte>? AdapterStatusChanged;
@@ -62,11 +66,23 @@ internal static class FirmwareEvents
         }
     }
 
+    private static byte? CurrentBacklightHotkey
+    {
+        get
+        {
+            int raw = Volatile.Read(ref _backlightHotkey);
+            return raw is > 0 and <= byte.MaxValue ? (byte)raw : null;
+        }
+    }
+
     internal static void ConfigureTouchpadHotkey(byte? hotkey) =>
         Volatile.Write(ref _touchpadHotkey, hotkey.HasValue ? hotkey.Value : -1);
 
+    internal static void ConfigureBacklightHotkey(byte? hotkey) =>
+        Volatile.Write(ref _backlightHotkey, hotkey is > 0 ? hotkey.Value : -1);
+
     /// <summary>Starts watching; false when this model has no event class. Safe to call twice.</summary>
-    public static bool Start(byte? touchpadHotkey = null)
+    public static bool Start(byte? touchpadHotkey = null, byte? backlightHotkey = null)
     {
         lock (Gate)
         {
@@ -84,6 +100,28 @@ internal static class FirmwareEvents
                 catch
                 {
                     // Capability probe failed; keep touchpad hotkey unset (-1).
+                }
+            }
+
+            if (backlightHotkey is > 0)
+            {
+                Volatile.Write(ref _backlightHotkey, backlightHotkey.Value);
+            }
+            else if (Volatile.Read(ref _backlightHotkey) <= 0)
+            {
+                try
+                {
+                    var detectedBk = AcerCapabilitiesProvider.Current.Smbios.BacklightHotkey
+                        ?? (byte?)Acer.AcerKeyboardBacklightService.ReadRegistryBacklightHotkey(
+                            Acer.AcerKeyboardBacklightService.AcerAgentServiceRegPath)
+                        ?? (byte?)Acer.AcerKeyboardBacklightService.ReadRegistryBacklightHotkey(
+                            Acer.AcerKeyboardBacklightService.NitroSense3RegPath);
+                    if (detectedBk is > 0)
+                        Volatile.Write(ref _backlightHotkey, detectedBk.Value);
+                }
+                catch
+                {
+                    // Capability/registry probe failed; keep backlight hotkey unset (-1).
                 }
             }
 
@@ -112,9 +150,15 @@ internal static class FirmwareEvents
             _watcher = watcher;
             _stopping = false;
             var activeTouchpadHotkey = CurrentTouchpadHotkey;
-            Logger.Info(activeTouchpadHotkey is byte fn
-                ? $"Firmware events: watching APGeEvent (touchpad hotkey=0x{fn:X2})."
-                : "Firmware events: watching APGeEvent.");
+            var activeBacklightHotkey = CurrentBacklightHotkey;
+            var hotkeyInfo = (activeTouchpadHotkey, activeBacklightHotkey) switch
+            {
+                (byte tp, byte bk) => $" (touchpad=0x{tp:X2}, backlight=0x{bk:X2})",
+                (byte tp, null) => $" (touchpad=0x{tp:X2})",
+                (null, byte bk) => $" (backlight=0x{bk:X2})",
+                _ => string.Empty
+            };
+            Logger.Info($"Firmware events: watching APGeEvent{hotkeyInfo}.");
             return true;
         }
     }
@@ -156,7 +200,9 @@ internal static class FirmwareEvents
                 enabled => TouchpadToggled?.Invoke(enabled),
                 status => AdapterStatusChanged?.Invoke(status),
                 status => BatteryBoostChanged?.Invoke(status),
-                behavior => BatteryCalibrationChanged?.Invoke(behavior));
+                behavior => BatteryCalibrationChanged?.Invoke(behavior),
+                CurrentBacklightHotkey,
+                levelByte => BacklightHotkeyChanged?.Invoke(levelByte));
         }
         catch (Exception ex)
         {
@@ -176,7 +222,8 @@ internal static class FirmwareEvents
         Touchpad = 2,
         AdapterStatus = 3,
         BatteryBoost = 4,
-        BatteryCalibration = 5
+        BatteryCalibration = 5,
+        BacklightHotkey = 6
     }
 
     internal static FirmwareEventKind DispatchEventDetail(
@@ -186,7 +233,9 @@ internal static class FirmwareEvents
         Action<bool>? onTouchpad,
         Action<byte>? onAdapterStatus,
         Action<byte>? onBatteryBoost,
-        Action<byte>? onBatteryCalibration = null)
+        Action<byte>? onBatteryCalibration = null,
+        byte? backlightHotkey = null,
+        Action<byte>? onBacklightHotkey = null)
     {
         if (IsModeKey(detail))
         {
@@ -258,6 +307,20 @@ internal static class FirmwareEvents
             return FirmwareEventKind.Touchpad;
         }
 
+        if (TryParseBacklightHotkeyEvent(detail, backlightHotkey, out byte levelByte))
+        {
+            Logger.Info($"Firmware event: backlight hotkey changed (level=0x{levelByte:X2}).");
+            try
+            {
+                onBacklightHotkey?.Invoke(levelByte);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Firmware event: BacklightHotkeyChanged handler failed.", ex);
+            }
+            return FirmwareEventKind.BacklightHotkey;
+        }
+
         return FirmwareEventKind.None;
     }
 
@@ -320,6 +383,22 @@ internal static class FirmwareEvents
         return true;
     }
 
+    /// <summary>
+    /// Kind 1 (hotkey event) with <c>detail[1] == backlightHotkey</c> carries the backlight level/state
+    /// byte in <c>detail[2]</c>.
+    /// </summary>
+    internal static bool TryParseBacklightHotkeyEvent(byte[]? detail, byte? backlightHotkey, out byte levelByte)
+    {
+        levelByte = 0;
+        if (backlightHotkey is not byte fn || fn == 0 || detail is not { Length: >= 3 })
+            return false;
+        if (detail[0] != HotKeyEventKind || detail[1] != fn)
+            return false;
+
+        levelByte = detail[2];
+        return true;
+    }
+
     private static void OnStopped(object sender, StoppedEventArgs e)
     {
         lock (Gate)
@@ -330,7 +409,7 @@ internal static class FirmwareEvents
 
         _ = Task.Delay(RestartDelay).ContinueWith(_ =>
         {
-            if (!_stopping) Start(CurrentTouchpadHotkey);
+            if (!_stopping) Start(CurrentTouchpadHotkey, CurrentBacklightHotkey);
         }, TaskScheduler.Default);
     }
 }

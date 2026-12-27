@@ -181,17 +181,46 @@ public class V135HardeningTests
     }
 
     // -------------------------------------------------------------------------
-    // 2. EcProbe probeVersion bumped for Stages 2-5 JSON schema additions
+    // 2. EcProbe probeVersion bumped to 16 for Stage 6 legacy NitroSense 3.1 diagnostics
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void EcProbe_ProbeVersion_IsBumpedTo15InReportHeader()
+    public void EcProbe_ProbeVersion_IsBumpedTo16InReportHeader_AndBuildsV16DiagnosticFields()
     {
-        Assert.Equal(15, EcProbe.ProbeVersion);
+        Assert.Equal(16, EcProbe.ProbeVersion);
 
         var header = EcProbe.CreateReportHeader();
-        Assert.Equal(15, header["probeVersion"]);
+        Assert.Equal(16, header["probeVersion"]);
         Assert.Equal(true, header["readOnly"]);
+
+        var smbios = new AcerSmbios(
+            GamingMajor: 2,
+            GamingMinor: 0x53,
+            GamingRecords: new[] { new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 2) },
+            HotkeyFunctions: Array.Empty<AcerHotkeyRecord>(),
+            LegacyRgbKeyboard: true);
+        var wmi = new AcerWmiSurface(
+            GamingClassPresent: true,
+            ActionClassPresent: true,
+            GamingMethods: new[] { AcerWmiProtocol.SetGamingRgbKb, AcerWmiProtocol.SetGamingKBBacklight },
+            SupportedProfiles: Array.Empty<PowerProfile>(),
+            ActionFunction: AcerActionFunction.CoolBoost);
+        var caps = new AcerCapabilities("Acer", "Nitro AN515-57", "V1.20", smbios, wmi, null, AcerModelProfile.Unknown);
+
+        var sections = EcProbe.BuildV16DiagnosticSections(
+            caps,
+            powerMode0BRaw: 0x0100UL,
+            activeWindowsSchemeGuid: "381b4222-f694-41f0-9685-ff5bb260df2e",
+            activeWindowsPlanProfile: PowerProfile.Balanced,
+            acerAgentBkHotkey: null,
+            nitroSense3BkHotkey: 0x84);
+
+        Assert.Equal(true, sections.Smbios["legacyRgbKeyboard"]);
+        Assert.Equal(false, sections.Wmi["hasGetGamingRgbKb"]);
+        Assert.Equal("Balanced(1)", sections.Wmi["currentPowerMode0B"]);
+        Assert.Equal("WindowsPowerPlan", sections.Wmi["powerModeChannel"]);
+        Assert.Equal("381b4222-f694-41f0-9685-ff5bb260df2e", sections.Power["activeWindowsSchemeGuid"]);
+        Assert.Equal(0x84, sections.Registry["nitroSense3BkHotkey"]);
     }
 
     // -------------------------------------------------------------------------

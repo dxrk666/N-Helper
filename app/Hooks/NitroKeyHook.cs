@@ -54,9 +54,16 @@ public partial class NitroKeyHook : IDisposable
 
     private const int WM_INPUT = 0x00FF;
     private const uint RidInput = 0x10000003;
+    internal const uint RimTypeKeyboard = 1;
     private const uint RimTypeHid = 2;
+    internal const ushort RiKeyBreak = 0x0001;
+    internal const ushort RiKeyE0 = 0x0002;
+    internal const ushort LegacyBacklightUpMakeCode = 0x6F;
+    internal const ushort LegacyBacklightDownMakeCode = 0x70;
     private const uint RidevInputSink = 0x00000100;
     private const uint RidevRemove = 0x00000001;
+    private const ushort GenericDesktopPage = 0x01;
+    private const ushort GenericKeyboardUsage = 0x0006;
     private const ushort AcerGamingPage = 0x88;
     private const ushort AcerGamingUsage = 0x0001;
 
@@ -68,6 +75,8 @@ public partial class NitroKeyHook : IDisposable
     private IntPtr _hookID;
     private readonly LowLevelKeyboardProc _proc;
     private readonly HidReportWindow? _window;
+    private readonly bool _rawKeyboardRegistered;
+    private readonly byte[] _rawInputBuffer = new byte[4096];
     private readonly KeyEventDebouncer _nitroKeyDebouncer = new(HookDebounceMs);
     private readonly HashSet<uint> _suppressedWinKeys = new();
     private readonly HashSet<uint> _passedDownWinKeys = new();
@@ -151,7 +160,9 @@ public partial class NitroKeyHook : IDisposable
         try
         {
             _window = new HidReportWindow(this);
-            var devices = new[]
+            var rawInputSize = (uint)Marshal.SizeOf<RawInputDevice>();
+
+            var gamingDevices = new[]
             {
                 new RawInputDevice
                 {
@@ -162,8 +173,24 @@ public partial class NitroKeyHook : IDisposable
                 }
             };
 
-            if (!RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf<RawInputDevice>()))
+            if (!RegisterRawInputDevices(gamingDevices, 1, rawInputSize))
                 Logger.Warn($"Nitro key: the Acer HID collection could not be registered (error {Marshal.GetLastWin32Error()}).");
+
+            var keyboardDevices = new[]
+            {
+                new RawInputDevice
+                {
+                    UsagePage = GenericDesktopPage,
+                    Usage = GenericKeyboardUsage,
+                    Flags = RidevInputSink,
+                    Target = _window.Handle
+                }
+            };
+
+            if (RegisterRawInputDevices(keyboardDevices, 1, rawInputSize))
+                _rawKeyboardRegistered = true;
+            else
+                Logger.Warn($"Nitro key: raw keyboard input could not be registered (error {Marshal.GetLastWin32Error()}).");
         }
         catch (Exception ex)
         {
@@ -265,6 +292,47 @@ public partial class NitroKeyHook : IDisposable
         _ => AcerRawHidEventKind.None
     };
 
+    /// <summary>
+    /// Decodes legacy NitroSense 3.1 keyboard backlight Fn raw-input scan codes
+    /// (<c>E0 6F</c> = Brightness Up, <c>E0 70</c> = Brightness Down). Requires <c>RI_KEY_E0</c>
+    /// key-down (<c>(flags &amp; RI_KEY_BREAK) == 0</c>) and leaves <c>0x75</c> (Nitro key) untouched.
+    /// </summary>
+    internal static AcerRawHidEventKind ParseLegacyBacklightKeyboardInput(ushort makeCode, ushort flags)
+    {
+        if ((flags & RiKeyE0) == 0 || (flags & RiKeyBreak) != 0)
+            return AcerRawHidEventKind.None;
+
+        return makeCode switch
+        {
+            LegacyBacklightUpMakeCode => AcerRawHidEventKind.BacklightBrightnessUp,
+            LegacyBacklightDownMakeCode => AcerRawHidEventKind.BacklightBrightnessDown,
+            _ => AcerRawHidEventKind.None
+        };
+    }
+
+    /// <summary>
+    /// Parses a complete <c>RAWINPUT</c> buffer (<c>RAWINPUTHEADER</c> followed by <c>RAWKEYBOARD</c>)
+    /// for legacy NitroSense 3.1 Fn backlight keys (<c>E0 6F</c> / <c>E0 70</c>).
+    /// </summary>
+    internal static AcerRawHidEventKind ParseRawKeyboardBuffer(ReadOnlySpan<byte> buffer, uint headerSize)
+    {
+        const ulong RawKeyboardMinSize = 4; // MakeCode (u16) + Flags (u16)
+        ulong bufferLength = (ulong)buffer.Length;
+        if (headerSize < 4 || bufferLength < 4)
+            return AcerRawHidEventKind.None;
+
+        if (BinaryPrimitives.ReadUInt32LittleEndian(buffer) != RimTypeKeyboard)
+            return AcerRawHidEventKind.None;
+
+        ulong kbdOffset = headerSize;
+        if (bufferLength < kbdOffset || bufferLength - kbdOffset < RawKeyboardMinSize)
+            return AcerRawHidEventKind.None;
+
+        ushort makeCode = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice((int)kbdOffset, 2));
+        ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice((int)kbdOffset + 2, 2));
+        return ParseLegacyBacklightKeyboardInput(makeCode, flags);
+    }
+
     internal delegate void RawHidReportVisitor(ReadOnlySpan<byte> report);
 
     /// <summary>
@@ -322,20 +390,37 @@ public partial class NitroKeyHook : IDisposable
     }
 
     /// <summary>
-    /// A raw-input buffer is the header followed by RAWHID: its sizes, then one or more reports.
+    /// A raw-input buffer is the header followed by either RAWHID (UsagePage 0x88) or RAWKEYBOARD (legacy Fn E0 6F/70).
     /// </summary>
     private void OnRawInput(IntPtr handle)
     {
         var headerSize = (uint)Marshal.SizeOf<RawInputHeader>();
         uint size = 0;
-        if (GetRawInputData(handle, RidInput, null, ref size, headerSize) != 0 || size == 0 || size > 4096)
+        if (GetRawInputData(handle, RidInput, null, ref size, headerSize) != 0 || size == 0 || size > (uint)_rawInputBuffer.Length)
             return;
 
-        var buffer = new byte[size];
-        if (GetRawInputData(handle, RidInput, buffer, ref size, headerSize) != size || size > (uint)buffer.Length)
+        if (GetRawInputData(handle, RidInput, _rawInputBuffer, ref size, headerSize) != size || size > (uint)_rawInputBuffer.Length)
             return;
 
-        EnumerateRawHidReports(buffer.AsSpan(0, (int)size), headerSize, DispatchGamingHidReport);
+        var span = _rawInputBuffer.AsSpan(0, (int)size);
+        if (span.Length < 4)
+            return;
+
+        uint dwType = BinaryPrimitives.ReadUInt32LittleEndian(span);
+        if (dwType == RimTypeHid)
+        {
+            EnumerateRawHidReports(span, headerSize, DispatchGamingHidReport);
+        }
+        else if (dwType == RimTypeKeyboard)
+        {
+            var kind = ParseRawKeyboardBuffer(span, headerSize);
+            if (kind is AcerRawHidEventKind.BacklightBrightnessUp or AcerRawHidEventKind.BacklightBrightnessDown)
+            {
+                Logger.Info($"Backlight raw keyboard: observed {kind}.");
+                try { BacklightHidEvent?.Invoke(kind); }
+                catch (Exception ex) { Logger.Warn("Backlight raw keyboard: handler failed.", ex); }
+            }
+        }
     }
 
     private void DispatchGamingHidReport(ReadOnlySpan<byte> report)
@@ -382,11 +467,22 @@ public partial class NitroKeyHook : IDisposable
 
         if (_window != null)
         {
-            var devices = new[]
+            var rawInputSize = (uint)Marshal.SizeOf<RawInputDevice>();
+            var gamingRemove = new[]
             {
                 new RawInputDevice { UsagePage = AcerGamingPage, Usage = AcerGamingUsage, Flags = RidevRemove }
             };
-            RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf<RawInputDevice>());
+            RegisterRawInputDevices(gamingRemove, 1, rawInputSize);
+
+            if (_rawKeyboardRegistered)
+            {
+                var keyboardRemove = new[]
+                {
+                    new RawInputDevice { UsagePage = GenericDesktopPage, Usage = GenericKeyboardUsage, Flags = RidevRemove }
+                };
+                RegisterRawInputDevices(keyboardRemove, 1, rawInputSize);
+            }
+
             _window.DestroyHandle();
         }
 

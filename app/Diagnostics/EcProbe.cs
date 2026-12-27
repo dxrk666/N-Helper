@@ -13,6 +13,7 @@ using System.Windows.Forms;
 using NHelper.Enums;
 using NHelper.Localization;
 using NHelper.Managers;
+using NHelper.Managers.Acer;
 
 namespace NHelper.Diagnostics;
 
@@ -32,7 +33,7 @@ public sealed record EcProbeResult(string JsonPath, string SummaryPath, int Erro
 /// </summary>
 public static class EcProbe
 {
-    internal const int ProbeVersion = 15;
+    internal const int ProbeVersion = 16;
     private const string ReadOnlyPrefix = "Get";
 
     // Addresses N-Helper already knows about. They are probed as-is: a model that uses
@@ -133,6 +134,13 @@ public static class EcProbe
         report["capabilities"] = CollectCapabilities(errors);
         cancellationToken.ThrowIfCancellationRequested();
 
+        var v16Sections = CollectV16DiagnosticSections(errors);
+        report["smbios"] = v16Sections.Smbios;
+        report["wmi"] = v16Sections.Wmi;
+        report["power"] = v16Sections.Power;
+        report["registry"] = v16Sections.Registry;
+        cancellationToken.ThrowIfCancellationRequested();
+
         report["classes"] = CollectClasses(errors);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -193,6 +201,8 @@ public static class EcProbe
             result["wmiGamingClassPresent"] = capabilities.Wmi.GamingClassPresent;
             result["wmiActionClassPresent"] = capabilities.Wmi.ActionClassPresent;
             result["wmiGamingMethods"] = capabilities.Wmi.GamingMethods.ToArray();
+            result["wmiHasGetGamingRgbKb"] = capabilities.Wmi.GamingMethods.Contains(
+                AcerWmiProtocol.GetGamingRgbKb, StringComparer.Ordinal);
             result["wmiSupportedProfiles"] = capabilities.Wmi.SupportedProfiles
                 .Select(profile => profile.ToString()).ToArray();
             result["apgeActionFunction"] = capabilities.Wmi.ActionFunction.ToString();
@@ -205,6 +215,7 @@ public static class EcProbe
             result["smbiosTwoAcSupport"] = capabilities.Smbios.TwoAcSupport;
             result["smbiosPdSupport"] = capabilities.Smbios.PdSupport;
             result["smbiosKeyboardColor"] = capabilities.Smbios.KeyboardColor;
+            result["smbiosLegacyRgbKeyboard"] = capabilities.Smbios.LegacyRgbKeyboard;
             result["smbiosEcLightBars"] = capabilities.Smbios.HasEcLightBars;
             result["smbiosLedArrayLength"] = capabilities.Smbios.LedArrayLength;
             result["smbiosHotkeyFunctions"] = capabilities.Smbios.HotkeyFunctions.Count;
@@ -219,6 +230,114 @@ public static class EcProbe
         }
 
         return result;
+    }
+
+    internal readonly record struct V16DiagnosticSections(
+        Dictionary<string, object?> Smbios,
+        Dictionary<string, object?> Wmi,
+        Dictionary<string, object?> Power,
+        Dictionary<string, object?> Registry);
+
+    internal static V16DiagnosticSections BuildV16DiagnosticSections(
+        AcerCapabilities capabilities,
+        ulong? powerMode0BRaw,
+        string? activeWindowsSchemeGuid,
+        PowerProfile? activeWindowsPlanProfile,
+        int? acerAgentBkHotkey,
+        int? nitroSense3BkHotkey)
+    {
+        var smbios = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["legacyRgbKeyboard"] = capabilities.Smbios.LegacyRgbKeyboard,
+            ["gamingVersion"] = capabilities.Smbios.GamingVersion,
+            ["operatingModesListed"] = capabilities.Smbios.OperatingModesListed,
+            ["keyboardColor"] = capabilities.Smbios.KeyboardColor,
+            ["keyboardType"] = capabilities.Smbios.KeyboardType,
+            ["backlightHotkey"] = capabilities.Smbios.BacklightHotkey,
+            ["touchpadHotkey"] = capabilities.Smbios.TouchpadHotkey
+        };
+
+        var hasGetGamingRgbKb = capabilities.Wmi.GamingMethods.Contains(
+            AcerWmiProtocol.GetGamingRgbKb, StringComparer.Ordinal);
+        string? decoded0B = null;
+        if (powerMode0BRaw is { } raw0B)
+        {
+            decoded0B = AcerCapabilitiesProvider.TryDecodePowerMode0B(raw0B, out var mode0B)
+                ? $"{mode0B}({(int)mode0B})"
+                : $"raw:0x{raw0B:X}";
+        }
+
+        var wmi = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["hasGetGamingRgbKb"] = hasGetGamingRgbKb,
+            ["currentPowerMode0B"] = decoded0B,
+            ["currentPowerMode0BRaw"] = powerMode0BRaw,
+            ["powerModeChannel"] = capabilities.PowerModeChannel.ToString()
+        };
+
+        var power = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["activeWindowsSchemeGuid"] = activeWindowsSchemeGuid,
+            ["activeWindowsPlanProfile"] = activeWindowsPlanProfile?.ToString()
+        };
+
+        var registry = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["acerAgentServiceBkHotkey"] = acerAgentBkHotkey,
+            ["nitroSense3BkHotkey"] = nitroSense3BkHotkey
+        };
+
+        return new V16DiagnosticSections(smbios, wmi, power, registry);
+    }
+
+    private static V16DiagnosticSections CollectV16DiagnosticSections(List<string> errors)
+    {
+        AcerCapabilities capabilities;
+        try
+        {
+            capabilities = AcerCapabilitiesProvider.Current;
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"v16/capabilities: {ex.Message}");
+            capabilities = new AcerCapabilities(
+                null, null, null, AcerSmbios.Empty, AcerWmiSurface.Empty, null, AcerModelProfile.Unknown);
+        }
+
+        ulong? powerMode0BRaw = null;
+        if (capabilities.Wmi.GamingClassPresent)
+        {
+            WithGamingInstance(instance =>
+            {
+                powerMode0BRaw = TryGetMisc(instance, (uint)AcerWmiProtocol.PowerModeOpcode);
+                return true;
+            }, errors, "v16/wmi0B");
+        }
+
+        string? activeSchemeGuid = null;
+        PowerProfile? activePlanProfile = null;
+        try
+        {
+            activeSchemeGuid = CpuPowerManager.GetActiveSchemeGuidString();
+            activePlanProfile = CpuPowerManager.GetActiveWindowsPowerPlanProfile();
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"v16/power: {ex.Message}");
+        }
+
+        int? acerAgentBkHotkey = AcerKeyboardBacklightService.ReadRegistryBacklightHotkey(
+            AcerKeyboardBacklightService.AcerAgentServiceRegPath);
+        int? nitroSense3BkHotkey = AcerKeyboardBacklightService.ReadRegistryBacklightHotkey(
+            AcerKeyboardBacklightService.NitroSense3RegPath);
+
+        return BuildV16DiagnosticSections(
+            capabilities,
+            powerMode0BRaw,
+            activeSchemeGuid,
+            activePlanProfile,
+            acerAgentBkHotkey,
+            nitroSense3BkHotkey);
     }
 
     private static Dictionary<string, object?> CollectMachine(List<string> errors)
@@ -928,12 +1047,17 @@ public static class EcProbe
         return result;
     }
 
-    internal static (int Hotkey, string Source) ResolveAcerHotkeyNumber(byte? smbiosHotkey, int? registryHotkey)
+    internal static (int Hotkey, string Source) ResolveAcerHotkeyNumber(
+        byte? smbiosHotkey,
+        int? registryHotkey,
+        int? nitroSense3Hotkey = null)
     {
         if (smbiosHotkey is > 0 and <= 0xFF)
             return (smbiosHotkey.Value, "smbios");
         if (registryHotkey is > 0 and <= 0xFF)
             return (registryHotkey.Value, "registry");
+        if (nitroSense3Hotkey is > 0 and <= 0xFF)
+            return (nitroSense3Hotkey.Value, "registry:nitroSense3");
         return (132, "fallback");
     }
 
@@ -942,7 +1066,7 @@ public static class EcProbe
             ? ((raw >> 40) & 0xFF) == 0x1E
             : null;
 
-    /// <summary>The hotkey number used as the command's second byte (SMBIOS 0xAA -> OEM registry -> 0x84).</summary>
+    /// <summary>The hotkey number used as the command's second byte (SMBIOS 0xAA -> AcerAgentService -> NitroSense -> 0x84).</summary>
     private static (int Hotkey, string Source) ReadAcerHotkeyNumber()
     {
         byte? smbiosHotkey = null;
@@ -955,21 +1079,12 @@ public static class EcProbe
             // Fall through to registry or default 0x84.
         }
 
-        int? regHotkey = null;
-        try
-        {
-            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
-                @"SOFTWARE\OEM\AcerAgentService");
+        int? regHotkey = AcerKeyboardBacklightService.ReadRegistryBacklightHotkey(
+            AcerKeyboardBacklightService.AcerAgentServiceRegPath);
+        int? nitroSense3Hotkey = AcerKeyboardBacklightService.ReadRegistryBacklightHotkey(
+            AcerKeyboardBacklightService.NitroSense3RegPath);
 
-            if (key?.GetValue("BK_Hotkey_Number") is int value)
-                regHotkey = value;
-        }
-        catch
-        {
-            // Absent on machines without Acer's agent; the observed default is 132.
-        }
-
-        return ResolveAcerHotkeyNumber(smbiosHotkey, regHotkey);
+        return ResolveAcerHotkeyNumber(smbiosHotkey, regHotkey, nitroSense3Hotkey);
     }
 
     /// <summary>
@@ -1339,9 +1454,27 @@ public static class EcProbe
                           $"(can set power mode: {capabilities.GetValueOrDefault("canSetPowerMode")})");
             sb.AppendLine($"  model profile    : {capabilities.GetValueOrDefault("modelProfile")}");
             sb.AppendLine($"  smbios gaming    : {capabilities.GetValueOrDefault("smbiosGamingVersion")}");
+            sb.AppendLine($"  smbios legacyRgb : {capabilities.GetValueOrDefault("smbiosLegacyRgbKeyboard")}");
+            sb.AppendLine($"  wmi hasGetRgbKb  : {capabilities.GetValueOrDefault("wmiHasGetGamingRgbKb")}");
             sb.AppendLine($"  wmi modes        : " +
                           $"[{string.Join(", ", capabilities.GetValueOrDefault("wmiSupportedProfiles") as string[] ?? Array.Empty<string>())}]");
             sb.AppendLine($"  apge action      : {capabilities.GetValueOrDefault("apgeActionFunction")}");
+            sb.AppendLine();
+        }
+
+        if (report.GetValueOrDefault("power") is Dictionary<string, object?> power)
+        {
+            sb.AppendLine("Windows Power Plan");
+            sb.AppendLine($"  active scheme    : {power.GetValueOrDefault("activeWindowsSchemeGuid")}");
+            sb.AppendLine($"  mapped profile   : {power.GetValueOrDefault("activeWindowsPlanProfile")}");
+            sb.AppendLine();
+        }
+
+        if (report.GetValueOrDefault("registry") is Dictionary<string, object?> registry)
+        {
+            sb.AppendLine("OEM Registry");
+            sb.AppendLine($"  AcerAgentService BK_Hotkey_Number : {registry.GetValueOrDefault("acerAgentServiceBkHotkey")}");
+            sb.AppendLine($"  NitroSense 3.1 BK_Hotkey_Number   : {registry.GetValueOrDefault("nitroSense3BkHotkey")}");
             sb.AppendLine();
         }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -9,6 +10,7 @@ using NHelper.Helpers;
 using NHelper.Hooks;
 using NHelper.Localization;
 using NHelper.Managers;
+using NHelper.Managers.Acer;
 
 namespace NHelper.Engine;
 
@@ -40,6 +42,8 @@ internal interface IInputEventsHost
     void HandleDynamicPowerLimitChanged(string source);
     void HandleBatteryCalibrationEvent(byte behavior);
     void HandleBacklightHardwareEvent(string source);
+    void HandleBacklightHotkeyEvent(byte levelByte) { }
+    void HandleExternalPowerSchemeChanged(string source) { }
 }
 
 internal sealed class InputEventsCoordinator : IDisposable
@@ -48,6 +52,10 @@ internal sealed class InputEventsCoordinator : IDisposable
     internal const long ModeKeyDebounceMs = 400;
     internal const long FnOsdDebounceMs = 180;
     internal const string TouchpadDeviceKey = "touchpad";
+    private const uint DeviceNotifyCallback = 2;
+    private const uint PbtPowerSettingChange = 0x8013;
+    private static readonly Guid GuidActivePowerScheme = new("31f9f286-5084-42fe-b720-2b0264993763");
+    private static readonly Guid GuidPowerSchemePersonality = new("245d8541-3943-4422-b025-13a784f679b7");
 
     private readonly IInputEventsHost _host;
     private readonly CancellationToken _stopToken;
@@ -61,6 +69,10 @@ internal sealed class InputEventsCoordinator : IDisposable
     private GlobalHotkeyManager? _hotkeyManager;
     private MicrophoneWatcher? _micWatcher;
     private TouchpadWatcher? _touchpadWatcher;
+    private readonly object _powerSchemeNotifyGate = new();
+    private DeviceNotifyCallbackRoutine? _powerSettingCallback;
+    private IntPtr _activeSchemeNotifyHandle;
+    private IntPtr _personalityNotifyHandle;
     private volatile bool _lastAcOnline = true;
     private int _started;
     private int _unhooked;
@@ -106,13 +118,18 @@ internal sealed class InputEventsCoordinator : IDisposable
         }
 
         byte? touchpadHotkey = null;
+        byte? backlightHotkey = null;
         try
         {
-            touchpadHotkey = AcerCapabilitiesProvider.Current.Smbios.TouchpadHotkey;
+            var caps = AcerCapabilitiesProvider.Current;
+            touchpadHotkey = caps.Smbios.TouchpadHotkey;
+            backlightHotkey = caps.Smbios.BacklightHotkey
+                ?? (byte?)AcerKeyboardBacklightService.ReadRegistryBacklightHotkey(AcerKeyboardBacklightService.AcerAgentServiceRegPath)
+                ?? (byte?)AcerKeyboardBacklightService.ReadRegistryBacklightHotkey(AcerKeyboardBacklightService.NitroSense3RegPath);
         }
         catch (Exception ex)
         {
-            Logger.Warn("Engine: could not resolve SMBIOS touchpad hotkey.", ex);
+            Logger.Warn("Engine: could not resolve SMBIOS/registry hotkeys.", ex);
         }
 
         // Seed touchpad baseline from authoritative EC firmware (APGeAction) when available,
@@ -137,20 +154,25 @@ internal sealed class InputEventsCoordinator : IDisposable
 
         _touchpadOsdTracker.ResetBaseline(TouchpadDeviceKey, firmwareTouchpadInitial ?? registryTouchpadInitial);
 
-        // Watch Acer WMI APGeEvent for the physical Mode key, Fn+Touchpad, AC status (8), Battery Boost (9), and Battery Calibration (0x0B)
+        // Watch Acer WMI APGeEvent for the physical Mode key, Fn+Touchpad, Fn+Backlight, AC status (8), Battery Boost (9), and Battery Calibration (0x0B)
         try
         {
             FirmwareEvents.ModeKeyPressed += OnFirmwareModeKeyPressed;
             FirmwareEvents.TouchpadToggled += HandleFirmwareTouchpadToggled;
+            FirmwareEvents.BacklightHotkeyChanged += OnFirmwareBacklightHotkeyChanged;
             FirmwareEvents.AdapterStatusChanged += OnFirmwareAdapterStatusChanged;
             FirmwareEvents.BatteryBoostChanged += OnFirmwareBatteryBoostChanged;
             FirmwareEvents.BatteryCalibrationChanged += OnFirmwareBatteryCalibrationChanged;
-            FirmwareEvents.Start(touchpadHotkey);
+            FirmwareEvents.Start(touchpadHotkey, backlightHotkey);
         }
         catch (Exception ex)
         {
             Logger.Warn("Engine: FirmwareEvents initialization failed.", ex);
         }
+
+        // On legacy WindowsPowerPlan models, register for OS power scheme / personality changes
+        // so external plan switches (Windows Settings / NitroSense 3.1) sync read-only to the UI.
+        TryRegisterPowerSchemeNotifications();
 
         // Install global Win32 hotkeys
         try
@@ -310,11 +332,23 @@ internal sealed class InputEventsCoordinator : IDisposable
             // Refresh dynamic power limits without re-firing Auto-Switch scenes.
             if (acOnline)
                 _host.HandleDynamicPowerLimitChanged("power-status-change");
+            _host.HandleExternalPowerSchemeChanged("power-status-change");
             return;
         }
 
         _lastAcOnline = acOnline;
         _host.HandlePowerSourceChanged(acOnline);
+    }
+
+    private void OnFirmwareBacklightHotkeyChanged(byte levelByte) =>
+        HandleFirmwareBacklightHotkeyChanged(levelByte);
+
+    internal void HandleFirmwareBacklightHotkeyChanged(byte levelByte)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        _host.HandleBacklightHotkeyEvent(levelByte);
     }
 
     private void OnFirmwareAdapterStatusChanged(byte status) =>
@@ -556,14 +590,184 @@ internal sealed class InputEventsCoordinator : IDisposable
 
         FirmwareEvents.ModeKeyPressed -= OnFirmwareModeKeyPressed;
         FirmwareEvents.TouchpadToggled -= HandleFirmwareTouchpadToggled;
+        FirmwareEvents.BacklightHotkeyChanged -= OnFirmwareBacklightHotkeyChanged;
         FirmwareEvents.AdapterStatusChanged -= OnFirmwareAdapterStatusChanged;
         FirmwareEvents.BatteryBoostChanged -= OnFirmwareBatteryBoostChanged;
         FirmwareEvents.BatteryCalibrationChanged -= OnFirmwareBatteryCalibrationChanged;
         FirmwareEvents.Stop();
+        UnregisterPowerSchemeNotifications();
         SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
         AppEvents.HotkeysChanged -= RegisterHotkeys;
         DisposeTouchpadWatcher();
     }
+
+    private void TryRegisterPowerSchemeNotifications()
+    {
+        try
+        {
+            if (AcerCapabilitiesProvider.Current.PowerModeChannel != PowerModeChannel.WindowsPowerPlan)
+                return;
+
+            DeviceNotifyCallbackRoutine callback;
+            lock (_powerSchemeNotifyGate)
+            {
+                if (IsDisposed || Volatile.Read(ref _unhooked) != 0)
+                    return;
+
+                callback = OnPowerSettingNotification;
+                _powerSettingCallback = callback;
+            }
+
+            var recipient = new DeviceNotifySubscribeParameters
+            {
+                Callback = callback,
+                Context = IntPtr.Zero
+            };
+
+            var activeGuid = GuidActivePowerScheme;
+            uint err1 = PowerSettingRegisterNotification(ref activeGuid, DeviceNotifyCallback, ref recipient, out var handle1);
+            if (err1 == 0)
+            {
+                bool abort;
+                lock (_powerSchemeNotifyGate)
+                {
+                    abort = IsDisposed || Volatile.Read(ref _unhooked) != 0;
+                    if (!abort)
+                        _activeSchemeNotifyHandle = handle1;
+                }
+
+                if (abort)
+                {
+                    PowerSettingUnregisterNotification(handle1);
+                    ClearPowerSettingCallbackIfIdle();
+                    return;
+                }
+            }
+            else
+            {
+                Logger.Warn($"Power scheme notification: PowerSettingRegisterNotification(GUID_ACTIVE_POWERSCHEME) failed (error {err1} / 0x{err1:X8}).");
+            }
+
+            lock (_powerSchemeNotifyGate)
+            {
+                if (IsDisposed || Volatile.Read(ref _unhooked) != 0)
+                    return;
+            }
+
+            var personalityGuid = GuidPowerSchemePersonality;
+            uint err2 = PowerSettingRegisterNotification(ref personalityGuid, DeviceNotifyCallback, ref recipient, out var handle2);
+            if (err2 == 0)
+            {
+                bool abort;
+                lock (_powerSchemeNotifyGate)
+                {
+                    abort = IsDisposed || Volatile.Read(ref _unhooked) != 0;
+                    if (!abort)
+                        _personalityNotifyHandle = handle2;
+                }
+
+                if (abort)
+                {
+                    PowerSettingUnregisterNotification(handle2);
+                    ClearPowerSettingCallbackIfIdle();
+                    return;
+                }
+            }
+            else
+            {
+                Logger.Warn($"Power scheme notification: PowerSettingRegisterNotification(GUID_POWERSCHEME_PERSONALITY) failed (error {err2} / 0x{err2:X8}).");
+            }
+
+            ClearPowerSettingCallbackIfIdle();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Power scheme notification: registration failed; relying on SystemEvents.PowerModeChanged.", ex);
+        }
+    }
+
+    private uint OnPowerSettingNotification(IntPtr context, uint type, IntPtr setting)
+    {
+        if (type == PbtPowerSettingChange && !IsDisposed && !_stopToken.IsCancellationRequested)
+        {
+            try
+            {
+                _host.HandleExternalPowerSchemeChanged("power-setting-notification");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Power scheme notification: handler failed.", ex);
+            }
+        }
+
+        return 0;
+    }
+
+    private void ClearPowerSettingCallbackIfIdle()
+    {
+        lock (_powerSchemeNotifyGate)
+        {
+            if (_activeSchemeNotifyHandle == IntPtr.Zero && _personalityNotifyHandle == IntPtr.Zero)
+                _powerSettingCallback = null;
+        }
+    }
+
+    private void UnregisterPowerSchemeNotifications()
+    {
+        IntPtr h1;
+        IntPtr h2;
+        lock (_powerSchemeNotifyGate)
+        {
+            h1 = _activeSchemeNotifyHandle;
+            h2 = _personalityNotifyHandle;
+            _activeSchemeNotifyHandle = IntPtr.Zero;
+            _personalityNotifyHandle = IntPtr.Zero;
+        }
+
+        if (h1 != IntPtr.Zero)
+        {
+            try
+            {
+                uint err = PowerSettingUnregisterNotification(h1);
+                if (err != 0)
+                    Logger.Warn($"Power scheme notification: unregister active scheme failed (error {err} / 0x{err:X8}).");
+            }
+            catch { }
+        }
+
+        if (h2 != IntPtr.Zero)
+        {
+            try
+            {
+                uint err = PowerSettingUnregisterNotification(h2);
+                if (err != 0)
+                    Logger.Warn($"Power scheme notification: unregister personality failed (error {err} / 0x{err:X8}).");
+            }
+            catch { }
+        }
+
+        ClearPowerSettingCallbackIfIdle();
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint DeviceNotifyCallbackRoutine(IntPtr context, uint type, IntPtr setting);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DeviceNotifySubscribeParameters
+    {
+        public DeviceNotifyCallbackRoutine Callback;
+        public IntPtr Context;
+    }
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerSettingRegisterNotification(
+        ref Guid settingGuid,
+        uint flags,
+        ref DeviceNotifySubscribeParameters recipient,
+        out IntPtr registrationHandle);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerSettingUnregisterNotification(IntPtr registrationHandle);
 
     public void Dispose()
     {

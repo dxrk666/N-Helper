@@ -304,9 +304,25 @@ public class LightingHardeningTests
             }
 
             // Exact call order & 30 ms sleeps:
-            // SetGamingLED -> sleep 30 -> SetGamingKBBacklight -> sleep 30 -> 4x (SetGamingRgbKb -> sleep 30)
-            Assert.Equal(
-                new[]
+            // Modern (>= 2.86): SetGamingLED -> sleep 30 -> SetGamingKBBacklight -> sleep 30 -> 4x (SetGamingRgbKb -> sleep 30)
+            // Legacy 3.1 (< 2.86): SetGamingKBBacklight -> sleep 30 -> SetGamingLED -> sleep 30 -> 4x (SetGamingRgbKb -> sleep 30)
+            var expectedOrder = smbiosMinor < 0x56
+                ? new[]
+                {
+                    $"array:{AcerWmiProtocol.SetGamingKBBacklight}:16",
+                    "sleep:30",
+                    $"array:{AcerWmiProtocol.SetGamingLED}:{expectedLedLength}",
+                    "sleep:30",
+                    $"scalar:{AcerWmiProtocol.SetGamingRgbKb}:0x1",
+                    "sleep:30",
+                    $"scalar:{AcerWmiProtocol.SetGamingRgbKb}:0x2",
+                    "sleep:30",
+                    $"scalar:{AcerWmiProtocol.SetGamingRgbKb}:0x4",
+                    "sleep:30",
+                    $"scalar:{AcerWmiProtocol.SetGamingRgbKb}:0x8",
+                    "sleep:30"
+                }
+                : new[]
                 {
                     $"array:{AcerWmiProtocol.SetGamingLED}:{expectedLedLength}",
                     "sleep:30",
@@ -320,8 +336,8 @@ public class LightingHardeningTests
                     "sleep:30",
                     $"scalar:{AcerWmiProtocol.SetGamingRgbKb}:0x8",
                     "sleep:30"
-                },
-                events);
+                };
+            Assert.Equal(expectedOrder, events);
 
             // High-FPS streaming (settleMs: 0) with unchanged record/mask skips per-zone sleeps
             events.Clear();
@@ -740,6 +756,296 @@ public class LightingHardeningTests
     }
 
     // -------------------------------------------------------------------------
+    // Stage 6 Test #6: WmiKeyboard probe on legacy AN515-57 (write-only 4-zone RGB)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WmiKeyboard_Probe_LegacyAN515_57_SucceedsAsWriteOnlyWithoutGetGamingRgbKb()
+    {
+        try
+        {
+            // Case A: KeyboardColor == 2, KeyboardType == null (or 5), GetGamingRgbKb absent in MOF
+            var smbiosColor2 = new AcerSmbios(
+                GamingMajor: 2,
+                GamingMinor: 0x53, // 2.83
+                GamingRecords: new[]
+                {
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 2),
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardType, 5)
+                },
+                HotkeyFunctions: Array.Empty<AcerHotkeyRecord>(),
+                LegacyRgbKeyboard: false);
+
+            var legacyWriteOnlyWmi = new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[]
+                {
+                    AcerWmiProtocol.SetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingLED
+                },
+                SupportedProfiles: Array.Empty<PowerProfile>(),
+                ActionFunction: AcerActionFunction.CoolBoost);
+
+            var capsA = new AcerCapabilities("Acer", "Nitro AN515-57", "V1.20", smbiosColor2, legacyWriteOnlyWmi, null, AcerModelProfile.Unknown);
+            using (AcerCapabilitiesProvider.OverrideCachedForTests(capsA))
+            {
+                WmiKeyboard.ResetProbeStateForTest();
+                WmiKeyboard.IsHardwareSupportedOverride = () => true;
+                WmiKeyboard.GamingInputIsArrayOverride = m => m == AcerWmiProtocol.SetGamingKBBacklight;
+
+                Assert.True(WmiKeyboard.IsAvailable());
+                Assert.True(WmiKeyboard.IsLegacyWriteOnly);
+                Assert.True(WmiKeyboard.IsLegacy31Protocol);
+                Assert.True(WmiKeyboard.EffectWritable);
+                Assert.Equal(4, WmiKeyboard.ZoneCount);
+
+                // Verify SetBrightness sends SetGamingKBBacklight directly and waking from 0% re-applies KBBacklight -> LED -> 4x RgbKb
+                var calls = new List<string>();
+                WmiKeyboard.WriteGamingArrayOverride = (m, p) => { calls.Add($"arr:{m}:{p[2]}"); return true; };
+                WmiKeyboard.WriteGamingScalarOverride = (m, p) => { calls.Add($"sca:{m}:0x{(p & 0xFF):X}"); return true; };
+                WmiKeyboard.SleepOverride = ms => calls.Add($"sleep:{ms}");
+
+                var zones = Enumerable.Repeat(new KeyboardColor(0xFF, 0x00, 0x00), 4).ToArray();
+                Assert.True(WmiKeyboard.SetBrightness(0, KeyboardEffect.Static, zones, zones[0]));
+                Assert.Equal(new[] { $"arr:{AcerWmiProtocol.SetGamingKBBacklight}:0", "sleep:30" }, calls);
+
+                calls.Clear();
+                Assert.True(WmiKeyboard.SetBrightness(75, KeyboardEffect.Static, zones, zones[0]));
+                Assert.Equal(
+                    new[]
+                    {
+                        $"arr:{AcerWmiProtocol.SetGamingKBBacklight}:75",
+                        "sleep:30",
+                        $"sca:{AcerWmiProtocol.SetGamingLED}:0x8",
+                        "sleep:30",
+                        $"sca:{AcerWmiProtocol.SetGamingRgbKb}:0x1",
+                        "sleep:30",
+                        $"sca:{AcerWmiProtocol.SetGamingRgbKb}:0x2",
+                        "sleep:30",
+                        $"sca:{AcerWmiProtocol.SetGamingRgbKb}:0x4",
+                        "sleep:30",
+                        $"sca:{AcerWmiProtocol.SetGamingRgbKb}:0x8",
+                        "sleep:30"
+                    },
+                    calls);
+            }
+
+            // Case B: SMBIOS Type 0xAB (LegacyRgbKeyboard == true) with missing KeyboardColor,
+            // GetGamingRgbKb present in MOF but returns non-zero status on 2.83 legacy BIOS
+            var smbiosAbOnly = new AcerSmbios(
+                GamingMajor: 2,
+                GamingMinor: 0x53,
+                GamingRecords: Array.Empty<AcerSmbiosRecord>(),
+                HotkeyFunctions: Array.Empty<AcerHotkeyRecord>(),
+                LegacyRgbKeyboard: true);
+
+            var legacyWithFailingGet = new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[]
+                {
+                    AcerWmiProtocol.GetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingKBBacklight
+                },
+                SupportedProfiles: Array.Empty<PowerProfile>(),
+                ActionFunction: AcerActionFunction.CoolBoost);
+
+            var capsB = new AcerCapabilities("Acer", "Nitro AN515-57", "V1.20", smbiosAbOnly, legacyWithFailingGet, null, AcerModelProfile.Unknown);
+            using (AcerCapabilitiesProvider.OverrideCachedForTests(capsB))
+            {
+                WmiKeyboard.ResetProbeStateForTest();
+                WmiKeyboard.IsHardwareSupportedOverride = () => true;
+                WmiKeyboard.ReadGamingScalarOverride = (_, _) => 0x01UL; // non-zero error status
+                WmiKeyboard.GamingInputIsArrayOverride = m => m == AcerWmiProtocol.SetGamingKBBacklight;
+
+                Assert.True(WmiKeyboard.IsAvailable());
+                Assert.True(WmiKeyboard.IsLegacyWriteOnly);
+                Assert.True(WmiKeyboard.IsLegacy31Protocol);
+                Assert.Equal(4, WmiKeyboard.ZoneCount);
+            }
+        }
+        finally
+        {
+            ResetWmiKeyboardOverrides();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 6 Test #7: Single-color 2023+ guard (ANV16-41 KeyboardColor == 1)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WmiKeyboard_Probe_SingleColor2023PlusGuard_ANV16_41_ReturnsFalse()
+    {
+        try
+        {
+            // ANV16-41: KeyboardColor == 1, SetGamingRgbKb/SetGamingKBBacklight/GetGamingRgbKb present in MOF,
+            // even if LegacyRgbKeyboard (0xAB) were true -> MUST NEVER misdetect as RGB!
+            var smbiosAnv16 = new AcerSmbios(
+                GamingMajor: 2,
+                GamingMinor: 0x60, // 2.96
+                GamingRecords: new[]
+                {
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 1),
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardType, 4)
+                },
+                HotkeyFunctions: Array.Empty<AcerHotkeyRecord>(),
+                LegacyRgbKeyboard: true);
+
+            var wmiWithRgbMethods = new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[]
+                {
+                    AcerWmiProtocol.GetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingKBBacklight
+                },
+                SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo },
+                ActionFunction: AcerActionFunction.CoolBoost);
+
+            var caps = new AcerCapabilities("Acer", "Nitro ANV16-41", "V1.10", smbiosAnv16, wmiWithRgbMethods, null, AcerModelProfile.Unknown);
+            using var scope = AcerCapabilitiesProvider.OverrideCachedForTests(caps);
+
+            WmiKeyboard.ResetProbeStateForTest();
+            WmiKeyboard.IsHardwareSupportedOverride = () => true;
+            WmiKeyboard.ReadGamingScalarOverride = (_, _) => 0x00FF8040_00UL;
+            WmiKeyboard.GamingInputIsArrayOverride = _ => true;
+
+            Assert.False(WmiKeyboard.IsAvailable());
+            Assert.False(WmiKeyboard.IsLegacyWriteOnly);
+
+            // Per-key USB keyboard guard: KeyboardType == 0 MUST return false even when
+            // KeyboardColor == 2 and LegacyRgbKeyboard == true (per-key USB is handled by AcerKeyboard, not WMI).
+            var smbiosPerKeyUsb = new AcerSmbios(
+                GamingMajor: 2,
+                GamingMinor: 0x53,
+                GamingRecords: new[]
+                {
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 2),
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardType, 0)
+                },
+                HotkeyFunctions: Array.Empty<AcerHotkeyRecord>(),
+                LegacyRgbKeyboard: true);
+
+            var perKeyCaps = new AcerCapabilities("Acer", "Predator PT515", "V1.05", smbiosPerKeyUsb, wmiWithRgbMethods, null, AcerModelProfile.Unknown);
+            using (AcerCapabilitiesProvider.OverrideCachedForTests(perKeyCaps))
+            {
+                WmiKeyboard.ResetProbeStateForTest();
+                WmiKeyboard.IsHardwareSupportedOverride = () => true;
+                WmiKeyboard.ReadGamingScalarOverride = (_, _) => 0x00FF8040_00UL;
+                WmiKeyboard.GamingInputIsArrayOverride = _ => true;
+
+                Assert.False(WmiKeyboard.IsAvailable());
+            }
+        }
+        finally
+        {
+            ResetWmiKeyboardOverrides();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 6 Test #8: WmiKeyboard.BuildRecord legacy 3.1 vs modern (>= 2.86 + GetGamingRgbKb)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WmiKeyboard_BuildRecord_Legacy31VsModern_EncodesWaveFlagAndTailAccurately()
+    {
+        var color = new KeyboardColor(0xAA, 0xBB, 0xCC);
+
+        // Legacy 3.1 Wave: [3] == 0x08, [8] == 0x03 (== [0]), [9] == 0x01, [10..15] == [2..7]
+        var legacyWave = WmiKeyboard.BuildRecord(
+            KeyboardEffect.Wave, brightness: 75, speed: 5, leftwards: true, color, isLegacy31Protocol: true);
+        Assert.Equal(16, legacyWave.Length);
+        Assert.Equal((byte)0x03, legacyWave[0]);
+        Assert.Equal((byte)5, legacyWave[1]);
+        Assert.Equal((byte)75, legacyWave[2]);
+        Assert.Equal((byte)0x08, legacyWave[3]);
+        Assert.Equal((byte)2, legacyWave[4]);
+        Assert.Equal((byte)0x03, legacyWave[8]);
+        Assert.Equal((byte)0x01, legacyWave[9]);
+        for (int i = 0; i < 6; i++)
+            Assert.Equal(legacyWave[2 + i], legacyWave[10 + i]);
+
+        // Legacy 3.1 Breathing: [8] == [0] (0x01), [9] == 0x01, [10..15] == [2..7] (including RGB)
+        var legacyBreathing = WmiKeyboard.BuildRecord(
+            KeyboardEffect.Breathing, brightness: 100, speed: 4, leftwards: false, color, isLegacy31Protocol: true);
+        Assert.Equal((byte)0x01, legacyBreathing[0]);
+        Assert.Equal((byte)0x00, legacyBreathing[3]);
+        Assert.Equal((byte)0x01, legacyBreathing[8]);
+        Assert.Equal((byte)0x01, legacyBreathing[9]);
+        for (int i = 0; i < 6; i++)
+            Assert.Equal(legacyBreathing[2 + i], legacyBreathing[10 + i]);
+
+        // Legacy 3.1 Static: [0] == 0x00, [2] == pct, [8] == 0x00, [9] == 0x01, [10] == pct, [11..15] == 0x00
+        var legacyStatic = WmiKeyboard.BuildRecord(
+            KeyboardEffect.Static, brightness: 50, speed: 0, leftwards: false, default, isLegacy31Protocol: true);
+        Assert.Equal((byte)0x00, legacyStatic[0]);
+        Assert.Equal((byte)50, legacyStatic[2]);
+        Assert.Equal((byte)0x00, legacyStatic[8]);
+        Assert.Equal((byte)0x01, legacyStatic[9]);
+        Assert.Equal((byte)50, legacyStatic[10]);
+
+        // Modern (>= 2.86 && hasGetGamingRgbKb) Wave: [3] == 0x00, [8] == 0x03, [9] == 0x01, [10..15] == 0x00
+        var modernWave = WmiKeyboard.BuildRecord(
+            KeyboardEffect.Wave, brightness: 75, speed: 5, leftwards: true, color, isLegacy31Protocol: false);
+        Assert.Equal((byte)0x03, modernWave[0]);
+        Assert.Equal((byte)0x00, modernWave[3]);
+        Assert.Equal((byte)0x03, modernWave[8]);
+        Assert.Equal((byte)0x01, modernWave[9]);
+        for (int i = 10; i < 16; i++)
+            Assert.Equal((byte)0x00, modernWave[i]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 6 Test #9: ResolveKeyboardAutoOffHotkey falls back to NitroSense 3.1 registry
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void ResolveKeyboardAutoOffHotkey_FallsBackToNitroSense3Registry_WhenSmbiosAndAcerAgentAbsent()
+    {
+        // Priority 1: SMBIOS 0xAA wins over both registries
+        Assert.Equal(0x82, AcerKeyboardBacklightService.ResolveBacklightHotkeyPriority(
+            smbiosHotkey: 0x82,
+            acerAgentRegistryHotkey: 0x83,
+            nitroSense3RegistryHotkey: 0x85,
+            probeFallback0x84: _ => (true, 0UL),
+            out _));
+
+        // Priority 2: AcerAgentService wins over NitroSense 3.1 when SMBIOS is absent
+        Assert.Equal(0x83, AcerKeyboardBacklightService.ResolveBacklightHotkeyPriority(
+            smbiosHotkey: null,
+            acerAgentRegistryHotkey: 0x83,
+            nitroSense3RegistryHotkey: 0x85,
+            probeFallback0x84: _ => (true, 0UL),
+            out _));
+
+        // Priority 3: HKLM\SOFTWARE\OEM\NitroSense\BK_Hotkey_Number when SMBIOS 0xAA & AcerAgentService absent
+        var svcNitro3 = new AcerKeyboardBacklightService(
+            new FakeWmiTransport(),
+            smbiosHotkeyProvider: () => null,
+            registryHotkeyProvider: () => null,
+            nitroSense3RegistryHotkeyProvider: () => 0x85);
+        Assert.Equal(0x85, svcNitro3.ResolveKeyboardAutoOffHotkey());
+
+        // Priority 4: Probes 0x84 only when all three sources are absent
+        Assert.Equal(0x84, AcerKeyboardBacklightService.ResolveBacklightHotkeyPriority(
+            smbiosHotkey: null,
+            acerAgentRegistryHotkey: null,
+            nitroSense3RegistryHotkey: null,
+            probeFallback0x84: _ => (true, (100UL << 32)),
+            out var probed));
+        Assert.Equal(100UL << 32, probed);
+
+        // EcProbe.ResolveAcerHotkeyNumber also supports NitroSense 3.1 fallback
+        Assert.Equal((0x85, "registry:nitroSense3"), EcProbe.ResolveAcerHotkeyNumber(null, null, 0x85));
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
@@ -756,6 +1062,7 @@ public class LightingHardeningTests
     private static void ResetWmiKeyboardOverrides()
     {
         WmiKeyboard.IsHardwareSupportedOverride = null;
+        WmiKeyboard.HasGamingMethodOverride = null;
         WmiKeyboard.ReadGamingScalarOverride = null;
         WmiKeyboard.GamingInputIsArrayOverride = null;
         WmiKeyboard.ReadGamingArrayOverride = null;

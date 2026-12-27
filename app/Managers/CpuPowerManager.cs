@@ -44,6 +44,7 @@ public static class CpuPowerManager
     private const uint ErrorMoreData = 234;
     private const uint ErrorNoMoreItems = 259;
     private const uint ErrorNotFound = 1168;
+    private const uint AccessScheme = 16; // POWER_DATA_ACCESSOR.ACCESS_SCHEME
 
     private static readonly object RequestGate = new();
     private static readonly object TestBackendGate = new();
@@ -69,6 +70,15 @@ public static class CpuPowerManager
     internal static readonly Guid Epp1SettingGuid = new("36687f9e-e3a5-4dbf-b1dc-15eb381c6864");
     internal static readonly Guid BoostSettingGuid = new("be337238-0d82-4146-a960-4f3749d470c7");
     internal static readonly Guid Boost1SettingGuid = new("be337238-0d82-4146-a960-4f3749d470c8");
+
+    // Standard Windows Power Plan GUIDs (legacy NitroSense 3.1 operating modes).
+    internal static readonly Guid PowerSaverSchemeGuid = new("a1841308-3541-4fab-bc81-f71556f20b4a");
+    internal static readonly Guid BalancedSchemeGuid = new("381b4222-f694-41f0-9685-ff5bb260df2e");
+    internal static readonly Guid HighPerformanceSchemeGuid = new("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
+
+    // Windows 11 Modern Standby (S0ix) Power Overlay GUIDs (fallback when classic plans are hidden).
+    internal static readonly Guid BetterBatteryOverlayGuid = new("961cc777-2547-4f9d-8174-7d86181b8a7a");
+    internal static readonly Guid BalancedOverlayGuid = Guid.Empty;
     internal static readonly Guid BestPerformanceOverlayGuid = new("ded574b5-45a0-4f42-8737-46345c09c238");
     private static readonly Guid MinSettingGuid = new("893dee8e-2bef-41e0-89c6-b55d0929964c");
     private static readonly Guid MaxSettingGuid = new("bc5038f7-23e0-4960-96da-33abaf5935ec");
@@ -110,6 +120,10 @@ public static class CpuPowerManager
         uint WriteDcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, uint valueIndex);
         uint SetActiveScheme(Guid schemeGuid);
         (int ExitCode, string StdOut, string StdErr) RunPowerCfg(string arguments);
+        IReadOnlyList<Guid> EnumerateSchemes() => Array.Empty<Guid>();
+        uint SetActiveOverlayScheme(Guid overlayGuid) => ErrorNotFound;
+        uint GetActualOverlayScheme(out Guid overlayGuid) { overlayGuid = Guid.Empty; return ErrorNotFound; }
+        uint GetEffectiveOverlayScheme(out Guid overlayGuid) { overlayGuid = Guid.Empty; return ErrorNotFound; }
     }
 
     internal interface IPowerBackupStore
@@ -214,6 +228,109 @@ public static class CpuPowerManager
         {
             var s = schemeGuid;
             return PowerSetActiveScheme(IntPtr.Zero, ref s);
+        }
+
+        public IReadOnlyList<Guid> EnumerateSchemes()
+        {
+            var schemes = new List<Guid>();
+            var guidSize = (uint)Marshal.SizeOf<Guid>();
+            for (uint index = 0; index < 256; index++)
+            {
+                uint size = guidSize;
+                var buffer = Marshal.AllocHGlobal((int)size);
+                try
+                {
+                    var err = PowerEnumerate(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, AccessScheme, index, buffer, ref size);
+                    if (err == ErrorNoMoreItems)
+                        break;
+
+                    if (err == ErrorMoreData && size >= guidSize)
+                    {
+                        Marshal.FreeHGlobal(buffer);
+                        buffer = IntPtr.Zero;
+                        buffer = Marshal.AllocHGlobal((int)size);
+                        err = PowerEnumerate(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, AccessScheme, index, buffer, ref size);
+                    }
+
+                    if (err != 0)
+                    {
+                        Logger.Warn($"CPU power: PowerEnumerate(index={index}) failed with error {err} (0x{err:X8}).");
+                        break;
+                    }
+
+                    if (size >= guidSize)
+                    {
+                        var guid = Marshal.PtrToStructure<Guid>(buffer);
+                        if (guid != Guid.Empty)
+                            schemes.Add(guid);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"CPU power: PowerEnumerate(index={index}) threw.", ex);
+                    break;
+                }
+                finally
+                {
+                    if (buffer != IntPtr.Zero)
+                        Marshal.FreeHGlobal(buffer);
+                }
+            }
+
+            return schemes;
+        }
+
+        public uint SetActiveOverlayScheme(Guid overlayGuid)
+        {
+            try
+            {
+                var g = overlayGuid;
+                return PowerSetActiveOverlayScheme(ref g);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                Logger.Info("CPU power: PowerSetActiveOverlayScheme is not exported by powrprof.dll on this OS.");
+                return ErrorNotFound;
+            }
+            catch (DllNotFoundException)
+            {
+                Logger.Warn("CPU power: powrprof.dll could not be loaded for PowerSetActiveOverlayScheme.");
+                return ErrorNotFound;
+            }
+        }
+
+        public uint GetActualOverlayScheme(out Guid overlayGuid)
+        {
+            overlayGuid = Guid.Empty;
+            try
+            {
+                return PowerGetActualOverlayScheme(out overlayGuid);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return ErrorNotFound;
+            }
+            catch (DllNotFoundException)
+            {
+                return ErrorNotFound;
+            }
+        }
+
+        public uint GetEffectiveOverlayScheme(out Guid overlayGuid)
+        {
+            overlayGuid = Guid.Empty;
+            try
+            {
+                return PowerGetEffectiveOverlayScheme(out overlayGuid);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return ErrorNotFound;
+            }
+            catch (DllNotFoundException)
+            {
+                return ErrorNotFound;
+            }
         }
 
         public (int ExitCode, string StdOut, string StdErr) RunPowerCfg(string arguments)
@@ -1576,6 +1693,25 @@ public static class CpuPowerManager
         ref Guid schemeGuid);
 
     [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerEnumerate(
+        IntPtr rootPowerKey,
+        IntPtr schemeGuid,
+        IntPtr subGroupOfPowerSettingsGuid,
+        uint accessFlags,
+        uint index,
+        IntPtr buffer,
+        ref uint bufferSize);
+
+    [DllImport("powrprof.dll", EntryPoint = "PowerSetActiveOverlayScheme", SetLastError = true)]
+    private static extern uint PowerSetActiveOverlayScheme(ref Guid overlaySchemeGuid);
+
+    [DllImport("powrprof.dll", EntryPoint = "PowerGetActualOverlayScheme", SetLastError = true)]
+    private static extern uint PowerGetActualOverlayScheme(out Guid actualOverlayGuid);
+
+    [DllImport("powrprof.dll", EntryPoint = "PowerGetEffectiveOverlayScheme", SetLastError = true)]
+    private static extern uint PowerGetEffectiveOverlayScheme(out Guid effectiveOverlayGuid);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
     private static extern uint PowerReadPossibleValue(
         IntPtr rootPowerKey,
         ref Guid subGroupGuid,
@@ -2107,5 +2243,289 @@ public static class CpuPowerManager
         {
             lockHandle.Dispose();
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Legacy NitroSense 3.1 Windows Power Plan switching (with S0ix Overlay & EPP fallback)
+    // -------------------------------------------------------------------------
+
+    internal static Guid MapProfileToWindowsSchemeGuid(PowerProfile profile) => profile switch
+    {
+        PowerProfile.Quiet or PowerProfile.Eco => PowerSaverSchemeGuid,
+        PowerProfile.Performance or PowerProfile.Turbo => HighPerformanceSchemeGuid,
+        _ => BalancedSchemeGuid
+    };
+
+    internal static Guid MapProfileToOverlayGuid(PowerProfile profile) => profile switch
+    {
+        PowerProfile.Quiet or PowerProfile.Eco => BetterBatteryOverlayGuid,
+        PowerProfile.Performance or PowerProfile.Turbo => BestPerformanceOverlayGuid,
+        _ => BalancedOverlayGuid
+    };
+
+    internal static PowerProfile? MapWindowsSchemeGuidToProfile(Guid schemeGuid)
+    {
+        if (schemeGuid == PowerSaverSchemeGuid) return PowerProfile.Quiet;
+        if (schemeGuid == BalancedSchemeGuid) return PowerProfile.Balanced;
+        if (schemeGuid == HighPerformanceSchemeGuid) return PowerProfile.Performance;
+        return null;
+    }
+
+    internal static PowerProfile? MapOverlayGuidToProfile(Guid overlayGuid)
+    {
+        if (overlayGuid == BetterBatteryOverlayGuid) return PowerProfile.Quiet;
+        if (overlayGuid == BalancedOverlayGuid) return PowerProfile.Balanced;
+        if (overlayGuid == BestPerformanceOverlayGuid) return PowerProfile.Performance;
+        return null;
+    }
+
+    internal static int MapProfileToFallbackEpp(PowerProfile profile) => profile switch
+    {
+        PowerProfile.Quiet or PowerProfile.Eco => 75,
+        PowerProfile.Performance or PowerProfile.Turbo => 0,
+        _ => 50
+    };
+
+    /// <summary>Returns the currently active Windows power scheme GUID in standard D-format, or null.</summary>
+    public static string? GetActiveSchemeGuidString() => GetActiveSchemeGuidString(_backend);
+
+    internal static string? GetActiveSchemeGuidString(IPowerSchemeBackend backend) =>
+        GetActiveSchemeGuid(backend)?.ToString("D");
+
+    /// <summary>
+    /// Reads the active Windows Power Plan (and Windows 11 Power Overlay when classic Power Saver /
+    /// High Performance plans are hidden on Modern Standby) and maps it to a <see cref="PowerProfile"/>.
+    /// </summary>
+    public static PowerProfile? GetActiveWindowsPowerPlanProfile() =>
+        GetActiveWindowsPowerPlanProfile(_backend);
+
+    internal static PowerProfile? GetActiveWindowsPowerPlanProfile(IPowerSchemeBackend backend)
+    {
+        try
+        {
+            var activeGuid = GetActiveSchemeGuid(backend);
+            if (!activeGuid.HasValue)
+                return null;
+
+            if (activeGuid.Value == PowerSaverSchemeGuid)
+                return PowerProfile.Quiet;
+            if (activeGuid.Value == HighPerformanceSchemeGuid)
+                return PowerProfile.Performance;
+
+            if (activeGuid.Value == BalancedSchemeGuid)
+            {
+                var schemes = SafeEnumerateSchemes(backend);
+                bool classicPlansHidden = schemes.Count == 0 ||
+                    !schemes.Contains(PowerSaverSchemeGuid) ||
+                    !schemes.Contains(HighPerformanceSchemeGuid);
+
+                if (classicPlansHidden && TryGetActiveOverlayGuid(backend, out var overlayGuid))
+                {
+                    var overlayProfile = MapOverlayGuidToProfile(overlayGuid);
+                    if (overlayProfile.HasValue)
+                        return overlayProfile.Value;
+                }
+
+                return PowerProfile.Balanced;
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("WindowsPowerPlan: could not read active Windows power plan.", ex);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Switches the Windows Power Plan for legacy NitroSense 3.1 models (Quiet = Power Saver,
+    /// Balanced = Balanced, Performance = High Performance), falling back to Windows 11 Power
+    /// Overlay on Modern Standby (S0ix) when classic plans are hidden, and finally to PERFEPP.
+    /// </summary>
+    public static bool SetWindowsPowerPlan(PowerProfile profile) =>
+        SetWindowsPowerPlan(profile, _backend, _backupStore);
+
+    internal static bool SetWindowsPowerPlan(
+        PowerProfile profile,
+        IPowerSchemeBackend backend,
+        IPowerBackupStore? backupStore = null)
+    {
+        var store = ResolveBackupStore(backend, backupStore);
+        if (!TryAcquirePowerLock(backend, TimeSpan.FromSeconds(5), out var lockHandle))
+        {
+            Logger.Warn($"WindowsPowerPlan: could not acquire power settings lock to switch to {profile}.");
+            return false;
+        }
+
+        try
+        {
+            var targetScheme = MapProfileToWindowsSchemeGuid(profile);
+            var schemes = SafeEnumerateSchemes(backend);
+            bool hasPowerSaver = schemes.Contains(PowerSaverSchemeGuid);
+            bool hasHighPerformance = schemes.Contains(HighPerformanceSchemeGuid);
+            bool hasTargetClassicScheme = schemes.Contains(targetScheme);
+
+            // Step 1: Classic Windows Power Plan when present in OS (PowerEnumerate).
+            if (hasTargetClassicScheme)
+            {
+                if (ActivateScheme(backend, targetScheme, out var activateErr))
+                {
+                    // On Modern Standby (S0ix), Balanced exists while Power Saver / High Performance are hidden;
+                    // reset the Windows 11 Power Overlay back to Balanced so returning from Quiet/Performance works,
+                    // and if the overlay API is unavailable, reset PERFEPP back to Balanced (50%) for symmetry.
+                    if (targetScheme == BalancedSchemeGuid && (!hasPowerSaver || !hasHighPerformance))
+                    {
+                        var overlayErr = TrySetOverlayScheme(backend, BalancedOverlayGuid);
+                        if (overlayErr != 0)
+                        {
+                            Logger.Info(
+                                $"WindowsPowerPlan: Balanced scheme activated, overlay reset returned error {overlayErr} (0x{overlayErr:X8}); resetting PERFEPP to Balanced.");
+                            ApplyWindowsPowerPlanEppFallbackLocked(PowerProfile.Balanced, backend, store);
+                        }
+                    }
+
+                    Logger.Info($"WindowsPowerPlan: activated classic scheme {targetScheme:D} for {profile}.");
+                    return true;
+                }
+
+                Logger.Warn(
+                    $"WindowsPowerPlan: classic scheme {targetScheme:D} for {profile} failed ({activateErr}); trying Power Overlay fallback.");
+            }
+            else
+            {
+                Logger.Info(
+                    $"WindowsPowerPlan: classic scheme {targetScheme:D} for {profile} is not present in PowerEnumerate " +
+                    $"(enumerated {schemes.Count} scheme(s)); trying Windows 11 Power Overlay fallback.");
+            }
+
+            // Step 2: Windows 11 Modern Standby (S0ix) Power Overlay fallback.
+            var activeBefore = GetActiveSchemeGuid(backend);
+            if (activeBefore != BalancedSchemeGuid && (schemes.Count == 0 || schemes.Contains(BalancedSchemeGuid)))
+            {
+                if (!ActivateScheme(backend, BalancedSchemeGuid, out var balErr))
+                {
+                    Logger.Warn(
+                        $"WindowsPowerPlan: could not activate Balanced scheme {BalancedSchemeGuid:D} before applying overlay ({balErr}).");
+                }
+            }
+
+            var targetOverlay = MapProfileToOverlayGuid(profile);
+            var setOverlayErr = TrySetOverlayScheme(backend, targetOverlay);
+            if (setOverlayErr == 0)
+            {
+                Logger.Info($"WindowsPowerPlan: applied Windows Power Overlay {targetOverlay:D} for {profile}.");
+                return true;
+            }
+
+            Logger.Warn(
+                $"WindowsPowerPlan: PowerSetActiveOverlayScheme({targetOverlay:D}) failed with error {setOverlayErr} " +
+                $"(0x{setOverlayErr:X8}); falling back to PERFEPP.");
+
+            // Step 3: Clean PERFEPP fallback when both classic schemes and Power Overlay are unavailable.
+            return ApplyWindowsPowerPlanEppFallbackLocked(profile, backend, store);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"WindowsPowerPlan: failed to switch power plan to {profile}.", ex);
+            return false;
+        }
+        finally
+        {
+            lockHandle.Dispose();
+        }
+    }
+
+    private static IReadOnlyList<Guid> SafeEnumerateSchemes(IPowerSchemeBackend backend)
+    {
+        try
+        {
+            return backend.EnumerateSchemes() ?? Array.Empty<Guid>();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("WindowsPowerPlan: EnumerateSchemes threw.", ex);
+            return Array.Empty<Guid>();
+        }
+    }
+
+    private static uint TrySetOverlayScheme(IPowerSchemeBackend backend, Guid overlayGuid)
+    {
+        try
+        {
+            return backend.SetActiveOverlayScheme(overlayGuid);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"WindowsPowerPlan: SetActiveOverlayScheme({overlayGuid:D}) threw.", ex);
+            return ErrorNotFound;
+        }
+    }
+
+    private static bool TryGetActiveOverlayGuid(IPowerSchemeBackend backend, out Guid overlayGuid)
+    {
+        overlayGuid = Guid.Empty;
+        try
+        {
+            if (backend.GetActualOverlayScheme(out var actual) == 0)
+            {
+                overlayGuid = actual;
+                return true;
+            }
+        }
+        catch
+        {
+            // Fall through to PowerGetEffectiveOverlayScheme.
+        }
+
+        try
+        {
+            if (backend.GetEffectiveOverlayScheme(out var effective) == 0)
+            {
+                overlayGuid = effective;
+                return true;
+            }
+        }
+        catch
+        {
+            // Overlay query unavailable on this OS.
+        }
+
+        return false;
+    }
+
+    private static bool ApplyWindowsPowerPlanEppFallbackLocked(
+        PowerProfile profile,
+        IPowerSchemeBackend backend,
+        IPowerBackupStore store)
+    {
+        var schemeGuid = GetActiveSchemeGuid(backend);
+        if (!schemeGuid.HasValue)
+        {
+            Logger.Warn($"WindowsPowerPlan: PERFEPP fallback for {profile} could not determine active power scheme.");
+            return false;
+        }
+
+        var epp = MapProfileToFallbackEpp(profile);
+        EnsureEppBackup(backend, store, schemeGuid.Value);
+
+        var acOk = WriteSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: true, epp, out var acErr);
+        var dcOk = WriteSetting(backend, schemeGuid.Value, EppSettingGuid, EppSetting, isOnline: false, epp, out var dcErr);
+        if (!acOk && !dcOk)
+        {
+            Logger.Warn($"WindowsPowerPlan: PERFEPP fallback failed for {profile} (AC={acErr}, DC={dcErr}).");
+            return false;
+        }
+
+        TryWriteSecondarySetting(backend, schemeGuid.Value, Epp1SettingGuid, Epp1Setting, epp, "WindowsPowerPlan EPP fallback");
+
+        if (!ActivateScheme(backend, schemeGuid.Value, out var actErr))
+        {
+            Logger.Warn($"WindowsPowerPlan: PERFEPP fallback could not reactivate scheme {schemeGuid.Value:D} ({actErr}).");
+            return false;
+        }
+
+        Logger.Info($"WindowsPowerPlan: applied PERFEPP={epp}% fallback for {profile} on scheme {schemeGuid.Value:D}.");
+        return true;
     }
 }

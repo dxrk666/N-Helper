@@ -25,7 +25,14 @@ internal enum PowerModeChannel
     /// reported, but not written: no such machine has been measured, and an unverified firmware
     /// write is worse than a clear "not supported".
     /// </summary>
-    ActionFunction7
+    ActionFunction7,
+
+    /// <summary>
+    /// Standard Windows Power Plans (Power Saver / Balanced / High Performance, with Windows 11
+    /// Modern Standby Power Overlay fallback) for legacy Nitro 5/7 models (2018-2021, NitroSense 3.1)
+    /// whose BIOS does not implement WMI operating mode 0x0A/0x0B.
+    /// </summary>
+    WindowsPowerPlan
 }
 
 /// <summary>What <c>APGeAction</c> function 7 is on this firmware, from its own answer.</summary>
@@ -42,10 +49,11 @@ internal sealed record AcerWmiSurface(
     bool ActionClassPresent,
     IReadOnlyList<string> GamingMethods,
     IReadOnlyList<PowerProfile> SupportedProfiles,
-    AcerActionFunction ActionFunction)
+    AcerActionFunction ActionFunction,
+    bool ProbeInconclusive = false)
 {
     public static AcerWmiSurface Empty { get; } = new(
-        false, false, Array.Empty<string>(), Array.Empty<PowerProfile>(), AcerActionFunction.Unknown);
+        false, false, Array.Empty<string>(), Array.Empty<PowerProfile>(), AcerActionFunction.Unknown, ProbeInconclusive: false);
 }
 
 /// <summary>Dynamic AC / Battery Boost status probed over WMI (<c>APGeAction(0x0A)</c> &amp; <c>GetGamingSysInfo(0x02)</c>).</summary>
@@ -83,14 +91,22 @@ internal sealed record AcerCapabilities(
     string? SystemFamily = null,
     AcerWmiPowerLimits? WmiPowerLimits = null)
 {
-    public PowerModeChannel PowerModeChannel =>
-        EcHid is { Modes.Count: > 0 } ? PowerModeChannel.EcHid
-        : Wmi.SupportedProfiles.Count > 0 ? PowerModeChannel.Wmi
-        : Wmi.ActionFunction == AcerActionFunction.OperatingMode ? PowerModeChannel.ActionFunction7
+    internal static readonly IReadOnlyList<PowerProfile> WindowsPowerPlanProfiles =
+        new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance };
+
+    public PowerModeChannel PowerModeChannel => ResolvePowerModeChannel(EcHid, Wmi);
+
+    internal static PowerModeChannel ResolvePowerModeChannel(EcHidInfo? ecHid, AcerWmiSurface wmi) =>
+        ecHid is { Modes.Count: > 0 } ? PowerModeChannel.EcHid
+        : wmi.SupportedProfiles.Count > 0 ? PowerModeChannel.Wmi
+        : wmi.ActionFunction == AcerActionFunction.OperatingMode ? PowerModeChannel.ActionFunction7
+        : !wmi.ProbeInconclusive && (wmi.GamingClassPresent || (wmi.ActionClassPresent && wmi.ActionFunction == AcerActionFunction.CoolBoost))
+            ? PowerModeChannel.WindowsPowerPlan
         : PowerModeChannel.None;
 
     /// <summary>True when N-Helper can actually change the operating mode here.</summary>
-    public bool CanSetPowerMode => PowerModeChannel is PowerModeChannel.EcHid or PowerModeChannel.Wmi;
+    public bool CanSetPowerMode =>
+        PowerModeChannel is PowerModeChannel.EcHid or PowerModeChannel.Wmi or PowerModeChannel.WindowsPowerPlan;
 
     /// <summary>
     /// Whether the channel N-Helper would use can select Turbo. This is what the UI shows, so it
@@ -173,11 +189,15 @@ internal sealed record AcerCapabilities(
         {
             PowerModeChannel.EcHid => EcHid?.Modes ?? Array.Empty<PowerProfile>(),
             PowerModeChannel.Wmi => Wmi.SupportedProfiles,
+            PowerModeChannel.WindowsPowerPlan => WindowsPowerPlanProfiles,
             _ => Array.Empty<PowerProfile>()
         };
 
         if (!isOnline)
         {
+            if (PowerModeChannel == PowerModeChannel.WindowsPowerPlan)
+                return supported;
+
             return EmbeddedControllerRules
                 ? supported.Where(p => p is PowerProfile.Quiet or PowerProfile.Balanced).ToArray()
                 : supported.Where(p => p is PowerProfile.Eco or PowerProfile.Quiet or PowerProfile.Balanced).ToArray();
@@ -385,7 +405,7 @@ internal static class AcerCapabilitiesProvider
     {
         var (manufacturer, model, systemFamily, bios) = ReadIdentity();
         var smbios = AcerSmbios.Read();
-        var wmi = ProbeWmi();
+        var wmi = ProbeWmi(smbios);
         var ecHid = ProbeEcHid();
         var wmiPowerLimits = (wmi.GamingClassPresent || wmi.ActionClassPresent) && ecHid is not { Modes.Count: > 0 }
             ? ReadWmiPowerLimits(AcerWmiManager.Transport, smbios, wmi.ActionClassPresent, wmi.GamingClassPresent)
@@ -514,38 +534,71 @@ internal static class AcerCapabilitiesProvider
             smbios.PdSupport);
     }
 
-    private static AcerWmiSurface ProbeWmi() => ProbeWmi(AcerWmiManager.Transport);
+    private static AcerWmiSurface ProbeWmi(AcerSmbios smbios) => ProbeWmi(AcerWmiManager.Transport, smbios);
 
-    internal static AcerWmiSurface ProbeWmi(IAcerWmiTransport transport)
+    internal static AcerWmiSurface ProbeWmi(IAcerWmiTransport transport, AcerSmbios? smbios = null)
     {
         var gamingPresent = transport.TryGetClassMethods(AcerWmiProtocol.GamingClass, out var gamingMethods);
         var methods = gamingMethods ?? Array.Empty<string>();
         IReadOnlyList<PowerProfile> profiles = Array.Empty<PowerProfile>();
         var action = AcerActionFunction.Unknown;
+        var probeInconclusive = false;
 
         if (gamingPresent)
         {
-            var read = ReadSupportedProfiles(transport);
+            var read = ReadSupportedProfiles(transport, out var raw0A);
 
-            // Older gaming firmware (AN515-55, gaming interface 2.77) does not implement the
-            // supported-profiles query and answers raw 1, so the mask is empty. Acer's own
-            // NitroSense then offers Quiet/Balanced/Performance and writes the mode with the same
-            // SetGamingMiscSetting payload N-Helper uses, so assume that baseline rather than none.
-            if (read.Count == 0 &&
-                methods.Contains(AcerWmiProtocol.SetGamingMiscSetting) &&
-                methods.Contains(AcerWmiProtocol.GetGamingMiscSetting))
+            // Priority 2: GetGamingMiscSetting(0x0A) returned status 0 and a non-empty profile mask
+            // (all 2023+ WMI models including ANV16-41).
+            if (read.Count > 0)
             {
-                profiles = new[]
+                profiles = read;
+            }
+            // Priority 3 (tightened gate): 2022 Nitro 5 (e.g. AN515-58) where 0x0A is absent/zero,
+            // SMBIOS confirms >= 2.86 or OperatingModesListed, AND GetGamingMiscSetting(0x0B) returns
+            // status 0 with a valid mode code (0/1/4/5/6). Legacy 2018-2021 BIOS (< 2.86 and not
+            // OperatingModesListed, e.g. AN515-57 2.83) intentionally fall through to WindowsPowerPlan
+            // even if 0x0B returns a dummy 0x0000 response.
+            else if (
+                methods.Contains(AcerWmiProtocol.SetGamingMiscSetting) &&
+                methods.Contains(AcerWmiProtocol.GetGamingMiscSetting) &&
+                smbios is not null &&
+                (smbios.IsGamingVersionAtLeast(2, 0x56) || smbios.OperatingModesListed))
+            {
+                if (TryReadCurrentPowerMode0B(transport, out var mode0B, out var raw0B))
                 {
-                    PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance
-                };
-                Logger.Info(
-                    "Capabilities: the firmware does not list operating modes; assuming the Nitro " +
-                    "baseline (Quiet/Balanced/Performance).");
+                    profiles = new[]
+                    {
+                        PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance
+                    };
+                    Logger.Info(
+                        $"Capabilities: GetGamingMiscSetting(0x0A) unavailable, but SMBIOS " +
+                        $"(v={smbios.GamingVersion?.ToString("0.00") ?? "unknown"}, operatingModesListed={smbios.OperatingModesListed}) " +
+                        $"and GetGamingMiscSetting(0x0B)={mode0B} confirm WMI 0x0B; using baseline [Quiet, Balanced, Performance].");
+                }
+                else if (raw0A is null && raw0B is null)
+                {
+                    // Both WMI calls failed at transport/access level (e.g. transient WMI hiccup or
+                    // unelevated probe) on >= 2.86 / OperatingModesListed firmware: defer channel
+                    // selection instead of misclassifying as legacy WindowsPowerPlan.
+                    probeInconclusive = true;
+                    Logger.Warn(
+                        $"Capabilities: GetGamingMiscSetting(0x0A) and (0x0B) both returned null on SMBIOS " +
+                        $"(v={smbios.GamingVersion?.ToString("0.00") ?? "unknown"}, operatingModesListed={smbios.OperatingModesListed}); " +
+                        "marking probe inconclusive instead of falling back to WindowsPowerPlan.");
+                }
+                else
+                {
+                    Logger.Info(
+                        "Capabilities: WMI operating modes (0x0A/0x0B) returned explicit empty/error responses; " +
+                        "falling through to APGeAction(7) / WindowsPowerPlan.");
+                }
             }
             else
             {
-                profiles = read;
+                Logger.Info(
+                    "Capabilities: WMI operating modes (0x0A/0x0B) not confirmed on this firmware; " +
+                    "falling through to APGeAction(7) / WindowsPowerPlan.");
             }
         }
 
@@ -553,18 +606,61 @@ internal static class AcerCapabilitiesProvider
         if (actionPresent)
             action = ReadActionFunction(transport);
 
-        return new AcerWmiSurface(gamingPresent, actionPresent, methods, profiles, action);
+        return new AcerWmiSurface(gamingPresent, actionPresent, methods, profiles, action, probeInconclusive);
     }
 
-    internal static IReadOnlyList<PowerProfile> ReadSupportedProfiles(IAcerWmiTransport transport)
+    internal static bool TryDecodePowerMode0B(ulong raw, out PowerProfile mode)
     {
+        mode = default;
+        if ((raw & AcerWmiProtocol.ByteMask) != 0)
+            return false;
+
+        var code = (raw >> 8) & AcerWmiProtocol.ByteMask;
+        if (!Enum.IsDefined(typeof(PowerProfile), code))
+            return false;
+
+        mode = (PowerProfile)code;
+        return true;
+    }
+
+    internal static bool TryReadCurrentPowerMode0B(
+        IAcerWmiTransport transport,
+        out PowerProfile mode,
+        out ulong? raw)
+    {
+        mode = default;
+        raw = null;
         try
         {
-            var raw = transport.ReadGamingMethod(
+            raw = transport.ReadGamingMethod(
+                AcerWmiProtocol.GetGamingMiscSetting,
+                (uint)AcerWmiProtocol.PowerModeOpcode,
+                logFailure: false);
+            if (raw is not { } value)
+                return false;
+
+            return TryDecodePowerMode0B(value, out mode);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Capabilities: could not read GetGamingMiscSetting(0x0B).", ex);
+            return false;
+        }
+    }
+
+    internal static IReadOnlyList<PowerProfile> ReadSupportedProfiles(IAcerWmiTransport transport) =>
+        ReadSupportedProfiles(transport, out _);
+
+    internal static IReadOnlyList<PowerProfile> ReadSupportedProfiles(IAcerWmiTransport transport, out ulong? raw0A)
+    {
+        raw0A = null;
+        try
+        {
+            raw0A = transport.ReadGamingMethod(
                 AcerWmiProtocol.GetGamingMiscSetting,
                 AcerWmiProtocol.SupportedProfilesSetting,
                 logFailure: false);
-            if (raw is not { } value) return Array.Empty<PowerProfile>();
+            if (raw0A is not { } value) return Array.Empty<PowerProfile>();
             if ((value & AcerWmiProtocol.ByteMask) != 0) return Array.Empty<PowerProfile>();
 
             var mask = (int)((value >> 8) & 0xFF);

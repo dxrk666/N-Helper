@@ -51,6 +51,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal const int MaxAutoFanReassertRetries = 5;
     internal const int DefaultDynamicPowerLimitCoalesceMs = 80;
     internal const int DefaultBacklightSyncCoalesceMs = 120;
+    internal const long BacklightHotkeyDoubleStepGuardMs = 150;
+    internal const long WindowsPowerPlanSelfTriggerGuardMs = 600;
 
     public const int HotkeyIdDashboard = 1;
     public const int HotkeyIdOverlay = 2;
@@ -91,6 +93,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private volatile string? _pendingDynamicPowerLimitSource;
     private int _backlightSyncRunning;
     private volatile string? _pendingBacklightSyncSource;
+    private int _externalPowerSchemeSyncRunning;
+    private volatile string? _pendingExternalPowerSchemeSource;
     private int _powerSourceTransitionDepth;
     private (AppFanMode EffectiveMode, bool AntiThrottleActive, bool FansLocked)? _lastLoggedFanState;
     private bool _fanWriteFailureLogged;
@@ -102,6 +106,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private long _calibrationStateVersion;
     private long _lastEcModeSwitchTickMs = long.MinValue;
     private long _lastFanAutoGraceTickMs = long.MinValue;
+    private long _lastBacklightHotkeyTickMs = long.MinValue;
+    private volatile bool _startupPowerApplyCompleted;
     private PowerProfile? _lastBlinkedMode;
 
     private readonly TelemetryPoller _telemetryPoller;
@@ -260,6 +266,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<int, int, Task<bool>>? SetCustomFansOverrideForTest { get; set; }
     internal Func<int, int, int, CancellationToken, Task<bool>>? SetCustomFansWithSettleOverrideForTest { get; set; }
     internal Func<PowerProfile?>? GetEcPowerModeOverrideForTest { get; set; }
+    internal Func<PowerProfile?>? GetWindowsPowerPlanModeOverrideForTest { get; set; }
+    internal Func<bool>? IsLegacyWriteOnlyRgbOverrideForTest { get; set; }
+    internal Func<int, KeyboardEffect, IReadOnlyList<KeyboardColor>, KeyboardColor, bool>? SetWmiRgbBrightnessOverrideForTest { get; set; }
+    internal int ExternalPowerSchemeSyncCoalesceMsForTest { get; set; } = DefaultDynamicPowerLimitCoalesceMs;
     internal Func<bool?>? GetCoolBoostOverrideForTest { get; set; }
     internal Func<bool, bool>? SetCoolBoostOverrideForTest { get; set; }
     internal Func<bool>? CoolBoostSupportedOverrideForTest { get; set; }
@@ -677,11 +687,21 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     ? GetEcPowerModeOverrideForTest()
                     : AcerWmiManager.GetEcPowerMode();
                 if (ecMode.HasValue && !_hasSavedPowerProfile)
+                {
                     CurrentProfile = ClampModeForCurrentSource(ecMode.Value, IsAcPower);
+                }
+                else
+                {
+                    var winPlanMode = GetWindowsPowerPlanModeOverrideForTest != null
+                        ? GetWindowsPowerPlanModeOverrideForTest()
+                        : (!SkipHostSideEffectsForTest ? AcerWmiManager.GetWindowsPowerPlanMode() : null);
+                    if (winPlanMode.HasValue && !_hasSavedPowerProfile)
+                        CurrentProfile = ClampModeForCurrentSource(winPlanMode.Value, IsAcPower);
+                }
             }
             catch (Exception ex)
             {
-                Logger.Warn("Engine: initial EC power mode probe failed.", ex);
+                Logger.Warn("Engine: initial power mode probe failed.", ex);
             }
         }
 
@@ -1042,11 +1062,14 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         {
             try
             {
+                if (startupApplied)
+                    Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
                 if (startupApplied && !canceled && !IsDisposed && !_stopToken.IsCancellationRequested && ShouldScheduleAmdSmu())
                     ScheduleDeferredAmdSmuReapply(appliedProfile, onBattery, "startup", delayMs: PowerModeSmuSettleMsForTest);
             }
             finally
             {
+                _startupPowerApplyCompleted = true;
                 _powerGate.Release();
             }
         }
@@ -1377,6 +1400,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         {
             try
             {
+                if (modeApplied)
+                    Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
                 if (modeApplied && !canceled && !deferAmdSmuReapply && !IsDisposed && !_stopToken.IsCancellationRequested && ShouldScheduleAmdSmu())
                     ScheduleDeferredAmdSmuReapply(clamped, onBattery, trigger, delayMs: PowerModeSmuSettleMsForTest);
             }
@@ -1887,6 +1912,35 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public void SetKeyboardBrightness(int pct)
     {
         CancelPendingPostModeLighting();
+
+        bool routeToWmiRgb = SetWmiRgbBrightnessOverrideForTest != null ||
+            (!_previewMode && IsRgbKeyboard && !AcerKeyboard.IsAvailable() && WmiKeyboard.IsAvailable());
+        if (routeToWmiRgb)
+        {
+            int clamped = Math.Clamp(pct, 0, 100);
+            RgbBrightness = clamped;
+            KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(clamped);
+            SaveSetting(RgbBrightnessKey, clamped);
+            SaveSetting(KeyboardBrightnessKey, KeyboardBrightness);
+
+            var effectColor = new KeyboardColor(CurrentRgbColor.R, CurrentRgbColor.G, CurrentRgbColor.B);
+            var zoneColors = RgbPerZoneMode
+                ? ToKeyboardColors(CurrentRgbZoneColors)
+                : new[] { effectColor, effectColor, effectColor, effectColor };
+
+            if (SetWmiRgbBrightnessOverrideForTest != null)
+            {
+                SetWmiRgbBrightnessOverrideForTest(clamped, CurrentRgbEffect, zoneColors, effectColor);
+            }
+            else
+            {
+                WmiKeyboard.SetBrightness(clamped, CurrentRgbEffect, zoneColors, effectColor);
+            }
+
+            StateChanged?.Invoke();
+            return;
+        }
+
         int snapped = AcerWmiManager.NearestKeyboardBrightness(pct);
         KeyboardBrightness = snapped;
         SaveSetting(KeyboardBrightnessKey, snapped);
@@ -3058,10 +3112,61 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     void IInputEventsHost.HandleBacklightHardwareEvent(string source) => HandleBacklightHardwareEvent(source);
 
+    void IInputEventsHost.HandleBacklightHotkeyEvent(byte levelByte) => HandleBacklightHotkeyEvent(levelByte);
+
+    void IInputEventsHost.HandleExternalPowerSchemeChanged(string source) => HandleExternalPowerSchemeChanged(source);
+
+    private bool IsLegacyWriteOnlyRgbForBacklightSync() =>
+        IsLegacyWriteOnlyRgbOverrideForTest != null
+            ? IsLegacyWriteOnlyRgbOverrideForTest()
+            : !SkipHostSideEffectsForTest && IsRgbKeyboard && !AcerKeyboard.IsAvailable() && WmiKeyboard.IsLegacyWriteOnly;
+
+    internal static int? DecodeBacklightHotkeyBrightness(byte levelByte)
+    {
+        if (levelByte == 0)
+            return 0;
+        if (levelByte <= 4)
+            return levelByte * 25;
+        if (levelByte <= 100)
+            return AcerWmiManager.NearestKeyboardBrightness(levelByte);
+        return null;
+    }
+
     internal void HandleBacklightHardwareEvent(string source)
     {
         if (IsDisposed || _cts.IsCancellationRequested)
             return;
+
+        // On legacy NitroSense 3.1 write-only 4-zone RGB (GetGamingKBBacklight / GetGamingRgbKb absent),
+        // EC already stepped the hardware brightness on Fn+F9/F10: update cached UI brightness by +-25%
+        // strictly read-only without sending any WMI write. Guard against double-stepping when a BIOS
+        // emits both APGeEvent kind 1 (absolute level) and RIM_TYPEKEYBOARD E0 6F/70 for the same press.
+        if (IsLegacyWriteOnlyRgbForBacklightSync() &&
+            source is nameof(NHelper.Hooks.AcerRawHidEventKind.BacklightBrightnessUp)
+                   or nameof(NHelper.Hooks.AcerRawHidEventKind.BacklightBrightnessDown))
+        {
+            long lastHotkeyTick = Volatile.Read(ref _lastBacklightHotkeyTickMs);
+            if (lastHotkeyTick != long.MinValue)
+            {
+                long elapsedMs = CurrentMonotonicMs() - lastHotkeyTick;
+                if (elapsedMs >= 0 && elapsedMs < BacklightHotkeyDoubleStepGuardMs)
+                {
+                    Logger.Info($"Keyboard: skipped duplicate relative {source} step ({elapsedMs}ms after APGeEvent backlight hotkey sync).");
+                    return;
+                }
+            }
+
+            int delta = source == nameof(NHelper.Hooks.AcerRawHidEventKind.BacklightBrightnessUp) ? 25 : -25;
+            int updated = Math.Clamp(RgbBrightness + delta, 0, 100);
+            if (updated != RgbBrightness || KeyboardBrightness != updated)
+            {
+                RgbBrightness = updated;
+                KeyboardBrightness = updated;
+                Logger.Info($"Keyboard: stepped write-only 4-zone RGB UI brightness after {source} -> {updated}% (read-only).");
+                SafeInvokeStateChanged();
+            }
+            return;
+        }
 
         _pendingBacklightSyncSource = source;
         if (Interlocked.Exchange(ref _backlightSyncRunning, 1) != 0)
@@ -3097,6 +3202,161 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     HandleBacklightHardwareEvent(trailing);
             }
         });
+    }
+
+    internal void HandleBacklightHotkeyEvent(byte levelByte)
+    {
+        if (IsDisposed || _cts.IsCancellationRequested)
+            return;
+
+        // Strictly read-only sync from APGeEvent kind 1 (BK_Hotkey_Number); never writes back to WMI/EC.
+        bool writeOnlyOrDirect = IsLegacyWriteOnlyRgbForBacklightSync() ||
+            (SkipHostSideEffectsForTest && GetKeyboardBacklightStateOverrideForTest == null);
+
+        if (writeOnlyOrDirect)
+        {
+            var decoded = DecodeBacklightHotkeyBrightness(levelByte);
+            if (decoded is { } pct)
+            {
+                Volatile.Write(ref _lastBacklightHotkeyTickMs, CurrentMonotonicMs());
+                bool changed = false;
+                if (IsRgbKeyboard)
+                {
+                    if (RgbBrightness != pct)
+                    {
+                        RgbBrightness = pct;
+                        changed = true;
+                    }
+                }
+                if (KeyboardBrightness != pct)
+                {
+                    KeyboardBrightness = pct;
+                    changed = true;
+                }
+
+                if (changed)
+                {
+                    Logger.Info($"Keyboard: synced backlight hotkey event (detail[2]=0x{levelByte:X2} -> {pct}%, read-only).");
+                    SafeInvokeStateChanged();
+                }
+            }
+            return;
+        }
+
+        HandleBacklightHardwareEvent($"wmi-backlight-hotkey:0x{levelByte:X2}");
+    }
+
+    internal void HandleExternalPowerSchemeChanged(string source)
+    {
+        if (IsDisposed || _cts.IsCancellationRequested)
+            return;
+
+        if (GetWindowsPowerPlanModeOverrideForTest == null &&
+            (SkipHostSideEffectsForTest || AcerCapabilitiesProvider.Current.PowerModeChannel != PowerModeChannel.WindowsPowerPlan))
+        {
+            return;
+        }
+
+        _pendingExternalPowerSchemeSource = source;
+        if (Interlocked.Exchange(ref _externalPowerSchemeSyncRunning, 1) != 0)
+            return;
+
+        var token = _stopToken;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!IsDisposed && !token.IsCancellationRequested)
+                {
+                    if (_pendingExternalPowerSchemeSource is null)
+                        break;
+
+                    int coalesceMs = ExternalPowerSchemeSyncCoalesceMsForTest;
+                    if (coalesceMs > 0)
+                        await Task.Delay(coalesceMs, token).ConfigureAwait(false);
+
+                    var nextSource = Interlocked.Exchange(ref _pendingExternalPowerSchemeSource, null);
+                    if (nextSource is null)
+                        break;
+
+                    SyncWindowsPowerPlanReadOnly(nextSource);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                Interlocked.Exchange(ref _externalPowerSchemeSyncRunning, 0);
+                var trailing = Interlocked.Exchange(ref _pendingExternalPowerSchemeSource, null);
+                if (trailing != null && !IsDisposed && !token.IsCancellationRequested)
+                    HandleExternalPowerSchemeChanged(trailing);
+            }
+        });
+    }
+
+    internal bool SyncWindowsPowerPlanReadOnly(string source)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return false;
+
+        if (GetWindowsPowerPlanModeOverrideForTest == null &&
+            (SkipHostSideEffectsForTest ||
+             !_startupPowerApplyCompleted ||
+             AcerCapabilitiesProvider.Current.PowerModeChannel != PowerModeChannel.WindowsPowerPlan))
+        {
+            return false;
+        }
+
+        // Guard against self-triggered OS notifications (e.g. PERFEPP fallback reactivating Balanced
+        // right after _powerGate releases, which would otherwise overwrite CurrentProfile).
+        long lastSwitchTick = Interlocked.Read(ref _lastEcModeSwitchTickMs);
+        if (lastSwitchTick != long.MinValue)
+        {
+            long elapsedMs = CurrentMonotonicMs() - lastSwitchTick;
+            if (elapsedMs >= 0 && elapsedMs < WindowsPowerPlanSelfTriggerGuardMs)
+                return false;
+        }
+
+        // Non-blocking try-acquire: if _powerGate is held by an in-flight SetPowerModeCoreAsync,
+        // skip so we never deadlock or race our own power plan write.
+        if (!_powerGate.Wait(0))
+            return false;
+
+        PowerProfile? synced = null;
+        try
+        {
+            if (IsDisposed || _stopToken.IsCancellationRequested)
+                return false;
+
+            var live = GetWindowsPowerPlanModeOverrideForTest != null
+                ? GetWindowsPowerPlanModeOverrideForTest()
+                : AcerWmiManager.GetWindowsPowerPlanMode();
+
+            if (!live.HasValue || live.Value == CurrentProfile)
+                return false;
+
+            CurrentProfile = live.Value;
+            _hasSavedPowerProfile = true;
+            SaveSetting("LastPowerProfile", (int)live.Value);
+            synced = live.Value;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"WindowsPowerPlan: read-only OS scheme sync failed (source={source}).", ex);
+            return false;
+        }
+        finally
+        {
+            _powerGate.Release();
+        }
+
+        if (synced.HasValue)
+        {
+            Logger.Info($"Engine: synced external Windows power scheme -> {synced.Value} (source={source}, read-only).");
+            SafeInvokeStateChanged();
+            return true;
+        }
+
+        return false;
     }
 
     internal void RefreshBacklightStateReadOnly(string source)
@@ -3307,6 +3567,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             {
                 try
                 {
+                    if (resumeApplied)
+                        Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
                     if (resumeApplied && !canceled && !IsDisposed && !token.IsCancellationRequested && ShouldScheduleAmdSmu())
                         ScheduleDeferredAmdSmuReapply(appliedProfile, onBattery, "resume", delayMs: PowerModeSmuSettleMsForTest);
                 }

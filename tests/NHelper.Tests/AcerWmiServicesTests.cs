@@ -1555,7 +1555,7 @@ public class AcerWmiServicesTests
     }
 
     [Fact]
-    public void CapabilitiesProvider_ProbeWmi_EmptyMaskWithMiscMethods_FallsBackToNitroBaseline()
+    public void CapabilitiesProvider_ProbeWmi_EmptyMaskWithConfirmed0x0BAndSmbiosGate_FallsBackToNitroBaseline()
     {
         var transport = new FakeAcerWmiTransport
         {
@@ -1566,10 +1566,13 @@ public class AcerWmiServicesTests
             AcerWmiProtocol.GetGamingMiscSetting,
             AcerWmiProtocol.SetGamingMiscSetting
         ];
-        // Older firmware answers 1 (status low byte = 1, mask byte = 0)
+        // Older firmware answers 1 on 0x0A (status low byte = 1, mask byte = 0)
         transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SupportedProfilesSetting)] = 1UL;
+        // 2022 Nitro 5 (SMBIOS 2.86 + valid GetGamingMiscSetting(0x0B) status 0, mode 1) confirms WMI 0x0B baseline.
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, (uint)AcerWmiProtocol.PowerModeOpcode)] = 0x0100UL;
+        var smbios2022 = new AcerSmbios(2, 0x56, Array.Empty<AcerSmbiosRecord>(), Array.Empty<AcerHotkeyRecord>());
 
-        var surface = AcerCapabilitiesProvider.ProbeWmi(transport);
+        var surface = AcerCapabilitiesProvider.ProbeWmi(transport, smbios2022);
 
         Assert.True(surface.GamingClassPresent);
         Assert.False(surface.ActionClassPresent);
@@ -1577,13 +1580,19 @@ public class AcerWmiServicesTests
             [PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance],
             surface.SupportedProfiles);
         Assert.Equal(AcerActionFunction.Unknown, surface.ActionFunction);
+
+        // Without SMBIOS >= 2.86 / OperatingModesListed, legacy BIOS falls through to WindowsPowerPlan instead of WMI 0x0B.
+        var legacySurface = AcerCapabilitiesProvider.ProbeWmi(transport, AcerSmbios.Empty);
+        Assert.Empty(legacySurface.SupportedProfiles);
+        var legacyCaps = new AcerCapabilities("Acer", "Nitro AN515-57", "V1.20", AcerSmbios.Empty, legacySurface, null, AcerModelProfile.Unknown);
+        Assert.Equal(PowerModeChannel.WindowsPowerPlan, legacyCaps.PowerModeChannel);
     }
 
     [Theory]
     [InlineData(0xFFFFFFFFUL)]
     [InlineData(0x00003301UL)]
     [InlineData(0x00007301UL)]
-    public void ReadSupportedProfiles_NonZeroStatusByte_ReturnsEmptyAndTriggersBaselineFallback(ulong errorRaw)
+    public void ReadSupportedProfiles_NonZeroStatusByte_ReturnsEmptyAndNeverDecodesGarbageTurboOrEco(ulong errorRaw)
     {
         var transport = new FakeAcerWmiTransport
         {
@@ -1600,13 +1609,26 @@ public class AcerWmiServicesTests
         var direct = AcerCapabilitiesProvider.ReadSupportedProfiles(transport);
         Assert.Empty(direct);
 
-        // ProbeWmi falls back cleanly to the controlled Nitro baseline [Quiet, Balanced, Performance].
-        var surface = AcerCapabilitiesProvider.ProbeWmi(transport);
+        // Without confirmed 0x0B + SMBIOS >= 2.86, ProbeWmi leaves WMI profiles empty -> WindowsPowerPlan [Quiet, Balanced, Performance].
+        var legacySurface = AcerCapabilitiesProvider.ProbeWmi(transport, AcerSmbios.Empty);
+        Assert.Empty(legacySurface.SupportedProfiles);
+        var legacyCaps = new AcerCapabilities("Acer", "Nitro AN515-57", "V1.20", AcerSmbios.Empty, legacySurface, null, AcerModelProfile.Unknown);
+        Assert.Equal(PowerModeChannel.WindowsPowerPlan, legacyCaps.PowerModeChannel);
         Assert.Equal(
             [PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance],
-            surface.SupportedProfiles);
-        Assert.DoesNotContain(PowerProfile.Turbo, surface.SupportedProfiles);
-        Assert.DoesNotContain(PowerProfile.Eco, surface.SupportedProfiles);
+            legacyCaps.AllowedModes(isOnline: true));
+        Assert.DoesNotContain(PowerProfile.Turbo, legacyCaps.AllowedModes(isOnline: true));
+        Assert.DoesNotContain(PowerProfile.Eco, legacyCaps.AllowedModes(isOnline: true));
+
+        // With confirmed 0x0B + SMBIOS >= 2.86 (2022 Nitro 5), ProbeWmi selects WMI baseline without garbage Turbo/Eco.
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, (uint)AcerWmiProtocol.PowerModeOpcode)] = 0x0100UL;
+        var smbios2022 = new AcerSmbios(2, 0x56, Array.Empty<AcerSmbiosRecord>(), Array.Empty<AcerHotkeyRecord>());
+        var wmi2022Surface = AcerCapabilitiesProvider.ProbeWmi(transport, smbios2022);
+        Assert.Equal(
+            [PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance],
+            wmi2022Surface.SupportedProfiles);
+        Assert.DoesNotContain(PowerProfile.Turbo, wmi2022Surface.SupportedProfiles);
+        Assert.DoesNotContain(PowerProfile.Eco, wmi2022Surface.SupportedProfiles);
     }
 
     [Fact]

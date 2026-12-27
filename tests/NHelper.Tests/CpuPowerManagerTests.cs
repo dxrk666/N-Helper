@@ -37,6 +37,12 @@ public class CpuPowerManagerTests
         public Dictionary<(Guid Setting, bool IsAc), uint> Values { get; } = new();
         public List<(Guid Scheme, Guid Subgroup, Guid Setting, bool IsAc, uint Value)> WriteCalls { get; } = new();
         public List<Guid> SetActiveCalls { get; } = new();
+        public List<Guid> EnumeratedSchemes { get; } = new();
+        public List<Guid> SetOverlayCalls { get; } = new();
+        public uint SetOverlayResult { get; set; }
+        public uint GetActualOverlayResult { get; set; } = 1168;
+        public uint GetEffectiveOverlayResult { get; set; } = 1168;
+        public Guid ActiveOverlay { get; set; } = Guid.Empty;
         public List<string> PowerCfgCalls { get; } = new();
         public int GetActiveSchemeCallCount { get; private set; }
         public int ReadCallCount { get; private set; }
@@ -133,7 +139,31 @@ public class CpuPowerManagerTests
         public uint SetActiveScheme(Guid schemeGuid)
         {
             SetActiveCalls.Add(schemeGuid);
+            if (SetActiveSchemeResult == 0)
+                ActiveScheme = schemeGuid;
             return SetActiveSchemeResult;
+        }
+
+        public IReadOnlyList<Guid> EnumerateSchemes() => EnumeratedSchemes.ToArray();
+
+        public uint SetActiveOverlayScheme(Guid overlayGuid)
+        {
+            SetOverlayCalls.Add(overlayGuid);
+            if (SetOverlayResult == 0)
+                ActiveOverlay = overlayGuid;
+            return SetOverlayResult;
+        }
+
+        public uint GetActualOverlayScheme(out Guid overlayGuid)
+        {
+            overlayGuid = GetActualOverlayResult == 0 ? ActiveOverlay : Guid.Empty;
+            return GetActualOverlayResult;
+        }
+
+        public uint GetEffectiveOverlayScheme(out Guid overlayGuid)
+        {
+            overlayGuid = GetEffectiveOverlayResult == 0 ? ActiveOverlay : Guid.Empty;
+            return GetEffectiveOverlayResult;
         }
 
         public (int ExitCode, string StdOut, string StdErr) RunPowerCfg(string arguments)
@@ -1162,5 +1192,143 @@ public class CpuPowerManagerTests
         {
             CpuPowerManager.SetLastAppliedVersionForTests(previousLastApplied);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test #5: Legacy NitroSense 3.1 WindowsPowerPlan GUID mapping, reverse
+    // readback, S0ix Modern Standby Power Overlay fallback & PERFEPP fallback
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task WindowsPowerPlan_GuidMapping_ReverseReadback_AndS0ixModernStandbyFallback()
+    {
+        // Exact NitroSense 3.1 Windows Power Plan GUIDs
+        Assert.Equal(new Guid("a1841308-3541-4fab-bc81-f71556f20b4a"), CpuPowerManager.MapProfileToWindowsSchemeGuid(PowerProfile.Quiet));
+        Assert.Equal(new Guid("381b4222-f694-41f0-9685-ff5bb260df2e"), CpuPowerManager.MapProfileToWindowsSchemeGuid(PowerProfile.Balanced));
+        Assert.Equal(new Guid("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"), CpuPowerManager.MapProfileToWindowsSchemeGuid(PowerProfile.Performance));
+
+        Assert.Equal(PowerProfile.Quiet, CpuPowerManager.MapWindowsSchemeGuidToProfile(CpuPowerManager.PowerSaverSchemeGuid));
+        Assert.Equal(PowerProfile.Balanced, CpuPowerManager.MapWindowsSchemeGuidToProfile(CpuPowerManager.BalancedSchemeGuid));
+        Assert.Equal(PowerProfile.Performance, CpuPowerManager.MapWindowsSchemeGuidToProfile(CpuPowerManager.HighPerformanceSchemeGuid));
+        Assert.Null(CpuPowerManager.MapWindowsSchemeGuidToProfile(Guid.NewGuid()));
+
+        // Exact Windows 11 Power Overlay GUIDs
+        Assert.Equal(new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a"), CpuPowerManager.MapProfileToOverlayGuid(PowerProfile.Quiet));
+        Assert.Equal(Guid.Empty, CpuPowerManager.MapProfileToOverlayGuid(PowerProfile.Balanced));
+        Assert.Equal(new Guid("ded574b5-45a0-4f42-8737-46345c09c238"), CpuPowerManager.MapProfileToOverlayGuid(PowerProfile.Performance));
+
+        // 1. Classic OS where Power Saver, Balanced, High Performance are all enumerated
+        var classicBackend = new FakePowerSchemeBackend();
+        classicBackend.EnumeratedSchemes.AddRange(new[]
+        {
+            CpuPowerManager.PowerSaverSchemeGuid,
+            CpuPowerManager.BalancedSchemeGuid,
+            CpuPowerManager.HighPerformanceSchemeGuid
+        });
+
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Quiet, classicBackend));
+        Assert.Equal(CpuPowerManager.PowerSaverSchemeGuid, classicBackend.ActiveScheme);
+        Assert.Equal(PowerProfile.Quiet, CpuPowerManager.GetActiveWindowsPowerPlanProfile(classicBackend));
+        Assert.Empty(classicBackend.SetOverlayCalls);
+
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Performance, classicBackend));
+        Assert.Equal(CpuPowerManager.HighPerformanceSchemeGuid, classicBackend.ActiveScheme);
+        Assert.Equal(PowerProfile.Performance, CpuPowerManager.GetActiveWindowsPowerPlanProfile(classicBackend));
+
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Balanced, classicBackend));
+        Assert.Equal(CpuPowerManager.BalancedSchemeGuid, classicBackend.ActiveScheme);
+        Assert.Equal(PowerProfile.Balanced, CpuPowerManager.GetActiveWindowsPowerPlanProfile(classicBackend));
+
+        // 2. Windows 11 Modern Standby (S0ix): only Balanced is present in PowerEnumerate -> Power Overlay fallback
+        var s0ixBackend = new FakePowerSchemeBackend
+        {
+            ActiveScheme = CpuPowerManager.BalancedSchemeGuid,
+            SetOverlayResult = 0,
+            GetActualOverlayResult = 0
+        };
+        s0ixBackend.EnumeratedSchemes.Add(CpuPowerManager.BalancedSchemeGuid);
+
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Performance, s0ixBackend));
+        Assert.Equal(CpuPowerManager.BestPerformanceOverlayGuid, s0ixBackend.SetOverlayCalls[^1]);
+        Assert.Equal(PowerProfile.Performance, CpuPowerManager.GetActiveWindowsPowerPlanProfile(s0ixBackend));
+
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Quiet, s0ixBackend));
+        Assert.Equal(CpuPowerManager.BetterBatteryOverlayGuid, s0ixBackend.SetOverlayCalls[^1]);
+        Assert.Equal(PowerProfile.Quiet, CpuPowerManager.GetActiveWindowsPowerPlanProfile(s0ixBackend));
+
+        // Returning to Balanced on S0ix also resets the Power Overlay back to Guid.Empty
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Balanced, s0ixBackend));
+        Assert.Equal(CpuPowerManager.BalancedOverlayGuid, s0ixBackend.SetOverlayCalls[^1]);
+        Assert.Equal(PowerProfile.Balanced, CpuPowerManager.GetActiveWindowsPowerPlanProfile(s0ixBackend));
+
+        // 3. Double fallback when classic plans are hidden AND PowerSetActiveOverlayScheme fails -> PERFEPP fallback without crashing
+        var eppFallbackBackend = new FakePowerSchemeBackend
+        {
+            ActiveScheme = CpuPowerManager.BalancedSchemeGuid,
+            SetOverlayResult = 1168 // ERROR_NOT_FOUND
+        };
+        eppFallbackBackend.EnumeratedSchemes.Add(CpuPowerManager.BalancedSchemeGuid);
+        eppFallbackBackend.SetValue(CpuPowerManager.EppSettingGuid, ac: 50, dc: 50);
+
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Performance, eppFallbackBackend));
+        Assert.Equal(0u, eppFallbackBackend.Values[(CpuPowerManager.EppSettingGuid, true)]);
+        Assert.Equal(0u, eppFallbackBackend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Quiet, eppFallbackBackend));
+        Assert.Equal(75u, eppFallbackBackend.Values[(CpuPowerManager.EppSettingGuid, true)]);
+        Assert.Equal(75u, eppFallbackBackend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+
+        // Returning to Balanced when overlay is unavailable also restores PERFEPP back to 50% on AC & DC
+        Assert.True(CpuPowerManager.SetWindowsPowerPlan(PowerProfile.Balanced, eppFallbackBackend));
+        Assert.Equal(50u, eppFallbackBackend.Values[(CpuPowerManager.EppSettingGuid, true)]);
+        Assert.Equal(50u, eppFallbackBackend.Values[(CpuPowerManager.EppSettingGuid, false)]);
+
+        // 4. Engine read-only external Windows power scheme sync: updates CurrentProfile without writeback,
+        // ignores unchanged profile, and never deadlocks when _powerGate is already held.
+        using var engine = NHelperEngine.CreateUninitializedForTest(hasNvidiaGpu: false);
+        int hardwareWrites = 0;
+        int stateChanges = 0;
+        engine.SetPowerModeOverrideForTest = _ => { hardwareWrites++; return Task.CompletedTask; };
+        engine.StateChanged += () => stateChanges++;
+        PowerProfile livePlan = PowerProfile.Performance;
+        engine.GetWindowsPowerPlanModeOverrideForTest = () => livePlan;
+
+        Assert.True(engine.SyncWindowsPowerPlanReadOnly("test-os-change"));
+        Assert.Equal(PowerProfile.Performance, engine.CurrentProfile);
+        Assert.Equal(1, stateChanges);
+        Assert.Equal(0, hardwareWrites);
+
+        // Repeated notification with unchanged profile does not spam StateChanged
+        Assert.False(engine.SyncWindowsPowerPlanReadOnly("test-os-repeat"));
+        Assert.Equal(1, stateChanges);
+
+        // Busy _powerGate skips immediately without blocking/deadlocking
+        livePlan = PowerProfile.Quiet;
+        Assert.True(engine.PowerGateForTest.Wait(0));
+        try
+        {
+            Assert.False(engine.SyncWindowsPowerPlanReadOnly("test-busy-gate"));
+            Assert.Equal(PowerProfile.Performance, engine.CurrentProfile);
+        }
+        finally
+        {
+            engine.PowerGateForTest.Release();
+        }
+
+        // 5. Self-write guard: within 600ms of SetPowerModeAsync (e.g. PERFEPP fallback activating Balanced),
+        // SyncWindowsPowerPlanReadOnly does not overwrite CurrentProfile; after >= 600ms it syncs normally.
+        long nowMs = 20_000;
+        engine.TickCountMsProviderForTest = () => Volatile.Read(ref nowMs);
+        engine.SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true);
+        await engine.SetPowerModeAsync(PowerProfile.Performance, showOsd: false, trigger: "user");
+        livePlan = PowerProfile.Balanced;
+
+        nowMs += 200; // within 600ms self-trigger window -> skipped
+        Assert.False(engine.SyncWindowsPowerPlanReadOnly("self-triggered-balanced"));
+        Assert.Equal(PowerProfile.Performance, engine.CurrentProfile);
+
+        nowMs += NHelperEngine.WindowsPowerPlanSelfTriggerGuardMs; // past guard window -> syncs externally
+        Assert.True(engine.SyncWindowsPowerPlanReadOnly("external-balanced"));
+        Assert.Equal(PowerProfile.Balanced, engine.CurrentProfile);
     }
 }

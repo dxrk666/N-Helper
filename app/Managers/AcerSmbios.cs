@@ -47,11 +47,12 @@ public sealed record AcerSmbios(
     byte? GamingMajor,
     byte? GamingMinor,
     IReadOnlyList<AcerSmbiosRecord> GamingRecords,
-    IReadOnlyList<AcerHotkeyRecord> HotkeyFunctions)
+    IReadOnlyList<AcerHotkeyRecord> HotkeyFunctions,
+    bool LegacyRgbKeyboard = false)
 {
     private const uint RawSmbios = 0x52534D42; // 'RSMB'
 
-    public static AcerSmbios Empty { get; } = new(null, null, Array.Empty<AcerSmbiosRecord>(), Array.Empty<AcerHotkeyRecord>());
+    public static AcerSmbios Empty { get; } = new(null, null, Array.Empty<AcerSmbiosRecord>(), Array.Empty<AcerHotkeyRecord>(), LegacyRgbKeyboard: false);
 
     /// <summary>Major version byte from SMBIOS Type 0xAC[4], if present.</summary>
     public byte? GamingVersionMajor => GamingMajor;
@@ -60,11 +61,23 @@ public sealed record AcerSmbios(
     public byte? GamingVersionMinor => GamingMinor;
 
     /// <summary>
+    /// True when SMBIOS Type 0xAC reports a gaming interface version &gt;= <paramref name="major"/>.<paramref name="minor"/>
+    /// (the minor byte is decimal, e.g. 86 / 0x56 for 2.86).
+    /// </summary>
+    public bool IsGamingVersionAtLeast(byte major, byte minor) =>
+        GamingVersionMajor > major || (GamingVersionMajor == major && GamingVersionMinor >= minor);
+
+    /// <summary>
+    /// True on legacy NitroSense 3.1 firmware whose SMBIOS gaming version is absent or below 2.86
+    /// (e.g. 2.83 / bytes 02 53 on AN515-57).
+    /// </summary>
+    public bool IsLegacyGamingVersion => !IsGamingVersionAtLeast(2, 0x56);
+
+    /// <summary>
     /// True on SMBIOS gaming interface &gt;= 2.96 (bytes 02 60 or major &gt; 2), where
     /// <c>Get/SetGamingMiscSetting(0x06)</c> uses the 2-bit POST Animation + Boot Sound Mute table.
     /// </summary>
-    public bool SupportsBootSoundMute =>
-        GamingVersionMajor > 2 || (GamingVersionMajor == 2 && GamingVersionMinor >= 0x60);
+    public bool SupportsBootSoundMute => IsGamingVersionAtLeast(2, 0x60);
 
     /// <summary>E.g. 2.83 on an AN515-57 (bytes 02 53).</summary>
     public double? GamingVersion =>
@@ -141,6 +154,7 @@ public sealed record AcerSmbios(
         return $"gaming interface {version}; " +
                $"operating modes {(OperatingModesListed ? "listed" : "not listed")}; " +
                $"keyboard colour {KeyboardColor?.ToString() ?? "unknown"}; " +
+               $"legacy rgb {(LegacyRgbKeyboard ? "yes" : "no")}; " +
                $"ec light bars {(HasEcLightBars ? "yes" : "no")}; " +
                $"hotkey functions {HotkeyFunctions.Count}{acInfo}";
     }
@@ -172,6 +186,7 @@ public sealed record AcerSmbios(
         byte? major = null, minor = null;
         var gaming = new List<AcerSmbiosRecord>();
         var hotkeys = new List<AcerHotkeyRecord>();
+        var legacyRgbKeyboard = false;
 
         var offset = 0;
         while (offset + 4 <= table.Length)
@@ -189,6 +204,19 @@ public sealed record AcerSmbios(
                 for (var i = 6; i + 3 <= formatted.Length; i += 3)
                     gaming.Add(new AcerSmbiosRecord(formatted[i], (ushort)(formatted[i + 1] | (formatted[i + 2] << 8))));
             }
+            else if (type == 0xAB && formatted.Length >= 9)
+            {
+                // Type 0xAB (171): 5-byte entries starting at offset 4 within the formatted length.
+                // Entry byte 0 == 0x13 (19) marks a legacy 4-zone RGB keyboard.
+                for (var i = 4; i + 5 <= formatted.Length; i += 5)
+                {
+                    if (formatted[i] == 0x13)
+                    {
+                        legacyRgbKeyboard = true;
+                        break;
+                    }
+                }
+            }
             else if (type == 0xAA && formatted.Length >= 18)
             {
                 // After a 14-byte header come 4-byte records: function, flag, u16 value.
@@ -205,7 +233,7 @@ public sealed record AcerSmbios(
             offset = next + 2;
         }
 
-        return new AcerSmbios(major, minor, gaming, hotkeys);
+        return new AcerSmbios(major, minor, gaming, hotkeys, legacyRgbKeyboard);
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

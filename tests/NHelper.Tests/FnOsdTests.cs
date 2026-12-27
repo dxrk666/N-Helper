@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.ExceptionServices;
@@ -8,6 +9,7 @@ using System.Threading.Tasks;
 using Microsoft.Win32;
 using NHelper.Engine;
 using NHelper.Helpers;
+using NHelper.Hooks;
 using NHelper.Localization;
 using NHelper.Managers;
 using NHelper.Managers.Acer;
@@ -1044,7 +1046,157 @@ public class FnOsdTests
         public void HandlePowerSourceChanged(bool acOnline) { }
         public void HandleDynamicPowerLimitChanged(string source) { }
         public void HandleBatteryCalibrationEvent(byte behavior) { }
-        public void HandleBacklightHardwareEvent(string source) { }
+        public void HandleBacklightHardwareEvent(string source) => BacklightHardwareSources.Add(source);
+        public void HandleBacklightHotkeyEvent(byte levelByte) => BacklightHotkeyLevels.Add(levelByte);
+
+        public List<string> BacklightHardwareSources { get; } = new();
+        public List<byte> BacklightHotkeyLevels { get; } = new();
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 6 Test #10: Legacy NitroKeyHook 0x6F/0x70 E0 + FirmwareEvents
+    // BacklightHotkeyChanged (strictly read-only without WMI writeback)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void LegacyFnBacklightSync_NitroKeyHookE0AndFirmwareEvents_AreStrictlyReadOnly()
+    {
+        const uint HeaderSize = 24;
+
+        static byte[] BuildRawKeyboard(uint dwType, ushort makeCode, ushort flags)
+        {
+            var buf = new byte[HeaderSize + 16];
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0, 4), dwType);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan((int)HeaderSize, 2), makeCode);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan((int)HeaderSize + 2, 2), flags);
+            return buf;
+        }
+
+        // 1. NitroKeyHook RIM_TYPEKEYBOARD parsing: 0x6F E0 -> Up, 0x70 E0 -> Down
+        Assert.Equal(
+            AcerRawHidEventKind.BacklightBrightnessUp,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x6F, NitroKeyHook.RiKeyE0), HeaderSize));
+        Assert.Equal(
+            AcerRawHidEventKind.BacklightBrightnessDown,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x70, NitroKeyHook.RiKeyE0), HeaderSize));
+
+        // Key-up (RI_KEY_BREAK) and non-E0 presses are ignored
+        Assert.Equal(
+            AcerRawHidEventKind.None,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x6F, (ushort)(NitroKeyHook.RiKeyE0 | NitroKeyHook.RiKeyBreak)), HeaderSize));
+        Assert.Equal(
+            AcerRawHidEventKind.None,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x70, (ushort)(NitroKeyHook.RiKeyE0 | NitroKeyHook.RiKeyBreak)), HeaderSize));
+        Assert.Equal(
+            AcerRawHidEventKind.None,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x6F, 0x00), HeaderSize));
+        Assert.Equal(
+            AcerRawHidEventKind.None,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x70, 0x00), HeaderSize));
+
+        // 0x75 Nitro key is left completely untouched by the legacy backlight raw keyboard parser
+        Assert.Equal(
+            AcerRawHidEventKind.None,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x75, NitroKeyHook.RiKeyE0), HeaderSize));
+
+        // Non-keyboard dwType (RIM_TYPEHID = 2) is ignored by ParseRawKeyboardBuffer
+        Assert.Equal(
+            AcerRawHidEventKind.None,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(2u, 0x6F, NitroKeyHook.RiKeyE0), HeaderSize));
+
+        // 2. FirmwareEvents.DispatchEventDetail: kind 1 with detail[1] == bkHotkey raises BacklightHotkeyChanged
+        // without interfering with touchpadHotkey
+        var touchpadEvents = new List<bool>();
+        var backlightEvents = new List<byte>();
+
+        var bkKind = FirmwareEvents.DispatchEventDetail(
+            detail: new byte[] { 0x01, 0x84, 0x32, 0x00 }, // 0x32 = 50%
+            touchpadHotkey: 0x83,
+            onModeKey: null,
+            onTouchpad: enabled => touchpadEvents.Add(enabled),
+            onAdapterStatus: null,
+            onBatteryBoost: null,
+            onBatteryCalibration: null,
+            backlightHotkey: 0x84,
+            onBacklightHotkey: lvl => backlightEvents.Add(lvl));
+
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.BacklightHotkey, bkKind);
+        Assert.Empty(touchpadEvents);
+        Assert.Equal(new byte[] { 0x32 }, backlightEvents);
+
+        // Touchpad hotkey 0x83 still works without triggering BacklightHotkeyChanged
+        var tpKind = FirmwareEvents.DispatchEventDetail(
+            detail: new byte[] { 0x01, 0x83, 0x01, 0x00 },
+            touchpadHotkey: 0x83,
+            onModeKey: null,
+            onTouchpad: enabled => touchpadEvents.Add(enabled),
+            onAdapterStatus: null,
+            onBatteryBoost: null,
+            onBatteryCalibration: null,
+            backlightHotkey: 0x84,
+            onBacklightHotkey: lvl => backlightEvents.Add(lvl));
+
+        Assert.Equal(FirmwareEvents.FirmwareEventKind.Touchpad, tpKind);
+        Assert.Equal(new[] { true }, touchpadEvents);
+        Assert.Single(backlightEvents);
+
+        // 3. InputEventsCoordinator forwards BacklightHotkeyChanged to host
+        var host = new FakeFnOsdHost();
+        using var cts = new CancellationTokenSource();
+        using var coordinator = new InputEventsCoordinator(host, cts.Token);
+        coordinator.HandleFirmwareBacklightHotkeyChanged(0x4B); // 75%
+        Assert.Equal(new byte[] { 0x4B }, host.BacklightHotkeyLevels);
+
+        // 4. NHelperEngine read-only sync on legacy write-only 4-zone RGB:
+        // steps cached brightness +-25% clamped to 0..100 and handles BacklightHotkeyChanged with ZERO WMI writes,
+        // including the 150ms double-step guard when APGeEvent and E0 6F/70 fire for the same Fn press.
+        long nowMs = 10_000;
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.IntelNitroRgbRed);
+        engine.SkipHostSideEffectsForTest = true;
+        engine.IsLegacyWriteOnlyRgbOverrideForTest = () => true;
+        engine.TickCountMsProviderForTest = () => Volatile.Read(ref nowMs);
+
+        int wmiWrites = 0;
+        int stateChanges = 0;
+        engine.SetRgbZoneColorsOverrideForTest = (_, _) => { wmiWrites++; return true; };
+        engine.SetRgbEffectOverrideForTest = (_, _, _, _, _) => { wmiWrites++; return true; };
+        engine.SetWmiRgbBrightnessOverrideForTest = (_, _, _, _) => { wmiWrites++; return true; };
+        engine.SetKeyboardAutoOffOverrideForTest = (_, _) => { wmiWrites++; return KeyboardAutoOffWriteStatus.Applied; };
+        engine.StateChanged += () => stateChanges++;
+
+        // Starting RgbBrightness in IntelNitroRgbRed preview is 100 -> Down steps to 75 -> Down steps to 50 -> Up steps to 75
+        Assert.Equal(100, engine.RgbBrightness);
+        engine.HandleBacklightHardwareEvent(nameof(AcerRawHidEventKind.BacklightBrightnessDown));
+        Assert.Equal(75, engine.RgbBrightness);
+        engine.HandleBacklightHardwareEvent(nameof(AcerRawHidEventKind.BacklightBrightnessDown));
+        Assert.Equal(50, engine.RgbBrightness);
+        engine.HandleBacklightHardwareEvent(nameof(AcerRawHidEventKind.BacklightBrightnessUp));
+        Assert.Equal(75, engine.RgbBrightness);
+        engine.HandleBacklightHardwareEvent(nameof(AcerRawHidEventKind.BacklightBrightnessUp));
+        Assert.Equal(100, engine.RgbBrightness);
+        // Clamped at 100
+        engine.HandleBacklightHardwareEvent(nameof(AcerRawHidEventKind.BacklightBrightnessUp));
+        Assert.Equal(100, engine.RgbBrightness);
+
+        // APGeEvent BacklightHotkeyChanged(25%) updates UI read-only
+        engine.HandleBacklightHotkeyEvent(25);
+        Assert.Equal(25, engine.RgbBrightness);
+        Assert.Equal(25, engine.KeyboardBrightness);
+
+        // (a) Duplicate E0 70 arriving within 150ms after APGeEvent is skipped (no double-step!)
+        nowMs += 50;
+        engine.HandleBacklightHardwareEvent(nameof(AcerRawHidEventKind.BacklightBrightnessDown));
+        Assert.Equal(25, engine.RgbBrightness);
+
+        // (b) After >= 150ms elapses, E0 70 steps cleanly down to 0% and clamps at 0%
+        nowMs += 100; // total 150ms since APGeEvent
+        engine.HandleBacklightHardwareEvent(nameof(AcerRawHidEventKind.BacklightBrightnessDown));
+        Assert.Equal(0, engine.RgbBrightness);
+        engine.HandleBacklightHardwareEvent(nameof(AcerRawHidEventKind.BacklightBrightnessDown));
+        Assert.Equal(0, engine.RgbBrightness);
+
+        Assert.Equal(0, wmiWrites);
+        Assert.True(stateChanges >= 6);
     }
 
     private sealed class FakeActionTransport : IAcerWmiTransport
