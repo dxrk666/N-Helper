@@ -206,6 +206,41 @@ internal static class AcerWmiProtocol
     public const string SetGamingProfile = "SetGamingProfile";
     public const string GetGamingProfile = "GetGamingProfile";
     public const uint ProfileQuery = 0;
+    internal const int WinLockProfileByteShift = 24;
+
+    /// <summary>
+    /// Decodes hardware Windows-key lock state from <c>GetGamingProfile(0)</c> byte 3.
+    /// Inverted polarity verified on Nitro V 16 ANV16-41: byte 3 == 1 means WinLock OFF (unlocked),
+    /// byte 3 == 0 means WinLock ON (locked); non-zero status low byte or byte 3 &gt;= 2 returns false.
+    /// </summary>
+    internal static bool TryDecodeHardwareWinLock(ulong raw, out bool winLocked)
+    {
+        winLocked = false;
+        if ((raw & ByteMask) != 0)
+            return false;
+
+        var b3 = (byte)((raw >> WinLockProfileByteShift) & ByteMask);
+        if (b3 == 1)
+        {
+            winLocked = false;
+            return true;
+        }
+
+        if (b3 == 0)
+        {
+            winLocked = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Builds a <c>SetGamingProfile</c> payload for hardware Windows-key lock (selector bit 1 = <c>0x02</c>,
+    /// inverted polarity in byte 3: <c>0</c> = locked / ON, <c>1</c> = unlocked / OFF).
+    /// </summary>
+    internal static ulong WinLockPayload(bool locked) =>
+        0x02UL | ((locked ? 0UL : 1UL) << WinLockProfileByteShift);
 
     public static ulong LcdOverdrivePayload(bool on) => 0x10UL | ((on ? 1UL : 0UL) << 48);
 

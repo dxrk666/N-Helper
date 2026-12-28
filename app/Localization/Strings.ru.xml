@@ -774,6 +774,7 @@
     <sys:String x:Key="NH_OsdWinLockTitle">Блокировка Win</sys:String>
     <sys:String x:Key="NH_OsdWinLockOn">Клавиша Win заблокирована</sys:String>
     <sys:String x:Key="NH_OsdWinLockOff">Клавиша Win разблокирована</sys:String>
+    <sys:String x:Key="NH_OsdWinLockHardwareLocked">Заблокировано прошивкой (Fn / NitroSense)</sys:String>
     <sys:String x:Key="NH_StatusProfileApp">Профиль: {0}</sys:String>
     <sys:String x:Key="NH_RuleAutoHz">Авто Гц</sys:String>
     <sys:String x:Key="NH_RuleSmuNone">SMU: —</sys:String>
@@ -828,6 +829,7 @@
     <sys:String x:Key="NH_TipDiag">Сохранить архив диагностики (.zip) с логами и ответами прошивки</sys:String>
 
     <!-- 4-зонная RGB-подсветка и единый таймаут 30с -->
+    <sys:String x:Key="NH_RgbBrightnessLabel">Яркость</sys:String>
     <sys:String x:Key="NH_RgbPerZone">4 зоны</sys:String>
     <sys:String x:Key="NH_RgbZonesLabel">Зоны</sys:String>
     <sys:String x:Key="NH_RgbZone1">З1</sys:String>

@@ -518,6 +518,83 @@ public class AcerWmiServicesTests
     }
 
     [Theory]
+    [InlineData(0x0100_0000UL, false)]               // status 0, byte 3 == 1 -> unlocked (WinLock OFF)
+    [InlineData(0x0001_0000_0100_0000UL, false)]     // byte 6 (Overdrive) set + byte 3 == 1 -> unlocked
+    [InlineData(0x0000_0000UL, true)]                // status 0, byte 3 == 0 -> locked (WinLock ON)
+    [InlineData(0x0001_0000_0000_0000UL, true)]      // byte 6 (Overdrive) set + byte 3 == 0 -> locked
+    public void DisplayMux_GetHardwareWinLock_DecodesInvertedPolarity(ulong rawPayload, bool expectedLocked)
+    {
+        Assert.Equal(24, AcerWmiProtocol.WinLockProfileByteShift);
+        Assert.True(AcerWmiProtocol.TryDecodeHardwareWinLock(rawPayload, out var decoded));
+        Assert.Equal(expectedLocked, decoded);
+
+        var transport = new FakeAcerWmiTransport();
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery)] = rawPayload;
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        Assert.Equal(expectedLocked, service.GetHardwareWinLock());
+        Assert.Equal(
+            new[] { (AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery, false) },
+            transport.GamingMethodReadCalls);
+    }
+
+    [Theory]
+    [InlineData(0x0100_0001UL)]          // non-zero status low byte
+    [InlineData(0x0000_0001UL)]          // non-zero status low byte
+    [InlineData(0x0000_00E1UL)]          // firmware error status
+    [InlineData(0x0200_0000UL)]          // byte 3 == 2 (unsupported)
+    [InlineData(0xFF00_0000UL)]          // byte 3 == 0xFF (unsupported)
+    [InlineData(0xFFFFFFFFUL)]           // error + 0xFF
+    public void DisplayMux_GetHardwareWinLock_RejectsNonZeroStatusAndUnsupportedValues(ulong rawPayload)
+    {
+        Assert.False(AcerWmiProtocol.TryDecodeHardwareWinLock(rawPayload, out var decoded));
+        Assert.False(decoded);
+
+        var transport = new FakeAcerWmiTransport();
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingProfile, AcerWmiProtocol.ProfileQuery)] = rawPayload;
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        Assert.Null(service.GetHardwareWinLock());
+    }
+
+    [Fact]
+    public void DisplayMux_GetHardwareWinLock_WhenTransportReturnsNull_ReturnsNull()
+    {
+        var transport = new FakeAcerWmiTransport();
+        var service = new AcerDisplayMuxWmiService(transport);
+
+        Assert.Null(service.GetHardwareWinLock());
+    }
+
+    [Fact]
+    public void DisplayMux_SetHardwareWinLock_EncodesInvertedPayloadAndChecksStatusByte()
+    {
+        Assert.Equal(0x0100_0002UL, AcerWmiProtocol.WinLockPayload(locked: false));
+        Assert.Equal(0x0000_0002UL, AcerWmiProtocol.WinLockPayload(locked: true));
+
+        var unlockPayload = AcerWmiProtocol.WinLockPayload(false);
+        var lockPayload = AcerWmiProtocol.WinLockPayload(true);
+
+        // Status 0 -> accepted
+        var okTransport = new FakeAcerWmiTransport();
+        okTransport.RawGamingInvocations[(AcerWmiProtocol.SetGamingProfile, unlockPayload)] = 0x0000UL;
+        okTransport.RawGamingInvocations[(AcerWmiProtocol.SetGamingProfile, lockPayload)] = 0x0001_0000UL;
+        var okService = new AcerDisplayMuxWmiService(okTransport);
+        Assert.True(okService.SetHardwareWinLock(false));
+        Assert.True(okService.SetHardwareWinLock(true));
+
+        // Non-zero status byte or null -> rejected
+        foreach (ulong? bad in new ulong?[] { 0x0001UL, 0x00FFUL, 0xFFFFFFFFUL, null })
+        {
+            var failTransport = new FakeAcerWmiTransport();
+            if (bad.HasValue)
+                failTransport.RawGamingInvocations[(AcerWmiProtocol.SetGamingProfile, unlockPayload)] = bad.Value;
+            var failService = new AcerDisplayMuxWmiService(failTransport);
+            Assert.False(failService.SetHardwareWinLock(false));
+        }
+    }
+
+    [Theory]
     [InlineData(0x00UL << 48 | 0x1200UL, true, false)]
     [InlineData(0x01UL << 48 | 0x1200UL, true, true)]
     [InlineData(0xFFUL << 48 | 0x1200UL, false, false)]

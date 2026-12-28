@@ -67,8 +67,8 @@ public static class AcerWmiManager
     internal static bool WriteGamingArray(string methodName, byte[] input) =>
         Transport.WriteGamingArray(methodName, input);
 
-    internal static byte[]? ReadGamingArray(string methodName) =>
-        Transport.ReadGamingArray(methodName);
+    internal static byte[]? ReadGamingArray(string methodName, bool logFailure = true, bool invalidateOnError = true) =>
+        Transport.ReadGamingArray(methodName, logFailure, invalidateOnError);
 
     internal static bool GamingInputIsArray(string methodName) =>
         Transport.GamingInputIsArray(methodName);
@@ -217,6 +217,10 @@ public static class AcerWmiManager
         KeyboardBacklight.FlashForMode(profile);
 
     // Display & GPU MUX
+
+    public static bool? GetHardwareWinLock() => DisplayMux.GetHardwareWinLock();
+
+    public static bool SetHardwareWinLock(bool locked) => DisplayMux.SetHardwareWinLock(locked);
 
     public static (bool Supported, bool On)? GetLcdOverdrive() =>
         DisplayMux.GetLcdOverdrive();

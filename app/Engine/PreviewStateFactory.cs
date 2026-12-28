@@ -37,6 +37,7 @@ internal sealed record PreviewHardwareState
     public required IReadOnlyList<int> SupportedRefreshRates { get; init; }
     public required IReadOnlyList<int> KeyboardBrightnessSteps { get; init; }
     public required bool IsRgbKeyboard { get; init; }
+    public bool IsWmiRgbKeyboard { get; init; }
     public bool RgbEffectsWritable { get; init; }
     public int RgbZoneCount { get; init; } = AcerKeyboard.DefaultZoneCount;
     public bool RgbPerZoneMode { get; init; }
@@ -100,6 +101,7 @@ internal static class PreviewStateFactory
                 SupportedRefreshRates = new[] { 60, 144 },
                 KeyboardBrightnessSteps = new[] { 0, 25, 50, 75, 100 },
                 IsRgbKeyboard = true,
+                IsWmiRgbKeyboard = true,
                 RgbEffectsWritable = true,
                 RgbZoneCount = 4,
                 CurrentRgbEffect = KeyboardEffect.Breathing,

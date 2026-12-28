@@ -31,7 +31,8 @@ public class V133FixesTests
     [Fact]
     public void Block1_AntiThrottle_RequiresThreeConsecutiveHotTicks_AndResetsDwellOnCoolTick()
     {
-        var ctl = new AntiThrottleController();
+        long nowMs = 100_000;
+        var ctl = new AntiThrottleController(() => nowMs);
 
         // Tick 1 & Tick 2 above threshold must NOT engage yet (3-tick dwell required).
         var tick1 = ctl.Evaluate(cpuTempC: 89, gpuTempC: 50, cpuLimitC: 95, gpuLimitC: 87);
@@ -56,12 +57,13 @@ public class V133FixesTests
         Assert.True(postCool3.ShouldOverrideAuto);
         Assert.Equal(100, postCool3.CpuBoostPercent);
 
-        // Cooling into hysteresis band (81 C >= 83 - 3 = 80 C) keeps override active.
-        var hysteresisHold = ctl.Evaluate(cpuTempC: 81, gpuTempC: 50, cpuLimitC: 95, gpuLimitC: 87);
+        // Advance past the 50 s minimum hold duration; cooling into 9 C hysteresis band (74.1 C >= 83 - 9 = 74 C) keeps override active.
+        nowMs += AntiThrottleController.MinHoldDurationMs;
+        var hysteresisHold = ctl.Evaluate(cpuTempC: 74.1, gpuTempC: 50, cpuLimitC: 95, gpuLimitC: 87);
         Assert.True(hysteresisHold.ShouldOverrideAuto);
 
-        // Dropping below hysteresis band (< 80 C) cleanly releases override.
-        var released = ctl.Evaluate(cpuTempC: 79.9, gpuTempC: 50, cpuLimitC: 95, gpuLimitC: 87);
+        // Dropping below hysteresis band (< 74 C) cleanly releases override.
+        var released = ctl.Evaluate(cpuTempC: 73.9, gpuTempC: 50, cpuLimitC: 95, gpuLimitC: 87);
         Assert.False(released.ShouldOverrideAuto);
     }
 
@@ -1119,6 +1121,89 @@ public class V133FixesTests
         }
         finally
         {
+            PawnIo.ResetSmuPollingSuppressionForTest();
+        }
+    }
+
+    [Fact]
+    public async Task Block4_AppProfileRestore_WithCapturedStockBaseline_RestoresBaselineAndRespectsAntiCheatPause()
+    {
+        using var settingsScope = SettingsManager.UseInMemoryStoreForTest();
+        PawnIo.ResetSmuPollingSuppressionForTest();
+        AmdRyzenSmuManager.ResetBaselineStateForTest();
+        try
+        {
+            SettingsManager.Save("ManageAmdSmu", 1);
+            AmdRyzenSmuManager.ClearSavedFor(PowerProfile.Balanced, onBattery: false);
+
+            // Capture laptop's real stock PM table baseline (41 / 46 / 54 W) before game rule applies Max.
+            Assert.True(AmdRyzenSmuManager.TryCaptureStockBaseline(41.0, 46.0, 54.0));
+
+            var gate = new object();
+            var applyCalls = new List<(PowerProfile Profile, bool OnBattery, AmdSmuLimits Limits, string Trigger)>();
+
+            using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+            {
+                SkipHostSideEffectsForTest = true,
+                HonorAmdSmuSettingsInTests = true,
+                PowerModeSmuSettleMsForTest = 0,
+                PowerModeSmuPollingSuppressMsForTest = 0,
+                SetPowerModeOverrideForTest = _ => Task.CompletedTask,
+                SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true),
+                ApplyAmdSmuOverrideForTest = (profile, onBattery, limits, trigger, _) =>
+                {
+                    lock (gate) applyCalls.Add((profile, onBattery, limits, trigger));
+                    return Task.FromResult(new AmdSmuApplyResult(true, "OK", limits));
+                }
+            };
+
+            var rule = new AppProfileRule
+            {
+                Executable = "cs2.exe",
+                DisplayName = "CS2",
+                Profile = PowerProfile.Performance,
+                AmdSmuPreset = "Max",
+                Enabled = true
+            };
+
+            using var cts = new CancellationTokenSource();
+            using var coordinator = new AppProfileCoordinator(
+                engine,
+                cts.Token,
+                isEnabled: () => true,
+                loadRules: () => new List<AppProfileRule> { rule },
+                findScene: _ => null,
+                persistActiveRule: _ => { });
+
+            await engine.SetPowerModeAsync(PowerProfile.Balanced, showOsd: false, trigger: "baseline");
+            await coordinator.EvaluateRunningProcessesAsync(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "cs2" });
+            await engine.WaitPendingAmdSmuForTestAsync();
+
+            lock (gate) applyCalls.Clear();
+
+            await coordinator.EvaluateRunningProcessesAsync(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            await engine.WaitPendingAmdSmuForTestAsync();
+
+            // Restored captured stock PM baseline (41/46/54W @ Balanced default temp 85C) instead of generic 35/42/48W defaults.
+            lock (gate)
+            {
+                Assert.Single(applyCalls);
+                Assert.Equal(
+                    (PowerProfile.Balanced, false, new AmdSmuLimits(41, 46, 54, 85), "app:restore"),
+                    applyCalls[0]);
+            }
+
+            // When PawnIO is paused in Anti-Cheat Mode (no test override), RestoreDefaultAmdSmuIfUnmanagedAsync skips cleanly.
+            PawnIo.SetAntiCheatPausedCache(true);
+            engine.ApplyAmdSmuOverrideForTest = null;
+            await ((IAppProfileHost)engine).RestoreDefaultAmdSmuIfUnmanagedAsync(PowerProfile.Balanced);
+            await engine.WaitPendingAmdSmuForTestAsync();
+            Assert.True(PawnIo.IsAntiCheatPaused);
+        }
+        finally
+        {
+            PawnIo.SetAntiCheatPausedCache(null);
+            AmdRyzenSmuManager.ResetBaselineStateForTest();
             PawnIo.ResetSmuPollingSuppressionForTest();
         }
     }

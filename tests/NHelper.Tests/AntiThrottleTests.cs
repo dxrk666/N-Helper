@@ -89,9 +89,10 @@ public class AntiThrottleTests
     }
 
     [Fact]
-    public void Evaluate_ReleaseHysteresis_HoldsFloorUntilDroppedThreeDegreesBelowStart()
+    public void Evaluate_ReleaseHysteresis_HoldsFloorUntilDroppedNineDegreesBelowStartAfterMinHold()
     {
-        var ctl = new AntiThrottleController();
+        long nowMs = 100_000;
+        var ctl = new AntiThrottleController(() => nowMs);
 
         // Cross start threshold (83 C for Ryzen 95 C limit) for 3 consecutive ticks -> engages protective override.
         Assert.False(ctl.Evaluate(cpuTempC: 83.5, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
@@ -100,19 +101,79 @@ public class AntiThrottleTests
         Assert.True(engaged.ShouldOverrideAuto);
         Assert.True(engaged.CpuBoostPercent >= AntiThrottleController.MinOverridePercent);
 
-        // Hovering just below 83 C (82.5 C, 80.1 C) must stay engaged at 65% floor to prevent Auto <-> 65% sawtooth.
+        // Advance past the 50 s minimum hold duration to verify pure 9 C release hysteresis (83 - 9 = 74 C).
+        nowMs += AntiThrottleController.MinHoldDurationMs;
+
+        // Hovering inside the 9 C hysteresis band (82.5 C, 74.1 C) must stay engaged at 65% floor.
         var holdWarm = ctl.Evaluate(cpuTempC: 82.5, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87);
         Assert.True(holdWarm.ShouldOverrideAuto);
         Assert.Equal(AntiThrottleController.MinOverridePercent, holdWarm.CpuBoostPercent);
 
-        var holdEdge = ctl.Evaluate(cpuTempC: 80.1, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87);
+        var holdEdge = ctl.Evaluate(cpuTempC: 74.1, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87);
         Assert.True(holdEdge.ShouldOverrideAuto);
         Assert.Equal(AntiThrottleController.MinOverridePercent, holdEdge.CpuBoostPercent);
 
-        // Dropping 3 C below start (< 80 C CPU and < 78 C GPU) cleanly releases back to firmware Auto.
-        var released = ctl.Evaluate(cpuTempC: 79.9, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87);
+        // Dropping 9 C below start (< 74 C CPU and < 72 C GPU) cleanly releases back to firmware Auto.
+        var released = ctl.Evaluate(cpuTempC: 73.9, gpuTempC: 60.0, cpuLimitC: 95, gpuLimitC: 87);
         Assert.False(released.ShouldOverrideAuto);
         Assert.False(released.SensorFault);
+    }
+
+    [Fact]
+    public void Evaluate_WideHysteresis_50sMinimumHold_50sReengageCooldown_AndSensorFaultOverride()
+    {
+        Assert.Equal(9.0, AntiThrottleController.ReleaseHysteresisC);
+        Assert.Equal(50_000L, AntiThrottleController.MinHoldDurationMs);
+        Assert.Equal(50_000L, AntiThrottleController.ReengageCooldownMs);
+
+        long nowMs = 10_000;
+        var ctl = new AntiThrottleController(() => nowMs);
+
+        // Engage on 3rd consecutive hot tick at t = 10_000.
+        Assert.False(ctl.Evaluate(cpuTempC: 89.0, gpuTempC: 50.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        Assert.False(ctl.Evaluate(cpuTempC: 89.0, gpuTempC: 50.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        var engaged = ctl.Evaluate(cpuTempC: 89.0, gpuTempC: 50.0, cpuLimitC: 95, gpuLimitC: 87);
+        Assert.True(engaged.ShouldOverrideAuto);
+        Assert.Equal(100, engaged.CpuBoostPercent);
+
+        // Even at 55 C (well below 74 C), 50 s minimum hold keeps override active until t = 60_000.
+        nowMs = 35_000;
+        var heldEarly = ctl.Evaluate(cpuTempC: 55.0, gpuTempC: 45.0, cpuLimitC: 95, gpuLimitC: 87);
+        Assert.True(heldEarly.ShouldOverrideAuto);
+        Assert.Equal(AntiThrottleController.MinOverridePercent, heldEarly.CpuBoostPercent);
+
+        nowMs = 59_999;
+        var heldEdge = ctl.Evaluate(cpuTempC: 55.0, gpuTempC: 45.0, cpuLimitC: 95, gpuLimitC: 87);
+        Assert.True(heldEdge.ShouldOverrideAuto);
+
+        // At t = 60_000 (50 s elapsed), 74.1 C still holds via wide 9 C hysteresis; 73.9 C releases.
+        nowMs = 60_000;
+        Assert.True(ctl.Evaluate(cpuTempC: 74.1, gpuTempC: 45.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        var released = ctl.Evaluate(cpuTempC: 73.9, gpuTempC: 45.0, cpuLimitC: 95, gpuLimitC: 87);
+        Assert.False(released.ShouldOverrideAuto);
+
+        // During 50 s re-engage cooldown (t = 60_000..109_999), sustained hot ticks cannot re-engage.
+        for (int i = 0; i < 5; i++)
+        {
+            nowMs = 65_000 + i * 5_000;
+            Assert.False(ctl.Evaluate(cpuTempC: 92.0, gpuTempC: 50.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        }
+
+        nowMs = 109_999;
+        Assert.False(ctl.Evaluate(cpuTempC: 92.0, gpuTempC: 50.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+
+        // Once 50 s cooldown expires at t = 110_000, requires 3 fresh consecutive hot ticks to re-engage.
+        nowMs = 110_000;
+        Assert.False(ctl.Evaluate(cpuTempC: 92.0, gpuTempC: 50.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        Assert.False(ctl.Evaluate(cpuTempC: 92.0, gpuTempC: 50.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+        Assert.True(ctl.Evaluate(cpuTempC: 92.0, gpuTempC: 50.0, cpuLimitC: 95, gpuLimitC: 87).ShouldOverrideAuto);
+
+        // Sensor fault failsafe always releases immediately even inside the 50 s minimum hold window.
+        Assert.True(ctl.Evaluate(0, 50.0, cpuLimitC: 95, gpuLimitC: 87).HoldPrevious);
+        Assert.True(ctl.Evaluate(0, 50.0, cpuLimitC: 95, gpuLimitC: 87).HoldPrevious);
+        var fault = ctl.Evaluate(0, 50.0, cpuLimitC: 95, gpuLimitC: 87);
+        Assert.True(fault.SensorFault);
+        Assert.False(fault.ShouldOverrideAuto);
     }
 
     [Fact]

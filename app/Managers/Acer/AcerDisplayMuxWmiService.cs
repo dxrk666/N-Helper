@@ -14,6 +14,49 @@ internal sealed class AcerDisplayMuxWmiService
     }
 
     /// <summary>
+    /// Reads the hardware Windows-key lock state from <c>GetGamingProfile(0)</c> byte 3.
+    /// Returns <see langword="null"/> when WMI fails, status byte is non-zero, or the BIOS reports
+    /// an unsupported value (safe fallback on older BIOSes).
+    /// </summary>
+    public bool? GetHardwareWinLock()
+    {
+        var raw = _transport.ReadGamingMethod(
+            AcerWmiProtocol.GetGamingProfile,
+            AcerWmiProtocol.ProfileQuery,
+            logFailure: false);
+        if (raw is { } value && AcerWmiProtocol.TryDecodeHardwareWinLock(value, out var locked))
+            return locked;
+
+        return null;
+    }
+
+    /// <summary>
+    /// Sets the hardware Windows-key lock state via <c>SetGamingProfile</c>, verifying a zero status
+    /// byte in <c>gmOutput</c>.
+    /// </summary>
+    public bool SetHardwareWinLock(bool locked)
+    {
+        var raw = _transport.InvokeGamingRaw(
+            AcerWmiProtocol.SetGamingProfile,
+            AcerWmiProtocol.WinLockPayload(locked));
+
+        if (raw is not { } result)
+        {
+            Logger.Warn($"WMI: SetHardwareWinLock({locked}) returned no gmOutput.");
+            return false;
+        }
+
+        var status = (byte)(result & AcerWmiProtocol.ByteMask);
+        if (status != 0)
+        {
+            Logger.Warn($"WMI: SetHardwareWinLock({locked}) refused by firmware (status=0x{status:X2}, raw=0x{result:X}).");
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// LCD overdrive: whether the panel has it, and whether it is on. Null when the firmware does
     /// not answer. Overdrive is a panel property, so 0xFF means this panel does not have it.
     /// </summary>

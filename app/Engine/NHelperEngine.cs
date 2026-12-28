@@ -66,7 +66,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private readonly SemaphoreSlim _powerGate = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
     private readonly CancellationToken _stopToken;
-    private readonly AntiThrottleController _antiThrottle = new();
+    private readonly AntiThrottleController _antiThrottle;
     private readonly FanRampState _cpuRamp = new();
     private readonly FanRampState _gpuRamp = new();
     private readonly object _curveCacheGate = new();
@@ -74,6 +74,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private readonly object _smuReapplyGate = new();
     private readonly object _fanLogGate = new();
     private readonly object _calibrationTelemetryGate = new();
+    private readonly object _winLockGate = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _cpuCurveCache = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _gpuCurveCache = new();
     private string _fanRampPreset = FanRamp.Balanced;
@@ -81,6 +82,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private volatile bool _antiThrottleEnabled;
     private volatile bool _antiThrottleOverridingAuto;
     private volatile bool _pendingAutoFanReassert;
+    private (int CpuPct, int GpuPct)? _lastAppliedAntiThrottleSpeeds;
+    private bool _softwareWinKeyLocked;
+    private bool _hardwareWinKeyLocked;
+    private int _hardwareWinLockSyncRunning;
+    private volatile string? _pendingHardwareWinLockSyncSource;
+    private int _popupUiSyncRunning;
     private int _autoFanReassertFailures;
     private int _customMissingCpuTicks;
     private bool _customSensorFaultAutoOverride;
@@ -133,6 +140,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         PreviewAcerServicesMode previewAcerServicesMode)
     {
         _stopToken = _cts.Token;
+        _antiThrottle = new AntiThrottleController(CurrentMonotonicMs);
         _previewMode = previewMode;
         _previewProfile = previewProfile;
         _inputEvents = new InputEventsCoordinator(this, _stopToken);
@@ -159,6 +167,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             IsPredator = AcerCapabilitiesProvider.Current.IsPredator;
             KeyboardBrightnessSteps = AcerWmiManager.LoadKeyboardBrightnessLevels();
             IsRgbKeyboard = KeyboardLighting.IsAvailable();
+            IsWmiRgbKeyboard = IsRgbKeyboard && !AcerKeyboard.IsAvailable() && WmiKeyboard.IsAvailable();
             RgbEffectsWritable = KeyboardLighting.EffectsWritable;
             RgbZoneCount = IsRgbKeyboard ? Math.Max(1, KeyboardLighting.ZoneCount) : 1;
             RefreshCoolBoostSupported();
@@ -168,6 +177,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private NHelperEngine(bool hasNvidiaGpu)
     {
         _stopToken = _cts.Token;
+        _antiThrottle = new AntiThrottleController(CurrentMonotonicMs);
         _previewMode = true;
         _previewProfile = PreviewHardwareProfile.AmdNitroOrange;
         _inputEvents = new InputEventsCoordinator(this, _stopToken);
@@ -196,6 +206,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public IReadOnlyList<int> SupportedRefreshRates { get; private set; } = new[] { 60, 165 };
     public IReadOnlyList<int> KeyboardBrightnessSteps { get; private set; } = new[] { 0, 25, 50, 75, 100 };
     public bool IsRgbKeyboard { get; private set; }
+    public bool IsWmiRgbKeyboard { get; private set; }
     public bool RgbEffectsWritable { get; private set; }
     public int RgbZoneCount { get; private set; } = AcerKeyboard.DefaultZoneCount;
     public bool RgbPerZoneMode { get; private set; }
@@ -239,6 +250,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     public int UsbChargingFloor { get; private set; } = 20;
     public bool KeepAwakeEnabled { get; private set; }
     public bool WinKeyLocked { get; private set; }
+    internal bool HardwareWinKeyLocked
+    {
+        get { lock (_winLockGate) return _hardwareWinKeyLocked; }
+    }
     public bool OverlayEnabled { get; private set; }
     public bool OsdToastsEnabled { get; private set; } = true;
     public bool FnOsdEnabled { get; private set; } = true;
@@ -268,7 +283,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Func<PowerProfile?>? GetEcPowerModeOverrideForTest { get; set; }
     internal Func<PowerProfile?>? GetWindowsPowerPlanModeOverrideForTest { get; set; }
     internal Func<bool>? IsLegacyWriteOnlyRgbOverrideForTest { get; set; }
+    internal Func<int?>? GetWmiRgbBrightnessOverrideForTest { get; set; }
     internal Func<int, KeyboardEffect, IReadOnlyList<KeyboardColor>, KeyboardColor, bool>? SetWmiRgbBrightnessOverrideForTest { get; set; }
+    internal Func<bool?>? GetHardwareWinLockOverrideForTest { get; set; }
+    internal Func<bool, bool>? SetHardwareWinLockOverrideForTest { get; set; }
+    internal Task? PendingHardwareWinLockSyncTaskForTest { get; private set; }
+    internal Task? PendingPopupUiSyncTaskForTest { get; private set; }
     internal int ExternalPowerSchemeSyncCoalesceMsForTest { get; set; } = DefaultDynamicPowerLimitCoalesceMs;
     internal Func<bool?>? GetCoolBoostOverrideForTest { get; set; }
     internal Func<bool, bool>? SetCoolBoostOverrideForTest { get; set; }
@@ -522,6 +542,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         SupportedRefreshRates = state.SupportedRefreshRates;
         KeyboardBrightnessSteps = state.KeyboardBrightnessSteps;
         IsRgbKeyboard = state.IsRgbKeyboard;
+        IsWmiRgbKeyboard = state.IsRgbKeyboard && state.IsWmiRgbKeyboard;
         RgbEffectsWritable = state.RgbEffectsWritable;
         RgbZoneCount = state.IsRgbKeyboard ? Math.Clamp(state.RgbZoneCount, 1, AcerKeyboard.DefaultZoneCount) : 1;
         RgbPerZoneMode = state.RgbPerZoneMode;
@@ -555,7 +576,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         UsbChargingEnabled = state.UsbChargingEnabled;
         UsbChargingFloor = state.UsbChargingFloor;
         KeepAwakeEnabled = state.KeepAwakeEnabled;
-        WinKeyLocked = state.WinKeyLocked;
+        lock (_winLockGate)
+        {
+            _softwareWinKeyLocked = state.WinKeyLocked;
+            _hardwareWinKeyLocked = false;
+            WinKeyLocked = state.WinKeyLocked;
+        }
         OverlayEnabled = state.OverlayEnabled;
         OsdToastsEnabled = state.OsdToastsEnabled;
         PreviewAcerServices = state.PreviewAcerServices;
@@ -731,7 +757,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         Func<Task<GpuMuxState?>>? ReadGpuMuxAsync = null,
         Func<string?>? ReadDtsCurrentPreset = null,
         Func<SystemInfoManager.BatteryHealthInfo?>? GetBatteryHealth = null,
-        Func<UsbChargingState?>? GetUsbCharging = null);
+        Func<UsbChargingState?>? GetUsbCharging = null,
+        Func<bool?>? GetHardwareWinLock = null,
+        Func<int?>? GetWmiRgbBrightness = null);
 
     internal Task ProbeSecondaryInitialHardwareStateForTestAsync(SecondaryHardwareProbeDeps deps) =>
         ProbeSecondaryInitialHardwareStateAsync(deps ?? throw new ArgumentNullException(nameof(deps)));
@@ -799,12 +827,32 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     KeyboardAutoOffSupported = false;
                 }
             }
+
+            if (IsRgbKeyboard)
+            {
+                var wmiRgbReader = testDeps?.GetWmiRgbBrightness ?? GetWmiRgbBrightnessOverrideForTest;
+                if (wmiRgbReader != null ||
+                    (useHostDefaults && !AcerKeyboard.IsAvailable() && WmiKeyboard.IsAvailable() && !WmiKeyboard.IsLegacyWriteOnly))
+                {
+                    var wmiRgbPct = wmiRgbReader != null ? wmiRgbReader() : WmiKeyboard.ReadBrightness();
+                    if (wmiRgbPct.HasValue)
+                    {
+                        int clamped = Math.Clamp(wmiRgbPct.Value, 0, 100);
+                        RgbBrightness = clamped;
+                        KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(clamped);
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
             KeyboardAutoOffSupported = false;
             Logger.Warn("Engine: initial keyboard backlight probe failed.", ex);
         }
+
+        var winLockReader = testDeps?.GetHardwareWinLock ?? GetHardwareWinLockOverrideForTest;
+        if (winLockReader != null || useHostDefaults)
+            RefreshHardwareWinLockReadOnly("startup", winLockReader);
 
         BatteryHealthStatus? batStatus = null;
         try
@@ -1096,8 +1144,21 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal Task SetPowerAndFanModeAsync(PowerProfile requested, AppFanMode fanMode, bool showOsd, string trigger, bool suppressAmdSmuReapply) =>
         SetPowerModeCoreAsync(requested, showOsd, trigger, notifyStateChanged: true, targetFanMode: fanMode, deferAmdSmuReapply: suppressAmdSmuReapply);
 
-    private bool ShouldScheduleAmdSmu() =>
-        (IsAmdCpu && !SkipHostSideEffectsForTest) || ReapplyAmdSmuOverrideForTest != null;
+    private bool ShouldScheduleAmdSmu()
+    {
+        if (ReapplyAmdSmuOverrideForTest != null)
+            return true;
+
+        if (!IsAmdCpu || SkipHostSideEffectsForTest)
+            return false;
+
+        if (PawnIo.IsAntiCheatPaused || !PawnIo.IsInstalled || !PawnIo.AnswersRyzenSmu)
+            return false;
+
+        return AmdRyzenSmuManager.IsManaged
+            || AmdRyzenSmuManager.HasAppliedCustomLimits
+            || AmdRyzenSmuManager.LoadCoOffset() < 0;
+    }
 
     private void CancelPendingDeferredAmdSmu()
     {
@@ -1247,6 +1308,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         _customMissingCpuTicks = 0;
         _customSensorFaultAutoOverride = false;
         _antiThrottle.Reset();
+        _lastAppliedAntiThrottleSpeeds = null;
         _autoFanReassertFailures = 0;
         if (resetHardwareOverrideState)
         {
@@ -1274,6 +1336,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         _cpuRamp.Reset();
         _gpuRamp.Reset();
         _antiThrottle.Reset();
+        _lastAppliedAntiThrottleSpeeds = null;
         _antiThrottleOverridingAuto = false;
         _pendingAutoFanReassert = false;
         _autoFanReassertFailures = 0;
@@ -1367,6 +1430,35 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             if (expectedCurrentProfile is { } expectedProfile && CurrentProfile != expectedProfile) return false;
 
             onBattery = !IsAcPower;
+            PowerProfile previousProfile = CurrentProfile;
+
+            // Always release any active Anti-Throttle fan override back to Auto cleanly BEFORE
+            // switching EC power mode so firmware never inherits a latched custom fan override.
+            if (_antiThrottleOverridingAuto || _pendingAutoFanReassert)
+            {
+                _antiThrottle.Reset();
+                _lastAppliedAntiThrottleSpeeds = null;
+                _autoFanReassertFailures = 0;
+                bool released = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, _stopToken).ConfigureAwait(false);
+                LogFanStateTransition(
+                    AppFanMode.Auto,
+                    antiThrottleActive: false,
+                    fansLocked: AcerWmiManager.FansLockedForMode(previousProfile),
+                    previousProfile,
+                    trigger: $"anti-throttle:pre-mode-release:{trigger}",
+                    writeSucceeded: released,
+                    isTick: false);
+                if (released)
+                {
+                    _antiThrottleOverridingAuto = false;
+                    _pendingAutoFanReassert = false;
+                }
+                else
+                {
+                    _pendingAutoFanReassert = true;
+                }
+            }
+
             CurrentProfile = clamped;
             _hasSavedPowerProfile = true;
             if (!SkipHostSideEffectsForTest)
@@ -1642,6 +1734,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     {
         ConsumeResumeResetLocked();
         _autoFanReassertFailures = 0;
+        _lastAppliedAntiThrottleSpeeds = null;
         if (AcerWmiManager.FansLockedForMode(profile))
         {
             _cpuRamp.Reset();
@@ -1734,6 +1827,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             _gpuRamp.Reset();
             _lastCurveApplyUtc = DateTime.MinValue;
             _antiThrottle.Reset();
+            _lastAppliedAntiThrottleSpeeds = null;
             _antiThrottleOverridingAuto = false;
 
             if (!wasOverridden)
@@ -1911,41 +2005,71 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public void SetKeyboardBrightness(int pct)
     {
-        CancelPendingPostModeLighting();
-
         bool routeToWmiRgb = SetWmiRgbBrightnessOverrideForTest != null ||
-            (!_previewMode && IsRgbKeyboard && !AcerKeyboard.IsAvailable() && WmiKeyboard.IsAvailable());
+            (!_previewMode && IsRgbKeyboard && (IsWmiRgbKeyboard || (!AcerKeyboard.IsAvailable() && WmiKeyboard.IsAvailable())));
         if (routeToWmiRgb)
         {
-            int clamped = Math.Clamp(pct, 0, 100);
-            RgbBrightness = clamped;
-            KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(clamped);
-            SaveSetting(RgbBrightnessKey, clamped);
-            SaveSetting(KeyboardBrightnessKey, KeyboardBrightness);
-
-            var effectColor = new KeyboardColor(CurrentRgbColor.R, CurrentRgbColor.G, CurrentRgbColor.B);
-            var zoneColors = RgbPerZoneMode
-                ? ToKeyboardColors(CurrentRgbZoneColors)
-                : new[] { effectColor, effectColor, effectColor, effectColor };
-
-            if (SetWmiRgbBrightnessOverrideForTest != null)
-            {
-                SetWmiRgbBrightnessOverrideForTest(clamped, CurrentRgbEffect, zoneColors, effectColor);
-            }
-            else
-            {
-                WmiKeyboard.SetBrightness(clamped, CurrentRgbEffect, zoneColors, effectColor);
-            }
-
-            StateChanged?.Invoke();
+            SetRgbBrightness(pct);
             return;
         }
 
+        CancelPendingPostModeLighting();
         int snapped = AcerWmiManager.NearestKeyboardBrightness(pct);
         KeyboardBrightness = snapped;
         SaveSetting(KeyboardBrightnessKey, snapped);
         if (!_previewMode)
             AcerWmiManager.SetKeyboardBrightness(snapped, verify: false);
+        StateChanged?.Invoke();
+    }
+
+    public void SetRgbBrightness(int pct)
+    {
+        CancelPendingPostModeLighting();
+
+        bool previousWasZero = RgbBrightness == 0;
+        int clamped = Math.Clamp(pct, 0, 100);
+        RgbBrightness = clamped;
+        KeyboardBrightness = AcerWmiManager.NearestKeyboardBrightness(clamped);
+        SaveSetting(RgbBrightnessKey, clamped);
+        SaveSetting(KeyboardBrightnessKey, KeyboardBrightness);
+
+        var effectColor = new KeyboardColor(CurrentRgbColor.R, CurrentRgbColor.G, CurrentRgbColor.B);
+        var zoneColors = RgbPerZoneMode
+            ? ToKeyboardColors(CurrentRgbZoneColors)
+            : new[] { effectColor, effectColor, effectColor, effectColor };
+
+        if (SetWmiRgbBrightnessOverrideForTest != null)
+        {
+            SetWmiRgbBrightnessOverrideForTest(clamped, CurrentRgbEffect, zoneColors, effectColor);
+        }
+        else if (!_previewMode && IsRgbKeyboard)
+        {
+            if (IsWmiRgbKeyboard || (!AcerKeyboard.IsAvailable() && WmiKeyboard.IsAvailable()))
+            {
+                WmiKeyboard.SetBrightness(
+                    clamped,
+                    CurrentRgbEffect,
+                    zoneColors,
+                    effectColor,
+                    previousWasZero: previousWasZero);
+            }
+            else if (CurrentRgbEffect == KeyboardEffect.Static || !RgbEffectsWritable)
+            {
+                ApplyRgbZoneColorsHardware(zoneColors, clamped);
+            }
+            else
+            {
+                ApplyRgbEffectHardware(CurrentRgbEffect, clamped, speed: 5, leftwards: false, effectColor);
+            }
+        }
+        else if (SetRgbZoneColorsOverrideForTest != null || SetRgbEffectOverrideForTest != null)
+        {
+            if (CurrentRgbEffect == KeyboardEffect.Static || !RgbEffectsWritable)
+                ApplyRgbZoneColorsHardware(zoneColors, clamped);
+            else
+                ApplyRgbEffectHardware(CurrentRgbEffect, clamped, speed: 5, leftwards: false, effectColor);
+        }
+
         StateChanged?.Invoke();
     }
 
@@ -2361,15 +2485,204 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     public void SetWinKeyLock(bool locked, bool showOsd = true)
     {
-        WinKeyLocked = locked;
-        _inputEvents.SetWinKeyLocked(locked);
+        bool wasHardwareLocked;
+        lock (_winLockGate)
+        {
+            wasHardwareLocked = _hardwareWinKeyLocked;
+        }
+
+        if (!locked && wasHardwareLocked)
+        {
+            bool hwUnlocked = false;
+            try
+            {
+                hwUnlocked = SetHardwareWinLockOverrideForTest != null
+                    ? SetHardwareWinLockOverrideForTest(false)
+                    : (!_previewMode && !SkipHostSideEffectsForTest && AcerWmiManager.SetHardwareWinLock(false));
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Engine: SetHardwareWinLock(false) failed with an exception.", ex);
+                hwUnlocked = false;
+            }
+
+            bool effective;
+            lock (_winLockGate)
+            {
+                _softwareWinKeyLocked = false;
+                if (hwUnlocked)
+                    _hardwareWinKeyLocked = false;
+                effective = _softwareWinKeyLocked || _hardwareWinKeyLocked;
+                WinKeyLocked = effective;
+            }
+
+            _inputEvents.SetWinKeyLocked(effective);
+            StateChanged?.Invoke();
+
+            if (!hwUnlocked)
+            {
+                Logger.Warn("Engine: firmware refused or does not support unlocking hardware WinLock; keeping WinKeyLocked=True.");
+                if (showOsd && OsdToastsEnabled)
+                {
+                    EmitStatusOsd(
+                        Loc.Get("NH_OsdWinLockTitle"),
+                        Loc.Get("NH_OsdWinLockHardwareLocked"));
+                }
+            }
+            else if (showOsd && OsdToastsEnabled)
+            {
+                EmitStatusOsd(
+                    Loc.Get("NH_OsdWinLockTitle"),
+                    Loc.Get("NH_OsdWinLockOff"));
+            }
+
+            return;
+        }
+
+        bool nextEffective;
+        lock (_winLockGate)
+        {
+            _softwareWinKeyLocked = locked;
+            nextEffective = _softwareWinKeyLocked || _hardwareWinKeyLocked;
+            WinKeyLocked = nextEffective;
+        }
+        _inputEvents.SetWinKeyLocked(nextEffective);
         StateChanged?.Invoke();
         if (showOsd && OsdToastsEnabled)
         {
             EmitStatusOsd(
                 Loc.Get("NH_OsdWinLockTitle"),
-                locked ? Loc.Get("NH_OsdWinLockOn") : Loc.Get("NH_OsdWinLockOff"));
+                nextEffective ? Loc.Get("NH_OsdWinLockOn") : Loc.Get("NH_OsdWinLockOff"));
         }
+    }
+
+    internal bool RefreshHardwareWinLockReadOnly(string source) =>
+        RefreshHardwareWinLockReadOnly(source, readerOverride: null);
+
+    private bool RefreshHardwareWinLockReadOnly(string source, Func<bool?>? readerOverride)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return false;
+
+        bool? hwLocked;
+        try
+        {
+            if (readerOverride != null)
+                hwLocked = readerOverride();
+            else if (GetHardwareWinLockOverrideForTest != null)
+                hwLocked = GetHardwareWinLockOverrideForTest();
+            else if (!SkipHostSideEffectsForTest && !_previewMode)
+                hwLocked = AcerWmiManager.GetHardwareWinLock();
+            else
+                hwLocked = null;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Engine: read-only hardware WinLock sync failed (source={source}).", ex);
+            return false;
+        }
+
+        if (!hwLocked.HasValue)
+            return false;
+
+        bool effective;
+        bool swLocked;
+        bool changed;
+        lock (_winLockGate)
+        {
+            _hardwareWinKeyLocked = hwLocked.Value;
+            swLocked = _softwareWinKeyLocked;
+            effective = swLocked || _hardwareWinKeyLocked;
+            changed = WinKeyLocked != effective;
+            if (changed)
+                WinKeyLocked = effective;
+        }
+
+        if (!changed)
+            return false;
+
+        _inputEvents.SetWinKeyLocked(effective);
+        Logger.Info($"Engine: synced hardware WinLock -> {(effective ? "ON" : "OFF")} (hw={hwLocked.Value}, sw={swLocked}, source={source}).");
+        SafeInvokeStateChanged();
+        return true;
+    }
+
+    internal void HandleHardwareWinLockSyncRequested(string source)
+    {
+        if (IsDisposed || _stopToken.IsCancellationRequested)
+            return;
+
+        if (GetHardwareWinLockOverrideForTest == null && (_previewMode || SkipHostSideEffectsForTest))
+            return;
+
+        _pendingHardwareWinLockSyncSource = source;
+        if (Interlocked.Exchange(ref _hardwareWinLockSyncRunning, 1) != 0)
+            return;
+
+        var token = _stopToken;
+        PendingHardwareWinLockSyncTaskForTest = Task.Run(() =>
+        {
+            try
+            {
+                while (!IsDisposed && !token.IsCancellationRequested)
+                {
+                    var nextSource = Interlocked.Exchange(ref _pendingHardwareWinLockSyncSource, null);
+                    if (nextSource is null)
+                        break;
+
+                    RefreshHardwareWinLockReadOnly(nextSource);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                Interlocked.Exchange(ref _hardwareWinLockSyncRunning, 0);
+                var trailing = Interlocked.Exchange(ref _pendingHardwareWinLockSyncSource, null);
+                if (trailing != null && !IsDisposed && !token.IsCancellationRequested)
+                    HandleHardwareWinLockSyncRequested(trailing);
+            }
+        });
+    }
+
+    public void RefreshHardwareUiStateOnPopupOpen()
+    {
+        bool hasTestOverride =
+            GetHardwareWinLockOverrideForTest != null ||
+            GetWmiRgbBrightnessOverrideForTest != null ||
+            GetKeyboardBacklightStateOverrideForTest != null ||
+            GetKeyboardAutoOffOverrideForTest != null;
+
+        if (IsDisposed || _stopToken.IsCancellationRequested || (_previewMode && !hasTestOverride))
+            return;
+
+        if (Interlocked.Exchange(ref _popupUiSyncRunning, 1) != 0)
+            return;
+
+        var token = _stopToken;
+        PendingPopupUiSyncTaskForTest = Task.Run(() =>
+        {
+            try
+            {
+                if (IsDisposed || token.IsCancellationRequested)
+                    return;
+
+                RefreshHardwareWinLockReadOnly("popup-open");
+
+                if (IsDisposed || token.IsCancellationRequested)
+                    return;
+
+                RefreshBacklightStateReadOnly("popup-open");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Logger.Warn("Engine: popup-open hardware UI sync failed.", ex);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _popupUiSyncRunning, 0);
+            }
+        });
     }
 
     public void SetOsdToastsEnabled(bool enabled)
@@ -2484,6 +2797,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 {
                     bool needsRestore = _antiThrottleOverridingAuto || _pendingAutoFanReassert;
                     _antiThrottle.Reset();
+                    _lastAppliedAntiThrottleSpeeds = null;
                     _autoFanReassertFailures = 0;
 
                     if (needsRestore
@@ -2537,6 +2851,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
                     bool needsRestore = _antiThrottleOverridingAuto || _pendingAutoFanReassert;
                     _antiThrottle.Reset();
+                    _lastAppliedAntiThrottleSpeeds = null;
                     _autoFanReassertFailures = 0;
 
                     bool fansLocked = AcerWmiManager.FansLockedForMode(CurrentProfile);
@@ -2765,6 +3080,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     if (AcerWmiManager.FansLockedForMode(CurrentProfile) && (_antiThrottleOverridingAuto || _pendingAutoFanReassert))
                     {
                         _antiThrottle.Reset();
+                        _lastAppliedAntiThrottleSpeeds = null;
                         await TryReassertAutoFansOnTickLockedAsync(
                             fansLocked: true,
                             trigger: "mode-lock",
@@ -2818,6 +3134,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     if (!AntiThrottleEnabled)
                     {
                         _antiThrottle.Reset();
+                        _lastAppliedAntiThrottleSpeeds = null;
                         if (_antiThrottleOverridingAuto || _pendingAutoFanReassert)
                         {
                             await TryReassertAutoFansOnTickLockedAsync(
@@ -2832,6 +3149,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     if (IsInAntiThrottleGraceWindow())
                     {
                         _antiThrottle.Reset();
+                        _lastAppliedAntiThrottleSpeeds = null;
                         if (_antiThrottleOverridingAuto || _pendingAutoFanReassert)
                         {
                             await TryReassertAutoFansOnTickLockedAsync(
@@ -2847,37 +3165,50 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                     var at = _antiThrottle.Evaluate(snapshot.CpuTempC, gpuForAt, AntiThrottleThresholdC);
                     if (at.ShouldOverrideAuto)
                     {
-                        bool wasOverriding = _antiThrottleOverridingAuto;
-                        bool wasPendingReassert = _pendingAutoFanReassert;
-                        int prevAutoFanReassertFailures = _autoFanReassertFailures;
-                        _antiThrottleOverridingAuto = true;
-                        _pendingAutoFanReassert = false;
-                        _autoFanReassertFailures = 0;
-                        bool ok = false;
-                        try
+                        var desiredSpeeds = (at.CpuBoostPercent, at.GpuBoostPercent);
+                        if (_antiThrottleOverridingAuto && _lastAppliedAntiThrottleSpeeds == desiredSpeeds)
                         {
-                            ok = await SetCustomFansHardwareAsync(at.CpuBoostPercent, at.GpuBoostPercent, settleDelayMs: 0, ct).ConfigureAwait(false);
+                            // Steady-state engaged with unchanged speeds: skip redundant WMI fan writes.
                         }
-                        finally
+                        else
                         {
-                            if (!ok)
+                            bool wasOverriding = _antiThrottleOverridingAuto;
+                            bool wasPendingReassert = _pendingAutoFanReassert;
+                            int prevAutoFanReassertFailures = _autoFanReassertFailures;
+                            var prevAppliedSpeeds = _lastAppliedAntiThrottleSpeeds;
+                            _antiThrottleOverridingAuto = true;
+                            _pendingAutoFanReassert = false;
+                            _autoFanReassertFailures = 0;
+                            bool ok = false;
+                            try
                             {
-                                _antiThrottleOverridingAuto = wasOverriding;
-                                _pendingAutoFanReassert = wasPendingReassert;
-                                _autoFanReassertFailures = prevAutoFanReassertFailures;
+                                ok = await SetCustomFansHardwareAsync(at.CpuBoostPercent, at.GpuBoostPercent, settleDelayMs: 0, ct).ConfigureAwait(false);
+                                if (ok)
+                                    _lastAppliedAntiThrottleSpeeds = desiredSpeeds;
                             }
+                            finally
+                            {
+                                if (!ok)
+                                {
+                                    _antiThrottleOverridingAuto = wasOverriding;
+                                    _pendingAutoFanReassert = wasPendingReassert;
+                                    _autoFanReassertFailures = prevAutoFanReassertFailures;
+                                    _lastAppliedAntiThrottleSpeeds = prevAppliedSpeeds;
+                                }
+                            }
+                            LogFanStateTransition(
+                                AppFanMode.Auto,
+                                antiThrottleActive: true,
+                                fansLocked: false,
+                                CurrentProfile,
+                                trigger: "anti-throttle:engage",
+                                writeSucceeded: ok,
+                                isTick: true);
                         }
-                        LogFanStateTransition(
-                            AppFanMode.Auto,
-                            antiThrottleActive: true,
-                            fansLocked: false,
-                            CurrentProfile,
-                            trigger: "anti-throttle:engage",
-                            writeSucceeded: ok,
-                            isTick: true);
                     }
                     else if ((_antiThrottleOverridingAuto && !at.HoldPrevious) || (!_antiThrottleOverridingAuto && _pendingAutoFanReassert))
                     {
+                        _lastAppliedAntiThrottleSpeeds = null;
                         await TryReassertAutoFansOnTickLockedAsync(
                             fansLocked: false,
                             trigger: _antiThrottleOverridingAuto ? "anti-throttle:release" : "auto-reassert",
@@ -2898,6 +3229,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         bool clearAntiThrottleOverride,
         CancellationToken ct)
     {
+        _lastAppliedAntiThrottleSpeeds = null;
         bool ok = await SetFansHardwareAsync(FanProfile.Auto, settleDelayMs: 0, ct).ConfigureAwait(false);
         if (ok)
         {
@@ -3053,33 +3385,40 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         if ((_previewMode && ApplyAmdSmuOverrideForTest == null) || !IsAmdCpu)
             return Task.CompletedTask;
 
+        if (ApplyAmdSmuOverrideForTest == null &&
+            (PawnIo.IsAntiCheatPaused || !PawnIo.IsInstalled || !PawnIo.AnswersRyzenSmu))
+        {
+            Logger.Info($"AMD SMU [app:restore] ({profile}): PawnIO paused or unavailable; skipping baseline restore.");
+            return Task.CompletedTask;
+        }
+
         var onBattery = !IsAcPower;
         bool honorSettings = ApplyAmdSmuOverrideForTest == null || HonorAmdSmuSettingsInTests;
         if (honorSettings && !ShouldRestoreDefaultAmdSmuOnAppExit(profile, onBattery))
             return Task.CompletedTask;
 
-        var defaults = AmdRyzenSmuManager.GetDefaultLimits(profile, onBattery);
+        var baseline = AmdRyzenSmuManager.GetRestoreBaselineLimits(profile, onBattery);
         var delayMs = ComputeRemainingEcSettleMs();
 
         ScheduleDeferredAmdSmu("app:restore", delayMs, async token =>
         {
             if (ApplyAmdSmuOverrideForTest != null)
             {
-                await ApplyAmdSmuOverrideForTest(profile, onBattery, defaults, "app:restore", token).ConfigureAwait(false);
+                await ApplyAmdSmuOverrideForTest(profile, onBattery, baseline, "app:restore", token).ConfigureAwait(false);
                 return;
             }
 
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || PawnIo.IsAntiCheatPaused)
                 return;
 
             var savedCo = AmdRyzenSmuManager.LoadCoOffset();
             if (savedCo < 0 && PawnIo.HasAmdCpu && !PawnIo.IsAntiCheatPaused && PawnIo.IsInstalled)
                 await AmdRyzenSmuManager.ApplyCurveOptimizerAsync(savedCo, "app:restore", token).ConfigureAwait(false);
 
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || PawnIo.IsAntiCheatPaused)
                 return;
 
-            await AmdRyzenSmuManager.ApplyAsync(profile, onBattery, defaults, "app:restore", token).ConfigureAwait(false);
+            await AmdRyzenSmuManager.RestoreBaselineAsync(profile, onBattery, baseline, "app:restore", token).ConfigureAwait(false);
         });
 
         return Task.CompletedTask;
@@ -3115,6 +3454,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     void IInputEventsHost.HandleBacklightHotkeyEvent(byte levelByte) => HandleBacklightHotkeyEvent(levelByte);
 
     void IInputEventsHost.HandleExternalPowerSchemeChanged(string source) => HandleExternalPowerSchemeChanged(source);
+
+    void IInputEventsHost.HandleHardwareWinLockSyncRequested(string source) => HandleHardwareWinLockSyncRequested(source);
 
     private bool IsLegacyWriteOnlyRgbForBacklightSync() =>
         IsLegacyWriteOnlyRgbOverrideForTest != null
@@ -3211,7 +3552,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         // Strictly read-only sync from APGeEvent kind 1 (BK_Hotkey_Number); never writes back to WMI/EC.
         bool writeOnlyOrDirect = IsLegacyWriteOnlyRgbForBacklightSync() ||
-            (SkipHostSideEffectsForTest && GetKeyboardBacklightStateOverrideForTest == null);
+            (SkipHostSideEffectsForTest &&
+             GetKeyboardBacklightStateOverrideForTest == null &&
+             GetWmiRgbBrightnessOverrideForTest == null);
 
         if (writeOnlyOrDirect)
         {
@@ -3367,6 +3710,33 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         try
         {
             bool changed = false;
+            bool syncedWmiRgb = false;
+
+            if (IsRgbKeyboard &&
+                (GetWmiRgbBrightnessOverrideForTest != null ||
+                 (!SkipHostSideEffectsForTest && !AcerKeyboard.IsAvailable() && WmiKeyboard.IsAvailable() && !WmiKeyboard.IsLegacyWriteOnly)))
+            {
+                var wmiRgbPct = GetWmiRgbBrightnessOverrideForTest != null
+                    ? GetWmiRgbBrightnessOverrideForTest()
+                    : WmiKeyboard.ReadBrightness();
+                if (wmiRgbPct.HasValue)
+                {
+                    syncedWmiRgb = true;
+                    int clamped = Math.Clamp(wmiRgbPct.Value, 0, 100);
+                    int snapped = AcerWmiManager.NearestKeyboardBrightness(clamped);
+                    if (RgbBrightness != clamped)
+                    {
+                        RgbBrightness = clamped;
+                        changed = true;
+                    }
+                    if (KeyboardBrightness != snapped)
+                    {
+                        KeyboardBrightness = snapped;
+                        changed = true;
+                    }
+                }
+            }
+
             var state = GetKeyboardBacklightStateOverrideForTest != null
                 ? GetKeyboardBacklightStateOverrideForTest()
                 : !SkipHostSideEffectsForTest
@@ -3383,10 +3753,19 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 if (!skipBrightnessBecauseBlind)
                 {
                     var liveBrightness = AcerWmiManager.NearestKeyboardBrightness(state.Value.Brightness);
-                    if (KeyboardBrightness != liveBrightness)
+                    if (!syncedWmiRgb && KeyboardBrightness != liveBrightness)
                     {
                         KeyboardBrightness = liveBrightness;
                         changed = true;
+                    }
+                    if (IsRgbKeyboard && !syncedWmiRgb)
+                    {
+                        int clampedLive = Math.Clamp(state.Value.Brightness, 0, 100);
+                        if (RgbBrightness != clampedLive)
+                        {
+                            RgbBrightness = clampedLive;
+                            changed = true;
+                        }
                     }
                 }
 
@@ -3416,7 +3795,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
             if (changed)
             {
-                Logger.Info($"Keyboard: synced live hardware state after {source} (brightness={KeyboardBrightness}%, autoOff={KeyboardAutoOff}).");
+                Logger.Info($"Keyboard: synced live hardware state after {source} (brightness={KeyboardBrightness}%, rgbBrightness={RgbBrightness}%, autoOff={KeyboardAutoOff}).");
                 SafeInvokeStateChanged();
             }
         }
@@ -3583,6 +3962,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             {
                 RestoreLightingOnResume();
                 RefreshLcdOverdriveReadOnlyOnResume();
+                RefreshHardwareWinLockReadOnly("resume");
                 ddsChanged = ReprobeNvidiaDdsIfPendingOnResume();
             }
 
@@ -4118,6 +4498,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
         // 4. Restore Auto fans cleanly under _powerGate
         _autoFanReassertFailures = 0;
+        _lastAppliedAntiThrottleSpeeds = null;
         if (!_previewMode && (CurrentFanMode == AppFanMode.Custom || _antiThrottleOverridingAuto || _pendingAutoFanReassert))
         {
             _antiThrottleOverridingAuto = false;

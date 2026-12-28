@@ -47,6 +47,7 @@ internal static class PawnIo
     private static long _suppressSmuPollingUntilTickMs = long.MinValue;
     private static int _activeSmuApplyScopes;
     private static bool _pmTableResolved;
+    private static uint? _pmTableVersion;
     private static DateTime _pmTableRetryAfterUtc = DateTime.MinValue;
     private static bool _pmTableBackoffLogged;
     private static int _pmTableConsecutiveFailures;
@@ -141,6 +142,7 @@ internal static class PawnIo
     {
         _installed = -1;
         _pmTableResolved = false;
+        _pmTableVersion = null;
         _pmTableRetryAfterUtc = DateTime.MinValue;
         _pmTableBackoffLogged = false;
         _pmTableConsecutiveFailures = 0;
@@ -387,16 +389,39 @@ internal static class PawnIo
             timeoutMs: 750);
     }
 
+    /// <summary>Cached PM table version returned by <c>ioctl_resolve_pm_table</c>, or null if unresolved.</summary>
+    public static uint? RyzenPmTableVersion
+    {
+        get { lock (Gate) return _pmTableVersion; }
+    }
+
+    internal static bool ShouldAllowRyzenPmTableRead(
+        bool hasAmdCpu,
+        bool isAntiCheatPaused,
+        bool isInstalled,
+        bool isSmuPollingSuppressed,
+        bool ignorePollingSuppression) =>
+        hasAmdCpu &&
+        !isAntiCheatPaused &&
+        isInstalled &&
+        (ignorePollingSuppression || !isSmuPollingSuppressed);
+
     /// <summary>
     /// Reads the leading 32-bit float values from the AMD Ryzen SMU Power Management (PM) table
     /// via PawnIO RyzenSMU.bin. The first 6 floats (0x00..0x14: STAPM/Fast/Slow limits and values)
     /// are layout-stable across all AMD mobile APU families (Renoir through Strix Point).
     /// Acquires Global\Access_PCI and PawnIo.Gate only around each individual DeviceIoControl
     /// (never across Thread.Sleep) so concurrent SMU/CO writes and telemetry never stall.
+    /// Pass <paramref name="ignorePollingSuppression"/> = <see langword="true"/> only from
+    /// <see cref="AmdRyzenSmuManager"/> pre-write baseline capture after the EC settle delay has
+    /// elapsed; <see cref="IsAntiCheatPaused"/> is always strictly enforced.
     /// </summary>
-    public static float[]? ReadRyzenPmTable(int maxFloats = 16)
+    public static float[]? ReadRyzenPmTable(int maxFloats = 16, bool ignorePollingSuppression = false)
     {
-        if (!HasAmdCpu || IsAntiCheatPaused || !IsInstalled || IsSmuPollingSuppressed) return null;
+        bool IsPollingBlocked() => !ignorePollingSuppression && IsSmuPollingSuppressed;
+
+        if (!ShouldAllowRyzenPmTableRead(HasAmdCpu, IsAntiCheatPaused, IsInstalled, IsSmuPollingSuppressed, ignorePollingSuppression))
+            return null;
 
         bool needsResolve;
         lock (Gate)
@@ -431,6 +456,7 @@ internal static class PawnIo
             lock (Gate)
             {
                 _pmTableResolved = true;
+                _pmTableVersion = tableVersion;
                 _pmTableBackoffLogged = false;
                 _pmTableConsecutiveFailures = 0;
             }
@@ -441,7 +467,7 @@ internal static class PawnIo
                 ExecuteMultiCore(RyzenSmu, "ioctl_update_pm_table", 0, closeOnError: false, logOnError: false),
                 timeoutMs: 250);
             Thread.Sleep(100);
-            if (IsAntiCheatPaused || !IsInstalled || IsSmuPollingSuppressed) return null;
+            if (IsAntiCheatPaused || !IsInstalled || IsPollingBlocked()) return null;
         }
 
         lock (Gate)
@@ -456,9 +482,9 @@ internal static class PawnIo
 
         if (!updated)
         {
-            if (IsSmuPollingSuppressed) return null;
+            if (IsPollingBlocked()) return null;
             Thread.Sleep(100);
-            if (IsAntiCheatPaused || !IsInstalled || IsSmuPollingSuppressed) return null;
+            if (IsAntiCheatPaused || !IsInstalled || IsPollingBlocked()) return null;
             lock (Gate)
             {
                 if (!_pmTableResolved) return null;
@@ -471,7 +497,7 @@ internal static class PawnIo
 
         if (!updated)
         {
-            if (IsSmuPollingSuppressed) return null;
+            if (IsPollingBlocked()) return null;
             RecordPmTableFailure("updates");
             return null;
         }

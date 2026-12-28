@@ -44,6 +44,7 @@ internal interface IInputEventsHost
     void HandleBacklightHardwareEvent(string source);
     void HandleBacklightHotkeyEvent(byte levelByte) { }
     void HandleExternalPowerSchemeChanged(string source) { }
+    void HandleHardwareWinLockSyncRequested(string source) { }
 }
 
 internal sealed class InputEventsCoordinator : IDisposable
@@ -349,6 +350,7 @@ internal sealed class InputEventsCoordinator : IDisposable
             return;
 
         _host.HandleBacklightHotkeyEvent(levelByte);
+        _host.HandleHardwareWinLockSyncRequested($"wmi-backlight-hotkey:0x{levelByte:X2}");
     }
 
     private void OnFirmwareAdapterStatusChanged(byte status) =>
@@ -419,6 +421,7 @@ internal sealed class InputEventsCoordinator : IDisposable
         }
 
         _host.HandleBacklightHardwareEvent(kind.ToString());
+        _host.HandleHardwareWinLockSyncRequested($"hid-backlight:{kind}");
     }
 
     private void OnFirmwareModeKeyPressed() => HandlePhysicalModeKey("wmi");
@@ -433,6 +436,7 @@ internal sealed class InputEventsCoordinator : IDisposable
 
         Logger.Info($"Mode key: stepping power mode (source={source}).");
         _ = _host.CyclePowerModeAsync();
+        _host.HandleHardwareWinLockSyncRequested($"mode-key:{source}");
     }
 
     internal void HandleMicBaseline(string? deviceId, bool? muted)
@@ -498,6 +502,8 @@ internal sealed class InputEventsCoordinator : IDisposable
     {
         if (IsDisposed || _stopToken.IsCancellationRequested)
             return;
+
+        _host.HandleHardwareWinLockSyncRequested("wmi-touchpad");
 
         if (!_host.OsdToastsEnabled || !_host.FnOsdEnabled)
         {
@@ -572,7 +578,20 @@ internal sealed class InputEventsCoordinator : IDisposable
                 });
                 break;
             case NHelperEngine.HotkeyIdWinLock:
-                _host.SetWinKeyLock(!_host.WinKeyLocked, showOsd: true);
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        if (IsDisposed || _stopToken.IsCancellationRequested)
+                            return;
+                        _host.SetWinKeyLock(!_host.WinKeyLocked, showOsd: true);
+                        _host.HandleHardwareWinLockSyncRequested("hotkey:winlock");
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn("WinLock: hotkey toggle failed.", ex);
+                    }
+                });
                 break;
             case NHelperEngine.HotkeyIdCycleMode:
                 _ = _host.CyclePowerModeAsync();

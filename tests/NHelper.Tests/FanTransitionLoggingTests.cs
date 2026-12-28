@@ -159,7 +159,8 @@ public class FanTransitionLoggingTests
         Assert.Contains("-> Custom", lines[1], StringComparison.Ordinal);
         Assert.Contains("antiThrottle=True", lines[1], StringComparison.Ordinal);
 
-        // Cool ticks in Custom + AntiThrottle emit antiThrottle=False once, then 0 lines on subsequent cool ticks
+        // Cool ticks in Custom + AntiThrottle after 50 s minimum hold emit antiThrottle=False once, then 0 lines on subsequent cool ticks
+        nowMs += NHelper.Helpers.AntiThrottleController.MinHoldDurationMs;
         var coolSnapshot = engine.Telemetry with { CpuTempC = 60, GpuTempC = 45, GpuSleepingD3 = true };
         for (int i = 0; i < 5; i++)
         {
@@ -187,7 +188,8 @@ public class FanTransitionLoggingTests
         Assert.Contains("antiThrottle=True", lines[4], StringComparison.Ordinal);
         Assert.Contains("trigger=anti-throttle:engage", lines[4], StringComparison.Ordinal);
 
-        // Cool ticks -> exactly 1 anti-throttle:release line
+        // Cool ticks after 50 s minimum hold -> exactly 1 anti-throttle:release line
+        nowMs += NHelper.Helpers.AntiThrottleController.MinHoldDurationMs;
         for (int i = 0; i < 5; i++)
         {
             await engine.HandleTelemetrySnapshotForTestAsync(coolSnapshot);

@@ -2310,6 +2310,7 @@ public class EngineCoordinatorsTests
         public List<bool> PowerSourceChanges { get; } = new();
         public List<string> DynamicPowerLimitSources { get; } = new();
         public List<byte> BatteryCalibrationBehaviors { get; } = new();
+        public List<string> HardwareWinLockSyncSources { get; } = new();
 
         public bool IsPreviewMode => false;
         public bool OverlayEnabled => false;
@@ -2328,6 +2329,7 @@ public class EngineCoordinatorsTests
         public void HandleDynamicPowerLimitChanged(string source) => DynamicPowerLimitSources.Add(source);
         public void HandleBatteryCalibrationEvent(byte behavior) => BatteryCalibrationBehaviors.Add(behavior);
         public void HandleBacklightHardwareEvent(string source) { }
+        public void HandleHardwareWinLockSyncRequested(string source) => HardwareWinLockSyncSources.Add(source);
     }
 
     private sealed class DummyWmiTransport : IAcerWmiTransport
@@ -2358,5 +2360,144 @@ public class EngineCoordinatorsTests
         public bool TryGetClassMethods(string className, out string[] methods) { methods = Array.Empty<string>(); return false; }
         public bool IsActionClassPresent() => false;
         public string[] GetClassMethods(string className) => Array.Empty<string>();
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardware-level WinLock Sync (Non-Polling)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Engine_HardwareWinLockSync_StartupPopupOpenEventsResume_NeverClobbersSoftwareLock()
+    {
+        bool? hwState = true;
+        int stateChanges = 0;
+
+        using var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            SetPowerModeOverrideForTest = _ => Task.CompletedTask,
+            SetFansWithSettleOverrideForTest = (_, _, _) => Task.FromResult(true),
+            ClampModeOverrideForTest = (p, _) => p,
+            GetHardwareWinLockOverrideForTest = () => hwState
+        };
+        engine.StateChanged += () => Interlocked.Increment(ref stateChanges);
+
+        Assert.False(engine.WinKeyLocked);
+        Assert.False(engine.HardwareWinKeyLocked);
+
+        // 1) Startup probe syncs hardware WinLock ON read-only.
+        await engine.ProbeSecondaryInitialHardwareStateForTestAsync(
+            new NHelperEngine.SecondaryHardwareProbeDeps(GetHardwareWinLock: () => hwState));
+        Assert.True(engine.WinKeyLocked);
+        Assert.True(engine.HardwareWinKeyLocked);
+        Assert.Equal(1, Volatile.Read(ref stateChanges));
+
+        // Redundant same-state refresh emits zero extra StateChanged notifications.
+        Assert.False(engine.RefreshHardwareWinLockReadOnly("redundant"));
+        Assert.Equal(1, Volatile.Read(ref stateChanges));
+
+        // 2) Popup open sync reflects hardware unlock OFF off-thread.
+        hwState = false;
+        engine.RefreshHardwareUiStateOnPopupOpen();
+        await engine.PendingPopupUiSyncTaskForTest!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(engine.WinKeyLocked);
+        Assert.False(engine.HardwareWinKeyLocked);
+        Assert.Equal(2, Volatile.Read(ref stateChanges));
+
+        // 3) Software WinLock ON MUST NEVER be clobbered when hardware reports unlocked (byte3 == 1 -> false).
+        engine.SetWinKeyLock(true, showOsd: false);
+        Assert.True(engine.WinKeyLocked);
+        int changesAfterSwLock = Volatile.Read(ref stateChanges);
+
+        hwState = false;
+        Assert.False(engine.RefreshHardwareWinLockReadOnly("popup-open"));
+        Assert.True(engine.WinKeyLocked);
+        Assert.False(engine.HardwareWinKeyLocked);
+        Assert.Equal(changesAfterSwLock, Volatile.Read(ref stateChanges));
+
+        // 4) Unsupported BIOS (null) falls back safely without touching software WinLock.
+        hwState = null;
+        Assert.False(engine.RefreshHardwareWinLockReadOnly("unsupported"));
+        Assert.True(engine.WinKeyLocked);
+
+        // 5) Truthful hardware WinLock unlock via SetWinKeyLock(false):
+        //    First clear software lock while hw is off, then simulate hardware lock ON.
+        engine.SetWinKeyLock(false, showOsd: false);
+        Assert.False(engine.WinKeyLocked);
+
+        hwState = true;
+        engine.HandleHardwareWinLockSyncRequested("wmi-touchpad");
+        await engine.PendingHardwareWinLockSyncTaskForTest!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(engine.WinKeyLocked);
+        Assert.True(engine.HardwareWinKeyLocked);
+
+        var osdSubtitles = new List<string?>();
+        engine.StatusOsdRequested += (_, sub) => osdSubtitles.Add(sub);
+
+        // 5a) Firmware refuses / does not support hardware unlock -> keeps WinKeyLocked=True and emits hardware-locked OSD (NEVER WinLock OFF!).
+        var hwSetArgs = new List<bool>();
+        engine.SetHardwareWinLockOverrideForTest = locked => { hwSetArgs.Add(locked); return false; };
+        engine.SetWinKeyLock(false, showOsd: true);
+        Assert.Equal(new[] { false }, hwSetArgs);
+        Assert.True(engine.WinKeyLocked);
+        Assert.True(engine.HardwareWinKeyLocked);
+        Assert.Single(osdSubtitles);
+        Assert.Equal(NHelper.Localization.Loc.Get("NH_OsdWinLockHardwareLocked"), osdSubtitles[0]);
+        Assert.DoesNotContain(NHelper.Localization.Loc.Get("NH_OsdWinLockOff"), osdSubtitles);
+
+        // 5b) Firmware accepts hardware unlock -> clears HardwareWinKeyLocked & WinKeyLocked and emits WinLock OFF OSD!
+        osdSubtitles.Clear();
+        hwSetArgs.Clear();
+        engine.SetHardwareWinLockOverrideForTest = locked => { hwSetArgs.Add(locked); return true; };
+        engine.SetWinKeyLock(false, showOsd: true);
+        Assert.Equal(new[] { false }, hwSetArgs);
+        Assert.False(engine.WinKeyLocked);
+        Assert.False(engine.HardwareWinKeyLocked);
+        Assert.Single(osdSubtitles);
+        Assert.Equal(NHelper.Localization.Loc.Get("NH_OsdWinLockOff"), osdSubtitles[0]);
+
+        // 6) Resume syncs hardware WinLock state alongside LCD Overdrive.
+        hwState = true;
+        await engine.HandleResumeForTestAsync();
+        Assert.True(engine.WinKeyLocked);
+        Assert.True(engine.HardwareWinKeyLocked);
+
+        hwState = false;
+        await engine.HandleResumeForTestAsync();
+        Assert.False(engine.WinKeyLocked);
+        Assert.False(engine.HardwareWinKeyLocked);
+
+        // 7) InputEventsCoordinator triggers hardware WinLock sync after firmware/HID/hotkey events (hotkey runs off STA thread).
+        var host = new FakeDynamicPowerInputHost();
+        using var cts = new CancellationTokenSource();
+        long fakeClock = 1000;
+        using var coordinator = new InputEventsCoordinator(host, cts.Token, clockMs: () => fakeClock);
+
+        coordinator.HandleFirmwareTouchpadToggled(true);
+        coordinator.HandleFirmwareBacklightHotkeyChanged(0x4B);
+        coordinator.HandleBacklightHidEvent(NHelper.Hooks.AcerRawHidEventKind.BacklightBrightnessUp);
+
+        var onGlobalHotkey = typeof(InputEventsCoordinator).GetMethod(
+            "OnGlobalHotkeyPressed",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(onGlobalHotkey);
+        onGlobalHotkey!.Invoke(coordinator, new object[] { NHelperEngine.HotkeyIdWinLock });
+
+        var onPhysicalMode = typeof(InputEventsCoordinator).GetMethod(
+            "HandlePhysicalModeKey",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(onPhysicalMode);
+        onPhysicalMode!.Invoke(coordinator, new object[] { "wmi" });
+
+        // Wait deterministically for async Task.Run in HotkeyIdWinLock to enqueue "hotkey:winlock".
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!host.HardwareWinLockSyncSources.Contains("hotkey:winlock") && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+
+        Assert.Contains("wmi-touchpad", host.HardwareWinLockSyncSources);
+        Assert.Contains("wmi-backlight-hotkey:0x4B", host.HardwareWinLockSyncSources);
+        Assert.Contains("hid-backlight:BacklightBrightnessUp", host.HardwareWinLockSyncSources);
+        Assert.Contains("hotkey:winlock", host.HardwareWinLockSyncSources);
+        Assert.Contains("mode-key:wmi", host.HardwareWinLockSyncSources);
     }
 }

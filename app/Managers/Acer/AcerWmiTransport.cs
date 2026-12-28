@@ -244,6 +244,9 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
         });
 
     public byte[]? ReadGamingArray(string methodName) =>
+        ReadGamingArray(methodName, logFailure: true, invalidateOnError: true);
+
+    public byte[]? ReadGamingArray(string methodName, bool logFailure, bool invalidateOnError) =>
         RunLocked(() =>
         {
             try
@@ -264,8 +267,10 @@ internal sealed class AcerWmiTransport : IAcerWmiTransport
             }
             catch (Exception ex)
             {
-                InvalidateGamingLocked();
-                Logger.Warn($"WMI: {methodName} could not be read.", ex);
+                if (invalidateOnError)
+                    InvalidateGamingLocked();
+                if (logFailure)
+                    Logger.Warn($"WMI: {methodName} could not be read.", ex);
                 return null;
             }
         });

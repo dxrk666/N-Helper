@@ -870,6 +870,8 @@ public class KeyboardRgbAndTimeoutTests
                 Assert.Null(GetPrivateFieldRaw(popup, "_btnRgbColor"));
                 Assert.Null(GetPrivateFieldRaw(popup, "_btnRgbPerZone"));
                 Assert.Null(GetPrivateFieldRaw(popup, "_btnRgbLevel"));
+                Assert.Null(GetPrivateFieldRaw(popup, "_lblRgbBrightness"));
+                Assert.Empty(GetPrivateField<NTileButton[]>(popup, "_rgbBrightnessSteps"));
                 Assert.Null(GetPrivateFieldRaw(popup, "_lblRgbZones"));
                 Assert.Null(GetPrivateFieldRaw(popup, "_lblRgbAutoOff"));
                 Assert.Empty(GetPrivateField<NTileButton[]>(popup, "_btnRgbZones"));
@@ -919,6 +921,187 @@ public class KeyboardRgbAndTimeoutTests
         {
             Loc.SetCaptureOverride(null);
         }
+    }
+
+    [Theory]
+    [InlineData(ThemePreference.Dark)]
+    [InlineData(ThemePreference.Light)]
+    public void MainPopupForm_WmiRgb4Zone_QuickBrightnessSteps_VisibleClickablePreserveZonesAndZeroOverlap(ThemePreference theme)
+    {
+        Loc.SetCaptureOverride(Loc.English);
+        NTheme.SetCaptureOverride(theme);
+        try
+        {
+            RunOnSta(() =>
+            {
+                static void AssertVisibleSectionsStackedWithoutOverlapOrClipping(MainPopupForm popup)
+                {
+                    var header = GetPrivateField<Panel>(popup, "_headerPanel");
+                    Panel[] orderedSections =
+                    {
+                        GetPrivateField<Panel>(popup, "_secPerf"),
+                        GetPrivateField<Panel>(popup, "_secGpu"),
+                        GetPrivateField<Panel>(popup, "_secScreen"),
+                        GetPrivateField<Panel>(popup, "_secKbdAudio"),
+                        GetPrivateField<Panel>(popup, "_secBattery"),
+                        GetPrivateField<Panel>(popup, "_secFooter")
+                    };
+
+                    int prevBottom = header.Bottom;
+                    foreach (var sec in orderedSections)
+                    {
+                        if (!sec.Visible) continue;
+                        Assert.True(sec.Top >= prevBottom, $"Section overlaps previous (top={sec.Top}, prevBottom={prevBottom}).");
+                        Assert.True(sec.Bottom <= popup.ClientSize.Height, $"Section clipped (bottom={sec.Bottom}, clientH={popup.ClientSize.Height}).");
+                        prevBottom = sec.Bottom;
+                    }
+                }
+
+                static void InvokeTileClick(NTileButton btn)
+                {
+                    var onClick = typeof(NTileButton).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+                    Assert.NotNull(onClick);
+                    onClick!.Invoke(btn, new object[] { EventArgs.Empty });
+                }
+
+                // 1) 4-Zone WMI RGB (IntelNitroRgbRed): 5 quick brightness steps visible, clickable, zero overlap/clipping
+                using (var engine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.IntelNitroRgbRed))
+                {
+                    engine.SkipHostSideEffectsForTest = true;
+                    using var popup = new MainPopupForm(engine, () => { }, () => { }, () => { }, () => false);
+                    ShowOffscreen(popup);
+
+                    var secKbdAudio = GetPrivateField<Panel>(popup, "_secKbdAudio");
+                    var cmbEffect = GetPrivateField<NComboBox>(popup, "_cmbRgbEffect");
+                    var btnColor = GetPrivateField<NTileButton>(popup, "_btnRgbColor");
+                    var btnPerZone = GetPrivateField<NTileButton>(popup, "_btnRgbPerZone");
+                    var btnRgbLevel = GetPrivateField<NTileButton>(popup, "_btnRgbLevel");
+                    var lblBrightness = GetPrivateField<Label>(popup, "_lblRgbBrightness");
+                    var steps = GetPrivateField<NTileButton[]>(popup, "_rgbBrightnessSteps");
+                    var zoneBtns = GetPrivateField<NTileButton[]>(popup, "_btnRgbZones");
+                    var btnAutoOff = GetPrivateField<NTileButton>(popup, "_btnAutoOff");
+                    var cmbDts = GetPrivateField<NComboBox>(popup, "_cmbDts");
+
+                    Assert.True(engine.IsWmiRgbKeyboard);
+                    Assert.False(btnRgbLevel.Visible);
+                    Assert.True(lblBrightness.Visible);
+                    Assert.Equal("Brightness", lblBrightness.Text);
+                    Assert.Equal(NTheme.Current.TextSecondary, lblBrightness.ForeColor);
+                    Assert.Equal(5, steps.Length);
+                    Assert.Equal(new[] { "0%", "25", "50", "75", "100" }, steps.Select(b => b.Text).ToArray());
+
+                    // Row A1 non-overlapping and expanded cleanly inside _secKbdAudio
+                    Assert.True(cmbEffect.Right <= btnColor.Left);
+                    Assert.True(btnColor.Right <= btnPerZone.Left);
+                    Assert.True(btnPerZone.Right <= secKbdAudio.Width);
+
+                    // Row A1b quick steps non-overlapping, below Row A1, above Row A3 Auto-Off
+                    for (int i = 0; i < steps.Length; i++)
+                    {
+                        Assert.True(steps[i].Visible);
+                        Assert.True(steps[i].Enabled);
+                        Assert.True(steps[i].Top >= cmbEffect.Bottom);
+                        Assert.True(steps[i].Bottom <= btnAutoOff.Top);
+                        Assert.True(steps[i].Right <= secKbdAudio.Width);
+                        if (i > 0)
+                            Assert.True(steps[i - 1].Right <= steps[i].Left, $"Quick step {i - 1} overlaps {i}.");
+                    }
+                    Assert.True(steps[4].Active); // Initial RgbBrightness == 100
+                    AssertVisibleSectionsStackedWithoutOverlapOrClipping(popup);
+
+                    // Enable distinct 4-zone Static colors, then click quick brightness steps -> preserves all 4 zone colors!
+                    var distinctColors = new[]
+                    {
+                        Color.FromArgb(0xE5, 0x1A, 0x2E),
+                        Color.FromArgb(0xFF, 0x6B, 0x00),
+                        Color.FromArgb(0x06, 0xB4, 0x8A),
+                        Color.FromArgb(0x00, 0xA8, 0xFF)
+                    };
+                    for (int i = 0; i < 4; i++)
+                        engine.SetRgbZoneColor(i, distinctColors[i], 100);
+
+                    // Row A2 zones sit cleanly below Row A1b quick steps and above Auto-Off / DTS
+                    Assert.True(zoneBtns[0].Visible);
+                    Assert.True(zoneBtns[0].Top >= steps[0].Bottom);
+                    Assert.True(zoneBtns[0].Bottom <= btnAutoOff.Top);
+                    Assert.True(btnAutoOff.Bottom <= cmbDts.Top);
+                    Assert.True(cmbDts.Bottom <= secKbdAudio.Height);
+                    AssertVisibleSectionsStackedWithoutOverlapOrClipping(popup);
+
+                    // Click 50 -> 0% -> 75 -> 25
+                    int[] clickIndices = { 2, 0, 3, 1 };
+                    int[] expectedLevels = { 50, 0, 75, 25 };
+                    for (int k = 0; k < clickIndices.Length; k++)
+                    {
+                        InvokeTileClick(steps[clickIndices[k]]);
+                        Assert.Equal(expectedLevels[k], engine.RgbBrightness);
+                        Assert.True(engine.RgbPerZoneMode);
+                        Assert.Equal(distinctColors, engine.CurrentRgbZoneColors);
+                        for (int j = 0; j < steps.Length; j++)
+                            Assert.Equal(j == clickIndices[k], steps[j].Active);
+                    }
+
+                    // Russian localization updates label cleanly
+                    Loc.SetCaptureOverride(Loc.Russian);
+                    popup.ApplyLocalization();
+                    Assert.Equal("Яркость", lblBrightness.Text);
+
+                    // When RgbEffectsWritable == false, quick steps hide and _btnRgbLevel becomes visible (disabled)
+                    var effectsWritableProp = typeof(NHelperEngine).GetProperty(
+                        nameof(NHelperEngine.RgbEffectsWritable),
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    Assert.NotNull(effectsWritableProp);
+                    effectsWritableProp!.SetValue(engine, false);
+                    popup.RefreshFromEngine();
+                    Assert.False(lblBrightness.Visible);
+                    Assert.All(steps, b => { Assert.False(b.Visible); Assert.False(b.Enabled); });
+                    Assert.True(btnRgbLevel.Visible);
+                    Assert.False(btnRgbLevel.Enabled);
+                    AssertVisibleSectionsStackedWithoutOverlapOrClipping(popup);
+                }
+
+                // 2) LightingHID RGB (PredatorBlue, IsWmiRgbKeyboard == false): quick steps stay hidden, _btnRgbLevel visible
+                using (var predator = new NHelperEngine(previewMode: true, PreviewHardwareProfile.PredatorBlue))
+                using (var popupPred = new MainPopupForm(predator, () => { }, () => { }, () => { }, () => false))
+                {
+                    ShowOffscreen(popupPred);
+                    Assert.True(predator.IsRgbKeyboard);
+                    Assert.False(predator.IsWmiRgbKeyboard);
+
+                    var btnRgbLevel = GetPrivateField<NTileButton>(popupPred, "_btnRgbLevel");
+                    var lblBrightness = GetPrivateField<Label>(popupPred, "_lblRgbBrightness");
+                    var steps = GetPrivateField<NTileButton[]>(popupPred, "_rgbBrightnessSteps");
+
+                    Assert.True(btnRgbLevel.Visible);
+                    Assert.False(lblBrightness.Visible);
+                    Assert.All(steps, b => { Assert.False(b.Visible); Assert.False(b.Enabled); });
+                    AssertVisibleSectionsStackedWithoutOverlapOrClipping(popupPred);
+                }
+            });
+        }
+        finally
+        {
+            NTheme.SetCaptureOverride(null);
+            Loc.SetCaptureOverride(null);
+        }
+    }
+
+    [Theory]
+    [InlineData(-5, 0)]
+    [InlineData(0, 0)]
+    [InlineData(12, 0)]
+    [InlineData(13, 25)]
+    [InlineData(37, 25)]
+    [InlineData(38, 50)]
+    [InlineData(60, 50)]
+    [InlineData(63, 75)]
+    [InlineData(87, 75)]
+    [InlineData(88, 100)]
+    [InlineData(100, 100)]
+    [InlineData(125, 100)]
+    public void MainPopupForm_NearestRgbQuickStep_SnapsToNearest25PercentStep(int percent, int expected)
+    {
+        Assert.Equal(expected, MainPopupForm.NearestRgbQuickStep(percent));
     }
 
     // -------------------------------------------------------------------------

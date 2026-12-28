@@ -142,6 +142,46 @@ public static class AmdCpuTelemetry
         return (stapm, slow, fast);
     }
 
+    /// <summary>
+    /// Extracts the stock Tctl thermal limit (°C) from verified RyzenAdj PM table version layouts:
+    /// index 16 (byte 0x40) on Renoir/Cezanne/Rembrandt/Phoenix/Hawk Point/Strix Point/Krackan Point,
+    /// index 10 (byte 0x28) on Dragon Range/Raphael, and index 22 (byte 0x58) on Raven/Picasso/Strix Halo.
+    /// Returns <see langword="null"/> for unknown versions, short buffers, or out-of-range values.
+    /// </summary>
+    internal static double? ParsePmTableTempLimit(ReadOnlySpan<float> floats, uint? tableVersion)
+    {
+        if (tableVersion is not { } version)
+            return null;
+
+        int index = version switch
+        {
+            (>= 0x00370000u and <= 0x00370005u)
+            or 0x003F0000u
+            or (>= 0x00400001u and <= 0x00400005u)
+            or (>= 0x00450004u and <= 0x00450005u)
+            or (>= 0x004C0006u and <= 0x004C0009u)
+            or 0x005D0008u
+            or 0x005D0009u
+            or 0x005D000Bu
+            or 0x00650005u => 16,
+
+            0x00540208u => 10,
+
+            (>= 0x001E0001u and <= 0x001E0005u)
+            or 0x001E000Au
+            or 0x001E0101u
+            or 0x0064020Cu => 22,
+
+            _ => -1
+        };
+
+        if (index < 0 || floats.Length <= index)
+            return null;
+
+        var v = floats[index];
+        return float.IsFinite(v) && v >= 50f && v <= 105f ? Math.Round(v, 0) : null;
+    }
+
     /// <summary>Clears delta baselines (called when PawnIO is paused/restarted or after sleep).</summary>
     public static void ResetBaselines()
     {
@@ -189,9 +229,16 @@ public static class AmdCpuTelemetry
                 vcore = DecodeAmdCoreVoltageV(rawMsr, isSvi3);
         }
 
-        var pmFloats = PawnIo.ReadRyzenPmTable(16);
+        var pmFloats = PawnIo.ReadRyzenPmTable(32);
         if (pmFloats is { Length: >= 6 })
+        {
             (stapm, slow, fast) = ParsePmTableLimits(pmFloats);
+            if (stapm.HasValue && slow.HasValue && fast.HasValue)
+            {
+                var tempLimit = ParsePmTableTempLimit(pmFloats, PawnIo.RyzenPmTableVersion);
+                AmdRyzenSmuManager.TryCaptureStockBaseline(stapm, slow, fast, tempLimit);
+            }
+        }
 
         lock (Gate)
         {

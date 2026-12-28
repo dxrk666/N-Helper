@@ -525,7 +525,8 @@ public class V134FanLatchTests
         Assert.True(engine.IsAntiThrottleOverridingAuto);
         Assert.False(engine.IsPendingAutoFanReassert);
 
-        // Cool below release threshold while Auto write fails -> flags stay latched.
+        // Cool below release threshold after 50 s minimum hold while Auto write fails -> flags stay latched.
+        nowMs += NHelper.Helpers.AntiThrottleController.MinHoldDurationMs;
         autoWriteSucceeds = false;
         fanCalls.Clear();
         var cool = engine.Telemetry with { CpuTempC = 60, GpuTempC = 45, GpuSleepingD3 = true };
@@ -582,7 +583,8 @@ public class V134FanLatchTests
             fanCalls.Clear();
             await engine.SetPowerModeAsync(PowerProfile.Quiet, showOsd: false, trigger: "user");
             Assert.Equal(PowerProfile.Quiet, engine.CurrentProfile);
-            Assert.Equal(new[] { FanProfile.Auto }, fanCalls);
+            // Pre-mode clean release attempts Auto before SetPowerMode, and ApplyEffectiveFanModeLockedAsync retries Auto after SetPowerMode.
+            Assert.Equal(new[] { FanProfile.Auto, FanProfile.Auto }, fanCalls);
             Assert.True(engine.IsPendingAutoFanReassert);
             Assert.True(engine.IsAntiThrottleOverridingAuto);
 
@@ -805,6 +807,8 @@ public class V134FanLatchTests
         Assert.False(engine.IsPendingAutoFanReassert);
 
         // Fail Auto behavior payloads while Custom (0xC30009) continues succeeding.
+        // Advance past the 50 s minimum hold duration so cool ticks attempt release.
+        nowMs += NHelper.Helpers.AntiThrottleController.MinHoldDurationMs;
         failAutoBehavior = true;
         int invocationsBeforeCool = transport.GamingInvocations.Count;
 
@@ -833,12 +837,14 @@ public class V134FanLatchTests
             l.Contains("[WARN]", StringComparison.Ordinal) &&
             l.Contains("stopping Auto fan reassert after 5 consecutive failures", StringComparison.Ordinal)));
 
-        // New Anti-Throttle engage resets _autoFanReassertFailures = 0.
+        // Advance past the 50 s re-engage cooldown so a new Anti-Throttle engage resets _autoFanReassertFailures = 0.
+        nowMs += NHelper.Helpers.AntiThrottleController.ReengageCooldownMs;
         for (int i = 0; i < 3; i++)
             await engine.HandleTelemetrySnapshotForTestAsync(hot);
         Assert.True(engine.IsAntiThrottleOverridingAuto);
 
-        // One failed cool tick must stay latched (proving _autoFanReassertFailures was reset from 5 back to 0).
+        // Advance past the 50 s minimum hold duration: one failed cool tick must stay latched (proving _autoFanReassertFailures was reset from 5 back to 0).
+        nowMs += NHelper.Helpers.AntiThrottleController.MinHoldDurationMs;
         await engine.HandleTelemetrySnapshotForTestAsync(cool);
         Assert.True(engine.IsAntiThrottleOverridingAuto);
         Assert.True(engine.IsPendingAutoFanReassert);
@@ -848,6 +854,135 @@ public class V134FanLatchTests
         await engine.HandleTelemetrySnapshotForTestAsync(cool);
         Assert.False(engine.IsAntiThrottleOverridingAuto);
         Assert.False(engine.IsPendingAutoFanReassert);
+    }
+
+    // =========================================================================
+    // Case 6: Anti-Throttle steady-state WMI dedup + pre-mode-switch clean Auto release
+    // =========================================================================
+
+    [Fact]
+    public async Task Case6_AntiThrottle_DeduplicatesSteadyStateWmiWrites_AndReleasesAutoBeforeModeSwitchAndAppRestore()
+    {
+        long nowMs = 100_000;
+        var events = new List<string>();
+        var customWrites = new List<(int Cpu, int Gpu)>();
+
+        using var engine = CreateTestEngine(
+            () => nowMs,
+            setFans: fan =>
+            {
+                events.Add($"fan:{fan}");
+                return Task.FromResult(true);
+            },
+            setCustom: (cpu, gpu) =>
+            {
+                customWrites.Add((cpu, gpu));
+                events.Add($"custom:{cpu}:{gpu}");
+                return Task.FromResult(true);
+            });
+        engine.SetPowerModeOverrideForTest = profile =>
+        {
+            events.Add($"mode:{profile}");
+            return Task.CompletedTask;
+        };
+
+        await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Auto, showOsd: false, trigger: "setup");
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
+        engine.SetAntiThrottle(true, 90);
+
+        // 1) Steady-state engaged WMI dedup: 10 identical hot ticks emit ONLY 1 SetCustomFans write.
+        customWrites.Clear();
+        var hot92 = engine.Telemetry with { CpuTempC = 92, GpuTempC = 50, GpuSleepingD3 = true };
+        for (int i = 0; i < 10; i++)
+        {
+            nowMs += 1_500;
+            await engine.HandleTelemetrySnapshotForTestAsync(hot92);
+        }
+        Assert.True(engine.IsAntiThrottleOverridingAuto);
+        Assert.Single(customWrites);
+        Assert.Equal((100, 66), customWrites[0]);
+
+        // Cooling into 50 s hold changes boost once (100/66 -> 65/65), then 5 steady hold ticks emit 0 redundant writes.
+        var holdCool = engine.Telemetry with { CpuTempC = 60, GpuTempC = 45, GpuSleepingD3 = true };
+        for (int i = 0; i < 6; i++)
+        {
+            nowMs += 1_500;
+            await engine.HandleTelemetrySnapshotForTestAsync(holdCool);
+        }
+        Assert.True(engine.IsAntiThrottleOverridingAuto);
+        Assert.Equal(2, customWrites.Count);
+        Assert.Equal((65, 65), customWrites[1]);
+
+        // 2) Manual power mode switch releases Auto BEFORE SetPowerMode WMI write!
+        events.Clear();
+        await engine.SetPowerModeAsync(PowerProfile.Performance, showOsd: false, trigger: "user");
+        Assert.False(engine.IsAntiThrottleOverridingAuto);
+        int autoIdx = events.IndexOf("fan:Auto");
+        int modeIdx = events.IndexOf("mode:Performance");
+        Assert.True(autoIdx >= 0 && modeIdx >= 0, $"Expected fan:Auto and mode:Performance in [{string.Join(", ", events)}].");
+        Assert.True(autoIdx < modeIdx, $"Pre-mode Auto release must occur BEFORE SetPowerMode (events=[{string.Join(", ", events)}]).");
+
+        // 3) AppProfileCoordinator app:restore also releases active Anti-Throttle to Auto BEFORE SetPowerMode!
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
+        for (int i = 0; i < 3; i++)
+            await engine.HandleTelemetrySnapshotForTestAsync(hot92);
+        Assert.True(engine.IsAntiThrottleOverridingAuto);
+
+        events.Clear();
+        await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Auto, showOsd: false, trigger: "app:restore");
+        Assert.False(engine.IsAntiThrottleOverridingAuto);
+        int restoreAutoIdx = events.IndexOf("fan:Auto");
+        int restoreModeIdx = events.IndexOf("mode:Balanced");
+        Assert.True(restoreAutoIdx >= 0 && restoreModeIdx >= 0);
+        Assert.True(restoreAutoIdx < restoreModeIdx, $"app:restore must release Anti-Throttle to Auto BEFORE SetPowerMode (events=[{string.Join(", ", events)}]).");
+    }
+
+    [Fact]
+    public async Task Case6b_AppRestore_RestoringCustomFanModeWhileAntiThrottleOverridingAuto_PreservesOrderAndCustomMode()
+    {
+        long nowMs = 100_000;
+        var events = new List<string>();
+
+        using var engine = CreateTestEngine(
+            () => nowMs,
+            setFans: fan =>
+            {
+                events.Add($"fan:{fan}");
+                return Task.FromResult(true);
+            },
+            setCustom: (cpu, gpu) =>
+            {
+                events.Add($"custom:{cpu}:{gpu}");
+                return Task.FromResult(true);
+            });
+        engine.SetPowerModeOverrideForTest = profile =>
+        {
+            events.Add($"mode:{profile}");
+            return Task.CompletedTask;
+        };
+
+        await engine.SetPowerAndFanModeAsync(PowerProfile.Performance, AppFanMode.Auto, showOsd: false, trigger: "app:cs2");
+        nowMs += NHelperEngine.AntiThrottleModeSwitchGraceMs;
+        engine.SetAntiThrottle(true, 90);
+
+        var hot = engine.Telemetry with { CpuTempC = 92, GpuTempC = 50, GpuSleepingD3 = true };
+        for (int i = 0; i < 3; i++)
+            await engine.HandleTelemetrySnapshotForTestAsync(hot);
+        Assert.True(engine.IsAntiThrottleOverridingAuto);
+
+        // app:restore restores snapshot with Balanced + Custom fan mode -> must release Auto BEFORE mode switch, then apply Custom!
+        events.Clear();
+        await engine.SetPowerAndFanModeAsync(PowerProfile.Balanced, AppFanMode.Custom, showOsd: false, trigger: "app:restore");
+
+        Assert.Equal(PowerProfile.Balanced, engine.CurrentProfile);
+        Assert.Equal(AppFanMode.Custom, engine.CurrentFanMode);
+        Assert.False(engine.IsAntiThrottleOverridingAuto);
+
+        int autoIdx = events.IndexOf("fan:Auto");
+        int modeIdx = events.IndexOf("mode:Balanced");
+        int customIdx = events.FindIndex(e => e.StartsWith("custom:", StringComparison.Ordinal));
+        Assert.True(autoIdx >= 0 && modeIdx >= 0 && customIdx >= 0, $"Expected fan:Auto -> mode:Balanced -> custom:* in [{string.Join(", ", events)}].");
+        Assert.True(autoIdx < modeIdx && modeIdx < customIdx, $"Expected fan:Auto ({autoIdx}) < mode:Balanced ({modeIdx}) < custom ({customIdx}).");
     }
 
     // =========================================================================

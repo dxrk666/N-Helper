@@ -1046,6 +1046,398 @@ public class LightingHardeningTests
     }
 
     // -------------------------------------------------------------------------
+    // Stage 2 Item 2: WmiKeyboard.ReadBrightness + Non-polling Backlight Sync + SetRgbBrightness
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WmiKeyboard_ReadBrightness_ReturnsByte2OnReadableRgb_AndNullOnLegacyWriteOnly()
+    {
+        try
+        {
+            // 1) Modern readable 4-zone WMI RGB -> returns record[2] clamped 0..100, null if short/missing
+            var modernSmbios = new AcerSmbios(
+                GamingMajor: 2,
+                GamingMinor: 0x56,
+                GamingRecords: new[]
+                {
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 2),
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardType, 4)
+                },
+                HotkeyFunctions: Array.Empty<AcerHotkeyRecord>());
+            var modernWmi = new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[]
+                {
+                    AcerWmiProtocol.GetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingRgbKb,
+                    AcerWmiProtocol.GetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingLED
+                },
+                SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance },
+                ActionFunction: AcerActionFunction.CoolBoost);
+            var modernCaps = new AcerCapabilities("Acer", "Nitro AN515-58", "V2.10", modernSmbios, modernWmi, null, AcerModelProfile.Unknown);
+
+            using (AcerCapabilitiesProvider.OverrideCachedForTests(modernCaps))
+            {
+                byte[]? liveRecord = new byte[16];
+                liveRecord[2] = 75;
+
+                WmiKeyboard.ResetProbeStateForTest();
+                WmiKeyboard.IsHardwareSupportedOverride = () => true;
+                WmiKeyboard.ReadGamingScalarOverride = (_, _) => 0x00FF6B00_00UL;
+                WmiKeyboard.GamingInputIsArrayOverride = _ => true;
+                WmiKeyboard.ReadGamingArrayOverride = _ => liveRecord;
+
+                Assert.True(WmiKeyboard.IsAvailable());
+                Assert.False(WmiKeyboard.IsLegacyWriteOnly);
+                Assert.Equal(75, WmiKeyboard.ReadBrightness());
+
+                liveRecord[2] = 0;
+                Assert.Equal(0, WmiKeyboard.ReadBrightness());
+
+                liveRecord[2] = 120; // clamped to 100
+                Assert.Equal(100, WmiKeyboard.ReadBrightness());
+
+                liveRecord = new byte[] { 0x00, 0x05 }; // too short (< 3 bytes)
+                Assert.Null(WmiKeyboard.ReadBrightness());
+
+                liveRecord = null;
+                Assert.Null(WmiKeyboard.ReadBrightness());
+            }
+
+            // 2) Legacy write-only 4-zone WMI RGB -> returns null without invoking ReadRecord
+            var legacySmbios = new AcerSmbios(
+                GamingMajor: 2,
+                GamingMinor: 0x53,
+                GamingRecords: new[]
+                {
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 2),
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardType, 4)
+                },
+                HotkeyFunctions: Array.Empty<AcerHotkeyRecord>());
+            var legacyWmi = new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[]
+                {
+                    AcerWmiProtocol.SetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingLED
+                },
+                SupportedProfiles: Array.Empty<PowerProfile>(),
+                ActionFunction: AcerActionFunction.CoolBoost);
+            var legacyCaps = new AcerCapabilities("Acer", "Nitro AN515-57", "V1.20", legacySmbios, legacyWmi, null, AcerModelProfile.Unknown);
+
+            using (AcerCapabilitiesProvider.OverrideCachedForTests(legacyCaps))
+            {
+                int readRecordCalls = 0;
+                WmiKeyboard.ResetProbeStateForTest();
+                WmiKeyboard.IsHardwareSupportedOverride = () => true;
+                WmiKeyboard.GamingInputIsArrayOverride = m => m == AcerWmiProtocol.SetGamingKBBacklight;
+                WmiKeyboard.ReadGamingArrayOverride = _ => { readRecordCalls++; return new byte[16]; };
+
+                Assert.True(WmiKeyboard.IsAvailable());
+                Assert.True(WmiKeyboard.IsLegacyWriteOnly);
+                Assert.Null(WmiKeyboard.ReadBrightness());
+                Assert.Equal(0, readRecordCalls);
+            }
+        }
+        finally
+        {
+            ResetWmiKeyboardOverrides();
+        }
+    }
+
+    [Fact]
+    public async Task Engine_BacklightReadOnlySync_AndSetRgbBrightness_PreservesPerZoneColorsWithoutPolling()
+    {
+        // 1) Readable WMI RGB non-polling sync updates RgbBrightness + KeyboardBrightness with 0 writes
+        int liveWmiBrightness = 50;
+        var brightnessWrites = new List<(int Pct, KeyboardEffect Effect, KeyboardColor[] Zones, KeyboardColor EffectColor)>();
+        int stateChangedCount = 0;
+
+        using var rgbEngine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.IntelNitroRgbRed)
+        {
+            SkipHostSideEffectsForTest = true,
+            GetWmiRgbBrightnessOverrideForTest = () => liveWmiBrightness,
+            SetWmiRgbBrightnessOverrideForTest = (pct, effect, zones, effectColor) =>
+            {
+                brightnessWrites.Add((pct, effect, zones.ToArray(), effectColor));
+                return true;
+            }
+        };
+        rgbEngine.StateChanged += () => Interlocked.Increment(ref stateChangedCount);
+
+        Assert.True(rgbEngine.IsRgbKeyboard);
+        Assert.True(rgbEngine.IsWmiRgbKeyboard);
+
+        rgbEngine.RefreshBacklightStateReadOnly("popup-open");
+        Assert.Equal(50, rgbEngine.RgbBrightness);
+        Assert.Equal(50, rgbEngine.KeyboardBrightness);
+        Assert.Empty(brightnessWrites);
+        Assert.Equal(1, Volatile.Read(ref stateChangedCount));
+
+        // Popup-open sync helper also refreshes readable WMI RGB brightness off-thread with 0 writes
+        liveWmiBrightness = 25;
+        rgbEngine.RefreshHardwareUiStateOnPopupOpen();
+        await rgbEngine.PendingPopupUiSyncTaskForTest!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(25, rgbEngine.RgbBrightness);
+        Assert.Equal(25, rgbEngine.KeyboardBrightness);
+        Assert.Empty(brightnessWrites);
+
+        // 2) SetRgbBrightness updates brightness cleanly WITHOUT resetting RgbPerZoneMode or CurrentRgbZoneColors
+        var distinctZones = new[]
+        {
+            Color.FromArgb(0xE5, 0x1A, 0x2E),
+            Color.FromArgb(0xFF, 0x6B, 0x00),
+            Color.FromArgb(0x06, 0xB4, 0x8A),
+            Color.FromArgb(0x00, 0xA8, 0xFF)
+        };
+        for (int i = 0; i < 4; i++)
+            rgbEngine.SetRgbZoneColor(i, distinctZones[i], 100);
+        Assert.True(rgbEngine.RgbPerZoneMode);
+        Assert.Equal(KeyboardEffect.Static, rgbEngine.CurrentRgbEffect);
+
+        brightnessWrites.Clear();
+        rgbEngine.SetRgbBrightness(50);
+        Assert.Equal(50, rgbEngine.RgbBrightness);
+        Assert.Equal(50, rgbEngine.KeyboardBrightness);
+        Assert.True(rgbEngine.RgbPerZoneMode);
+        Assert.Equal(distinctZones, rgbEngine.CurrentRgbZoneColors);
+        Assert.Single(brightnessWrites);
+        Assert.Equal(50, brightnessWrites[0].Pct);
+        Assert.Equal(KeyboardEffect.Static, brightnessWrites[0].Effect);
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Equal(distinctZones[i].R, brightnessWrites[0].Zones[i].R);
+            Assert.Equal(distinctZones[i].G, brightnessWrites[0].Zones[i].G);
+            Assert.Equal(distinctZones[i].B, brightnessWrites[0].Zones[i].B);
+        }
+
+        // 0% -> 75% still preserves all 4 per-zone colors
+        rgbEngine.SetRgbBrightness(0);
+        rgbEngine.SetRgbBrightness(75);
+        Assert.Equal(75, rgbEngine.RgbBrightness);
+        Assert.True(rgbEngine.RgbPerZoneMode);
+        Assert.Equal(distinctZones, rgbEngine.CurrentRgbZoneColors);
+        Assert.Equal(3, brightnessWrites.Count);
+        Assert.Equal(75, brightnessWrites[2].Pct);
+
+        // 3) Single-color popup-open sync updates KeyboardBrightness with 0 writes
+        using var singleEngine = new NHelperEngine(previewMode: true, PreviewHardwareProfile.AmdNitroOrange)
+        {
+            SkipHostSideEffectsForTest = true,
+            GetKeyboardBacklightStateOverrideForTest = () => (25, 30)
+        };
+        singleEngine.RefreshHardwareUiStateOnPopupOpen();
+        await singleEngine.PendingPopupUiSyncTaskForTest!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(25, singleEngine.KeyboardBrightness);
+        Assert.True(singleEngine.KeyboardAutoOff);
+    }
+
+    [Fact]
+    public void WmiKeyboard_ReadBrightness_MissingMofMethodOrFailure_LatchesUnavailableWithZeroSpam()
+    {
+        try
+        {
+            var modernSmbios = new AcerSmbios(
+                GamingMajor: 2,
+                GamingMinor: 0x56,
+                GamingRecords: new[]
+                {
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 2),
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardType, 4)
+                },
+                HotkeyFunctions: Array.Empty<AcerHotkeyRecord>());
+
+            // Case A: GetGamingRgbKb present (!IsLegacyWriteOnly), but GetGamingKBBacklight absent from MOF -> 0 WMI read invocations.
+            var wmiMissingGetBacklight = new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[]
+                {
+                    AcerWmiProtocol.GetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingLED
+                },
+                SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance },
+                ActionFunction: AcerActionFunction.CoolBoost);
+
+            using (AcerCapabilitiesProvider.OverrideCachedForTests(
+                new AcerCapabilities("Acer", "Nitro AN515-58", "V2.10", modernSmbios, wmiMissingGetBacklight, null, AcerModelProfile.Unknown)))
+            {
+                int readCalls = 0;
+                WmiKeyboard.ResetProbeStateForTest();
+                WmiKeyboard.IsHardwareSupportedOverride = () => true;
+                WmiKeyboard.ReadGamingScalarOverride = (_, _) => 0x00FF6B00_00UL;
+                WmiKeyboard.GamingInputIsArrayOverride = _ => true;
+                WmiKeyboard.ReadGamingArrayOverride = _ => { readCalls++; return new byte[16]; };
+
+                Assert.True(WmiKeyboard.IsAvailable());
+                Assert.False(WmiKeyboard.IsLegacyWriteOnly);
+                Assert.Null(WmiKeyboard.ReadBrightness());
+                Assert.Null(WmiKeyboard.ReadBrightness());
+                Assert.Equal(0, readCalls);
+            }
+
+            // Case B: GetGamingKBBacklight present and readable on Probe, then throws on popup open -> latches unavailable, 0 subsequent calls.
+            var wmiWithGetBacklight = new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[]
+                {
+                    AcerWmiProtocol.GetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingRgbKb,
+                    AcerWmiProtocol.GetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingLED
+                },
+                SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance },
+                ActionFunction: AcerActionFunction.CoolBoost);
+
+            using (AcerCapabilitiesProvider.OverrideCachedForTests(
+                new AcerCapabilities("Acer", "Nitro AN515-58", "V2.10", modernSmbios, wmiWithGetBacklight, null, AcerModelProfile.Unknown)))
+            {
+                int readCalls = 0;
+                bool shouldThrow = false;
+                var validRecord = new byte[16];
+                validRecord[2] = 75;
+
+                WmiKeyboard.ResetProbeStateForTest();
+                WmiKeyboard.IsHardwareSupportedOverride = () => true;
+                WmiKeyboard.ReadGamingScalarOverride = (_, _) => 0x00FF6B00_00UL;
+                WmiKeyboard.GamingInputIsArrayOverride = _ => true;
+                WmiKeyboard.ReadGamingArrayOverride = _ =>
+                {
+                    readCalls++;
+                    if (shouldThrow)
+                        throw new InvalidOperationException("Simulated WMI firmware fault");
+                    return validRecord;
+                };
+
+                Assert.True(WmiKeyboard.IsAvailable());
+                Assert.Equal(75, WmiKeyboard.ReadBrightness());
+                int callsBeforeFailure = readCalls;
+
+                shouldThrow = true;
+                Assert.Null(WmiKeyboard.ReadBrightness());
+                Assert.Equal(callsBeforeFailure + 1, readCalls);
+
+                // Subsequent popup-open calls hit the latched flag -> 0 additional WMI invocations.
+                for (int i = 0; i < 5; i++)
+                    Assert.Null(WmiKeyboard.ReadBrightness());
+                Assert.Equal(callsBeforeFailure + 1, readCalls);
+            }
+        }
+        finally
+        {
+            ResetWmiKeyboardOverrides();
+        }
+    }
+
+    [Fact]
+    public void WmiKeyboard_SetBrightness_ColdStartResumeAndFnF9Wake_ReappliesPerZoneColors_WhileSteadyStepsSkipZones()
+    {
+        try
+        {
+            var modernSmbios = new AcerSmbios(
+                GamingMajor: 2,
+                GamingMinor: 0x56,
+                GamingRecords: new[]
+                {
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 2),
+                    new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardType, 4)
+                },
+                HotkeyFunctions: Array.Empty<AcerHotkeyRecord>());
+            var modernWmi = new AcerWmiSurface(
+                GamingClassPresent: true,
+                ActionClassPresent: true,
+                GamingMethods: new[]
+                {
+                    AcerWmiProtocol.GetGamingRgbKb,
+                    AcerWmiProtocol.SetGamingRgbKb,
+                    AcerWmiProtocol.GetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingKBBacklight,
+                    AcerWmiProtocol.SetGamingLED
+                },
+                SupportedProfiles: new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance },
+                ActionFunction: AcerActionFunction.CoolBoost);
+
+            using var scope = AcerCapabilitiesProvider.OverrideCachedForTests(
+                new AcerCapabilities("Acer", "Nitro AN515-58", "V2.10", modernSmbios, modernWmi, null, AcerModelProfile.Unknown));
+
+            var calls = new List<string>();
+            var writtenZonePayloads = new List<ulong>();
+            WmiKeyboard.ResetProbeStateForTest();
+            WmiKeyboard.IsHardwareSupportedOverride = () => true;
+            WmiKeyboard.ReadGamingScalarOverride = (_, _) => 0x00FF6B00_00UL;
+            WmiKeyboard.GamingInputIsArrayOverride = _ => true;
+            WmiKeyboard.ReadGamingArrayOverride = _ => new byte[16];
+            WmiKeyboard.WriteGamingArrayOverride = (m, p) =>
+            {
+                calls.Add(m == AcerWmiProtocol.SetGamingKBBacklight ? $"bk:{p[2]}" : $"led:{p.Length}");
+                return true;
+            };
+            WmiKeyboard.WriteGamingScalarOverride = (m, p) =>
+            {
+                calls.Add($"rgb:{(p & 0x0Fu):X}");
+                if (m == AcerWmiProtocol.SetGamingRgbKb)
+                    writtenZonePayloads.Add(p);
+                return true;
+            };
+            WmiKeyboard.SleepOverride = _ => { };
+
+            Assert.True(WmiKeyboard.IsAvailable());
+
+            var distinctZones = new[]
+            {
+                new KeyboardColor(0xE5, 0x1A, 0x2E),
+                new KeyboardColor(0xFF, 0x6B, 0x00),
+                new KeyboardColor(0x06, 0xB4, 0x8A),
+                new KeyboardColor(0x00, 0xA8, 0xFF)
+            };
+
+            // 1) Cold-start (_lastBrightness == -1) wake to 50% -> full LED + KBBacklight(50) + all 4 distinct zone colors!
+            calls.Clear();
+            writtenZonePayloads.Clear();
+            Assert.True(WmiKeyboard.SetBrightness(50, KeyboardEffect.Static, distinctZones, distinctZones[0]));
+            Assert.Equal(new[] { "led:12", "bk:50", "rgb:1", "rgb:2", "rgb:4", "rgb:8" }, calls);
+            Assert.Equal(
+                new[]
+                {
+                    AcerWmiProtocol.KeyboardZoneColor(1, 0xE5, 0x1A, 0x2E),
+                    AcerWmiProtocol.KeyboardZoneColor(2, 0xFF, 0x6B, 0x00),
+                    AcerWmiProtocol.KeyboardZoneColor(3, 0x06, 0xB4, 0x8A),
+                    AcerWmiProtocol.KeyboardZoneColor(4, 0x00, 0xA8, 0xFF)
+                },
+                writtenZonePayloads);
+
+            // 2) Steady step 50% -> 75% (not waking from 0%) -> writes ONLY SetGamingKBBacklight(75)!
+            calls.Clear();
+            Assert.True(WmiKeyboard.SetBrightness(75, KeyboardEffect.Static, distinctZones, distinctZones[0]));
+            Assert.Equal(new[] { "bk:75" }, calls);
+
+            // 3) Post-resume (InvalidateCache resets _lastBrightness to -1) -> full LED + KBBacklight(50) + 4 zones!
+            WmiKeyboard.InvalidateCache();
+            calls.Clear();
+            Assert.True(WmiKeyboard.SetBrightness(50, KeyboardEffect.Static, distinctZones, distinctZones[0]));
+            Assert.Equal(new[] { "led:12", "bk:50", "rgb:1", "rgb:2", "rgb:4", "rgb:8" }, calls);
+
+            // 4) Post-Fn+F9 (previousWasZero: true even though cached _lastBrightness was 50) -> full LED + KBBacklight(50) + 4 zones!
+            calls.Clear();
+            Assert.True(WmiKeyboard.SetBrightness(50, KeyboardEffect.Static, distinctZones, distinctZones[0], previousWasZero: true));
+            Assert.Equal(new[] { "led:12", "bk:50", "rgb:1", "rgb:2", "rgb:4", "rgb:8" }, calls);
+        }
+        finally
+        {
+            ResetWmiKeyboardOverrides();
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 

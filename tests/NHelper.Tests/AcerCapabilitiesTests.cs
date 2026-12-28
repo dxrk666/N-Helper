@@ -8,6 +8,7 @@ using Xunit;
 
 namespace NHelper.Tests;
 
+[Collection("AppEventsStatic")]
 public class AcerCapabilitiesTests
 {
     private static readonly string[] FullMiscGamingMethods =
@@ -94,6 +95,181 @@ public class AcerCapabilitiesTests
         Assert.Equal(new[] { PowerProfile.Performance }, appliedPlans);
         Assert.Empty(transport.RawGamingInvocations);
         Assert.Equal(PowerProfile.Performance, service.GetWindowsPowerPlanMode());
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2 Item 3: Legacy Nitro AN515-45 (BIOS V1.08, gaming interface 2.80 /
+    // 0x02 0x50, OperatingModesListed == false, CoolBoost, 0x0A unsupported/0)
+    // -> PowerModeChannel.WindowsPowerPlan with [Q, B, P] on AC & DC + CoolBoost
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(1UL, 1UL)]          // 0x0A status error + 0x0B status error
+    [InlineData(0UL, 0UL)]          // 0x0A bitmap 0 + 0x0B dummy 0UL
+    [InlineData(1UL, 0UL)]          // 0x0A status error + 0x0B dummy 0UL
+    [InlineData(null, null)]        // 0x0A/0x0B unreadable
+    public async Task LegacyBios_AN515_45_BiosV108_SelectsWindowsPowerPlan_WithQuietBalancedPerformanceAndCoolBoost(
+        ulong? misc0ARaw,
+        ulong? misc0BRaw)
+    {
+        var transport = new FakeCapabilitiesTransport
+        {
+            ActionClassPresent = true
+        };
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = FullMiscGamingMethods;
+        if (misc0ARaw.HasValue)
+            transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SupportedProfilesSetting)] = misc0ARaw.Value;
+        if (misc0BRaw.HasValue)
+            transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, (uint)AcerWmiProtocol.PowerModeOpcode)] = misc0BRaw.Value;
+        transport.ActionReadValues[0x0007u] = 1UL << 16; // APGeAction function 7 = CoolBoost
+
+        // Real Nitro AN515-45 (BIOS V1.08): gaming interface 2.80 (2, 0x50), OperatingModesListed == false
+        var smbios = new AcerSmbios(
+            GamingMajor: 2,
+            GamingMinor: 0x50,
+            GamingRecords: new[]
+            {
+                new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardColor, 2),
+                new AcerSmbiosRecord((byte)AcerGamingRecord.KeyboardType, 4)
+            },
+            HotkeyFunctions: Array.Empty<AcerHotkeyRecord>(),
+            LegacyRgbKeyboard: true);
+
+        Assert.Equal(2.80, smbios.GamingVersion);
+        Assert.False(smbios.OperatingModesListed);
+        Assert.True(smbios.IsLegacyGamingVersion);
+
+        var surface = AcerCapabilitiesProvider.ProbeWmi(transport, smbios);
+        var caps = new AcerCapabilities(
+            Manufacturer: "Acer",
+            Model: "Nitro AN515-45",
+            BiosVersion: "V1.08",
+            Smbios: smbios,
+            Wmi: surface,
+            EcHid: null,
+            Profile: AcerModelProfile.Unknown);
+
+        Assert.False(surface.ProbeInconclusive);
+        Assert.Empty(surface.SupportedProfiles);
+        Assert.Equal(AcerActionFunction.CoolBoost, surface.ActionFunction);
+        Assert.Equal(PowerModeChannel.WindowsPowerPlan, caps.PowerModeChannel);
+        Assert.True(caps.CanSetPowerMode);
+        Assert.False(caps.IsPowerLimitedOnAc);
+        Assert.False(caps.SupportsTurbo);
+        Assert.False(caps.SupportsEco);
+
+        var expectedModes = new[] { PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance };
+        Assert.Equal(expectedModes, caps.AllowedModes(isOnline: true));
+        Assert.Equal(expectedModes, caps.AllowedModes(isOnline: false));
+
+        var appliedPlans = new List<PowerProfile>();
+        PowerProfile currentPlan = PowerProfile.Balanced;
+        var service = new AcerPowerModeService(
+            transport,
+            getCapabilities: () => caps,
+            settleSleep: _ => { },
+            setPowerModeViaWindowsPlan: p =>
+            {
+                appliedPlans.Add(p);
+                currentPlan = p;
+                return true;
+            },
+            getPowerModeViaWindowsPlan: () => currentPlan);
+
+        Assert.True(service.CoolBoostSupported);
+        Assert.Equal(expectedModes, service.AllowedProfileChoices(isOnline: true));
+        Assert.Equal(expectedModes, service.AllowedProfileChoices(isOnline: false));
+        Assert.Equal(PowerProfile.Performance, service.ClampModeForSource(PowerProfile.Performance, isOnline: true));
+        Assert.Equal(PowerProfile.Performance, service.ClampModeForSource(PowerProfile.Performance, isOnline: false));
+
+        // Switch through all 3 modes cleanly via Windows Power Plan with ZERO WMI 0x0B writes.
+        Assert.True(await service.SetPowerModeAsync(PowerProfile.Quiet));
+        Assert.Equal(PowerProfile.Quiet, service.GetWindowsPowerPlanMode());
+        Assert.True(await service.SetPowerModeAsync(PowerProfile.Balanced));
+        Assert.Equal(PowerProfile.Balanced, service.GetWindowsPowerPlanMode());
+        Assert.True(await service.SetPowerModeAsync(PowerProfile.Performance));
+        Assert.Equal(PowerProfile.Performance, service.GetWindowsPowerPlanMode());
+
+        Assert.Equal(expectedModes, appliedPlans);
+        Assert.Empty(transport.RawGamingInvocations);
+    }
+
+    [Fact]
+    public async Task LegacyBios_AN515_45_WindowsPowerPlan_SwitchesCleanlyWhenManageCpuPowerIsZero()
+    {
+        using var settingsScope = SettingsManager.UseInMemoryStoreForTest();
+        SettingsManager.Save("ManageCpuPower", 0);
+
+        var powerBackend = new FakeClassicWindowsPowerBackend();
+        using var cpuScope = CpuPowerManager.UseBackendForTests(
+            powerBackend,
+            new CpuPowerManager.InMemoryPowerBackupStore());
+
+        var transport = new FakeCapabilitiesTransport { ActionClassPresent = true };
+        transport.ClassMethods[AcerWmiProtocol.GamingClass] = FullMiscGamingMethods;
+        transport.GamingMethodReads[(AcerWmiProtocol.GetGamingMiscSetting, AcerWmiProtocol.SupportedProfilesSetting)] = 1UL;
+        transport.ActionReadValues[0x0007u] = 1UL << 16; // CoolBoost
+
+        var smbios = new AcerSmbios(2, 0x50, Array.Empty<AcerSmbiosRecord>(), Array.Empty<AcerHotkeyRecord>());
+        var surface = AcerCapabilitiesProvider.ProbeWmi(transport, smbios);
+        var caps = new AcerCapabilities("Acer", "Nitro AN515-45", "V1.08", smbios, surface, null, AcerModelProfile.Unknown);
+
+        // Use real CpuPowerManager.SetWindowsPowerPlan / GetActiveWindowsPowerPlanProfile wired through AcerPowerModeService.
+        var service = new AcerPowerModeService(transport, getCapabilities: () => caps, settleSleep: _ => { });
+
+        Assert.Equal(PowerModeChannel.WindowsPowerPlan, caps.PowerModeChannel);
+        Assert.True(await service.SetPowerModeAsync(PowerProfile.Quiet));
+        Assert.Equal(CpuPowerManager.PowerSaverSchemeGuid, powerBackend.ActiveScheme);
+        Assert.Equal(PowerProfile.Quiet, service.GetWindowsPowerPlanMode());
+
+        // ApplyProfileLimitsAsync with ManageCpuPower == 0 must no-op without interfering with active scheme!
+        await CpuPowerManager.ApplyProfileLimitsAsync(PowerProfile.Quiet, isOnline: true);
+        Assert.Equal(CpuPowerManager.PowerSaverSchemeGuid, powerBackend.ActiveScheme);
+
+        Assert.True(await service.SetPowerModeAsync(PowerProfile.Performance));
+        Assert.Equal(CpuPowerManager.HighPerformanceSchemeGuid, powerBackend.ActiveScheme);
+        Assert.Equal(PowerProfile.Performance, service.GetWindowsPowerPlanMode());
+        await CpuPowerManager.ApplyProfileLimitsAsync(PowerProfile.Performance, isOnline: true);
+        Assert.Equal(CpuPowerManager.HighPerformanceSchemeGuid, powerBackend.ActiveScheme);
+
+        Assert.True(await service.SetPowerModeAsync(PowerProfile.Balanced));
+        Assert.Equal(CpuPowerManager.BalancedSchemeGuid, powerBackend.ActiveScheme);
+        Assert.Equal(PowerProfile.Balanced, service.GetWindowsPowerPlanMode());
+        await CpuPowerManager.ApplyProfileLimitsAsync(PowerProfile.Balanced, isOnline: false);
+        Assert.Equal(CpuPowerManager.BalancedSchemeGuid, powerBackend.ActiveScheme);
+
+        Assert.Empty(transport.RawGamingInvocations);
+    }
+
+    private sealed class FakeClassicWindowsPowerBackend : CpuPowerManager.IPowerSchemeBackend
+    {
+        public Guid ActiveScheme { get; private set; } = CpuPowerManager.BalancedSchemeGuid;
+
+        public IReadOnlyList<Guid> EnumerateSchemes() =>
+            new[]
+            {
+                CpuPowerManager.PowerSaverSchemeGuid,
+                CpuPowerManager.BalancedSchemeGuid,
+                CpuPowerManager.HighPerformanceSchemeGuid
+            };
+
+        public uint GetActiveScheme(out Guid schemeGuid)
+        {
+            schemeGuid = ActiveScheme;
+            return 0;
+        }
+
+        public uint SetActiveScheme(Guid schemeGuid)
+        {
+            ActiveScheme = schemeGuid;
+            return 0;
+        }
+
+        public uint ReadAcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, out uint valueIndex) { valueIndex = 50; return 0; }
+        public uint ReadDcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, out uint valueIndex) { valueIndex = 50; return 0; }
+        public uint WriteAcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, uint valueIndex) => 0;
+        public uint WriteDcValueIndex(Guid schemeGuid, Guid subGroupGuid, Guid powerSettingGuid, uint valueIndex) => 0;
+        public (int ExitCode, string StdOut, string StdErr) RunPowerCfg(string arguments) => (1, string.Empty, string.Empty);
     }
 
     // -------------------------------------------------------------------------

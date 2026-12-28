@@ -49,6 +49,8 @@ internal static class WmiKeyboard
     private static int _zones = AcerWmiProtocol.KeyboardZones;
     private static bool _isLegacyWriteOnly;
     private static bool _isLegacy31Protocol;
+    private static bool _hasGetBacklightMethod;
+    private static bool _backlightReadUnavailable;
 
     /// <summary>
     /// The record and zone mask last written, so a high-FPS sync loop that rewrites the same
@@ -103,6 +105,8 @@ internal static class WmiKeyboard
         _zones = AcerWmiProtocol.KeyboardZones;
         _isLegacyWriteOnly = false;
         _isLegacy31Protocol = false;
+        _hasGetBacklightMethod = false;
+        _backlightReadUnavailable = false;
         InvalidateCache();
     }
 
@@ -256,11 +260,30 @@ internal static class WmiKeyboard
                 zoneSummary = "write-only legacy 3.1";
             }
 
+            _hasGetBacklightMethod = HasGamingMethod(caps, AcerWmiProtocol.GetGamingKBBacklight);
+            _backlightReadUnavailable = false;
+
             byte[]? record = null;
-            if (!_isLegacyWriteOnly &&
-                (ReadGamingArrayOverride != null || HasGamingMethod(caps, AcerWmiProtocol.GetGamingKBBacklight)))
+            if (!_isLegacyWriteOnly)
             {
-                record = ReadRecord();
+                if (!_hasGetBacklightMethod)
+                {
+                    _backlightReadUnavailable = true;
+                }
+                else
+                {
+                    try
+                    {
+                        record = ReadRecord(quiet: true);
+                    }
+                    catch
+                    {
+                        record = null;
+                    }
+
+                    if (record is not { Length: >= 3 })
+                        _backlightReadUnavailable = true;
+                }
             }
 
             Logger.Info($"Keyboard: WMI {_zones}-zone lighting ({zoneSummary}, " +
@@ -367,8 +390,9 @@ internal static class WmiKeyboard
 
     /// <summary>
     /// Sets 4-zone RGB brightness through <c>SetGamingKBBacklight</c>. In Static mode sends
-    /// <c>SetGamingKBBacklight(pct &lt;&lt; 16)</c> directly, and when waking from <c>0%</c> to
-    /// <c>&gt;0%</c> re-applies <c>SetGamingLED</c> + <c>SetGamingRgbKb</c> in protocol order.
+    /// <c>SetGamingKBBacklight(pct &lt;&lt; 16)</c> directly, and when waking from <c>0%</c> (or cold-start /
+    /// post-resume / post-Fn+F9) to <c>&gt;0%</c> re-applies <c>SetGamingLED</c> + <c>SetGamingRgbKb</c>
+    /// in protocol order with the preserved per-zone colors.
     /// In Dynamic mode re-sends the active dynamic effect packet with the new brightness.
     /// </summary>
     public static bool SetBrightness(
@@ -377,7 +401,8 @@ internal static class WmiKeyboard
         IReadOnlyList<KeyboardColor> zoneColors,
         KeyboardColor effectColor,
         int speed = 5,
-        bool leftwards = false)
+        bool leftwards = false,
+        bool previousWasZero = false)
     {
         if (!IsAvailable()) return false;
 
@@ -385,7 +410,7 @@ internal static class WmiKeyboard
         bool wakingFromZero;
         lock (RecordGate)
         {
-            wakingFromZero = _lastBrightness == 0 && clamped > 0;
+            wakingFromZero = (_lastBrightness <= 0 || previousWasZero) && clamped > 0;
         }
 
         if (activeEffect == KeyboardEffect.Static || !_effectWritable)
@@ -459,8 +484,61 @@ internal static class WmiKeyboard
     }
 
     /// <summary>The current effect, speed and brightness, and the effect's colour, when the firmware answers.</summary>
-    public static byte[]? ReadRecord() =>
-        (ReadGamingArrayOverride ?? AcerWmiManager.ReadGamingArray)(AcerWmiProtocol.GetGamingKBBacklight);
+    public static byte[]? ReadRecord() => ReadRecord(quiet: false);
+
+    private static byte[]? ReadRecord(bool quiet)
+    {
+        if (ReadGamingArrayOverride != null)
+            return ReadGamingArrayOverride(AcerWmiProtocol.GetGamingKBBacklight);
+
+        return AcerWmiManager.ReadGamingArray(
+            AcerWmiProtocol.GetGamingKBBacklight,
+            logFailure: !quiet,
+            invalidateOnError: !quiet);
+    }
+
+    /// <summary>
+    /// Reads the live 4-zone WMI RGB brightness byte (<c>record[2]</c>, 0..100) from
+    /// <c>GetGamingKBBacklight</c>. Returns <see langword="null"/> when unavailable, legacy write-only,
+    /// missing from MOF, or unreadable, latching unavailability without spamming logs or invalidating WMI.
+    /// </summary>
+    internal static int? ReadBrightness()
+    {
+        if (!IsAvailable() || IsLegacyWriteOnly || _backlightReadUnavailable)
+            return null;
+
+        if (!_hasGetBacklightMethod)
+        {
+            _backlightReadUnavailable = true;
+            return null;
+        }
+
+        byte[]? record;
+        try
+        {
+            record = ReadRecord(quiet: true);
+        }
+        catch (Exception ex)
+        {
+            _backlightReadUnavailable = true;
+            Logger.Info($"Keyboard: WMI GetGamingKBBacklight read failed ({ex.Message}); disabling brightness readback for this session.");
+            return null;
+        }
+
+        if (record is not { Length: >= 3 })
+        {
+            _backlightReadUnavailable = true;
+            Logger.Info("Keyboard: WMI GetGamingKBBacklight returned no valid brightness record; disabling brightness readback for this session.");
+            return null;
+        }
+
+        int pct = Math.Clamp((int)record[2], 0, 100);
+        lock (RecordGate)
+        {
+            _lastBrightness = pct;
+        }
+        return pct;
+    }
 
     private static bool WriteLedSwitches(byte zoneMask, int settleMs)
     {

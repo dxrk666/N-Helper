@@ -29,6 +29,8 @@ internal interface IAcerWmiTransport
     bool WriteGamingScalar(string methodName, ulong input);
     bool WriteGamingArray(string methodName, byte[] input);
     byte[]? ReadGamingArray(string methodName);
+    byte[]? ReadGamingArray(string methodName, bool logFailure, bool invalidateOnError) =>
+        ReadGamingArray(methodName);
     bool GamingInputIsArray(string methodName);
     string GamingInputShape(string methodName);
     bool TryReadActionFunction(uint input, out ulong value);

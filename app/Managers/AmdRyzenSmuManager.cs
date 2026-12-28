@@ -10,6 +10,12 @@ namespace NHelper.Managers;
 
 public readonly record struct AmdSmuLimits(int StapmWatts, int SlowPptWatts, int FastPptWatts, int TempLimitC);
 
+public readonly record struct AmdSmuBaselineSnapshot(
+    int StapmWatts,
+    int SlowWatts,
+    int FastWatts,
+    int? TempLimitC);
+
 public readonly record struct AmdSmuPreset(string Key, AmdSmuLimits Limits);
 
 public readonly record struct AmdSmuApplyResult(
@@ -46,6 +52,11 @@ public static class AmdRyzenSmuManager
     public const int MaxFastWatts = 65;
     public const int MinTempC = 70;
     public const int MaxTempC = 95;
+    internal const int StockMinWatts = 5;
+    internal const int StockMaxSustainedWatts = 150;
+    internal const int StockMaxFastWatts = 200;
+    internal const int StockMinTempC = 50;
+    internal const int StockMaxTempC = 105;
 
     // Safe All-Core Curve Optimizer envelope for Ryzen 7 8845HS (undervolt only, never positive).
     public const int MinCoOffset = -30;
@@ -104,7 +115,9 @@ public static class AmdRyzenSmuManager
         Func<uint, uint, ulong[]?> SendRsmuCommand,
         Action<int> SleepMs,
         bool BypassEnvironmentChecks = false,
-        Func<int, CancellationToken, bool>? WaitBusyRetryMs = null);
+        Func<int, CancellationToken, bool>? WaitBusyRetryMs = null,
+        Func<float[]?>? ReadPmTable = null,
+        Func<uint?>? GetPmTableVersion = null);
 
     internal static readonly SmuIoOps DefaultIoOps = new(
         GetCodeName: PawnIo.GetRyzenCodeName,
@@ -113,7 +126,9 @@ public static class AmdRyzenSmuManager
         WriteRegister: PawnIo.WriteRyzenSmuRegister,
         SendRsmuCommand: static (cmd, arg0) => PawnIo.SendRyzenRsmuCommand(cmd, arg0),
         SleepMs: Thread.Sleep,
-        BypassEnvironmentChecks: false);
+        BypassEnvironmentChecks: false,
+        ReadPmTable: static () => PawnIo.ReadRyzenPmTable(32, ignorePollingSuppression: true),
+        GetPmTableVersion: static () => PawnIo.RyzenPmTableVersion);
 
     internal static SmuFamilyProfile ResolveSmuProfile(int? codeName) => codeName switch
     {
@@ -152,8 +167,117 @@ public static class AmdRyzenSmuManager
     };
 
     private static readonly object Gate = new();
+    private static readonly object BaselineGate = new();
     private static (uint RspAddr, bool Ok)? _mp1Verification;
     private static readonly HashSet<int> _confirmedMp1StapmCodeNames = new();
+    private static AmdSmuBaselineSnapshot? _stockBaseline;
+    private static bool _hasAppliedCustomLimits;
+
+    public static AmdSmuBaselineSnapshot? StockBaseline
+    {
+        get { lock (BaselineGate) return _stockBaseline; }
+    }
+
+    public static bool HasAppliedCustomLimits
+    {
+        get { lock (BaselineGate) return _hasAppliedCustomLimits; }
+    }
+
+    internal static void ResetBaselineStateForTest()
+    {
+        lock (BaselineGate)
+        {
+            _stockBaseline = null;
+            _hasAppliedCustomLimits = false;
+        }
+    }
+
+    internal static void SetHasAppliedCustomLimitsForTest(bool applied)
+    {
+        lock (BaselineGate)
+        {
+            _hasAppliedCustomLimits = applied;
+        }
+    }
+
+    /// <summary>
+    /// Applies wide sanity bounds for OEM stock PM table baselines (STAPM/Slow 5..150W,
+    /// Fast 5..200W, Temp 50..105C) without clamping true stock limits (e.g. ANV16-41 65/45/65W @ 95C)
+    /// into the custom-override envelope or forcing Slow &gt;= STAPM.
+    /// </summary>
+    internal static AmdSmuLimits NormalizeStockBaseline(AmdSmuLimits limits) =>
+        new(
+            StapmWatts: Math.Clamp(limits.StapmWatts, StockMinWatts, StockMaxSustainedWatts),
+            SlowPptWatts: Math.Clamp(limits.SlowPptWatts, StockMinWatts, StockMaxSustainedWatts),
+            FastPptWatts: Math.Clamp(limits.FastPptWatts, StockMinWatts, StockMaxFastWatts),
+            TempLimitC: Math.Clamp(limits.TempLimitC, StockMinTempC, StockMaxTempC));
+
+    internal static bool TryCaptureStockBaseline(
+        double? stapmW,
+        double? slowW,
+        double? fastW,
+        double? tempLimitC = null)
+    {
+        if (stapmW is not { } s || slowW is not { } sl || fastW is not { } f)
+            return false;
+
+        if (!double.IsFinite(s) || !double.IsFinite(sl) || !double.IsFinite(f) ||
+            s < StockMinWatts || sl < StockMinWatts || f < StockMinWatts)
+        {
+            return false;
+        }
+
+        int? normalizedTemp = tempLimitC is { } t && double.IsFinite(t) && t is >= StockMinTempC and <= StockMaxTempC
+            ? Math.Clamp((int)Math.Round(t), StockMinTempC, StockMaxTempC)
+            : null;
+
+        var normalized = NormalizeStockBaseline(new AmdSmuLimits(
+            (int)Math.Round(s),
+            (int)Math.Round(sl),
+            (int)Math.Round(f),
+            normalizedTemp ?? MaxTempC));
+
+        AmdSmuBaselineSnapshot captured;
+        lock (BaselineGate)
+        {
+            if (_stockBaseline.HasValue || _hasAppliedCustomLimits)
+                return false;
+
+            captured = new AmdSmuBaselineSnapshot(
+                normalized.StapmWatts,
+                normalized.SlowPptWatts,
+                normalized.FastPptWatts,
+                normalizedTemp);
+            _stockBaseline = captured;
+        }
+
+        Logger.Info(
+            $"AMD SMU: captured stock PM table baseline " +
+            $"(STAPM={captured.StapmWatts}W, Slow={captured.SlowWatts}W, Fast={captured.FastWatts}W" +
+            $"{(captured.TempLimitC is { } tc ? $", Temp={tc}C" : "")}).");
+        return true;
+    }
+
+    internal static AmdSmuLimits GetRestoreBaselineLimits(PowerProfile profile, bool onBattery)
+    {
+        AmdSmuBaselineSnapshot? snapshot;
+        lock (BaselineGate)
+        {
+            snapshot = _stockBaseline;
+        }
+
+        if (snapshot is { } snap)
+        {
+            var defaultTemp = GetDefaultLimits(profile, onBattery).TempLimitC;
+            return NormalizeStockBaseline(new AmdSmuLimits(
+                snap.StapmWatts,
+                snap.SlowWatts,
+                snap.FastWatts,
+                snap.TempLimitC ?? defaultTemp));
+        }
+
+        return GetDefaultLimits(profile, onBattery);
+    }
 
     public static bool IsManaged
     {
@@ -326,6 +450,27 @@ public static class AmdRyzenSmuManager
         return Task.Run(() => Apply(profile, onBattery, limits, trigger, ct), CancellationToken.None);
     }
 
+    public static AmdSmuApplyResult RestoreBaseline(
+        PowerProfile profile,
+        bool onBattery,
+        AmdSmuLimits baselineLimits,
+        string trigger,
+        CancellationToken ct = default) =>
+        ApplyCore(profile, onBattery, baselineLimits, trigger, DefaultIoOps, ct, marksCustomOverride: false);
+
+    public static Task<AmdSmuApplyResult> RestoreBaselineAsync(
+        PowerProfile profile,
+        bool onBattery,
+        AmdSmuLimits baselineLimits,
+        string trigger,
+        CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return Task.FromResult(new AmdSmuApplyResult(false, "Canceled", NormalizeStockBaseline(baselineLimits)));
+
+        return Task.Run(() => RestoreBaseline(profile, onBattery, baselineLimits, trigger, ct), CancellationToken.None);
+    }
+
     public static Task<AmdSmuApplyResult> ReapplyIfManagedAsync(
         PowerProfile profile,
         bool onBattery,
@@ -333,7 +478,7 @@ public static class AmdRyzenSmuManager
         CancellationToken ct = default)
     {
         if (ct.IsCancellationRequested)
-            return Task.FromResult(new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery)));
+            return Task.FromResult(new AmdSmuApplyResult(false, "Canceled", GetRestoreBaselineLimits(profile, onBattery)));
 
         return Task.Run(
             () => ReapplyIfManagedCore(
@@ -347,7 +492,11 @@ public static class AmdRyzenSmuManager
                 hasSavedFor: HasSavedFor,
                 loadFor: LoadFor,
                 applyLimits: Apply,
-                ct: ct),
+                ct: ct,
+                hasAppliedCustomLimits: static () => HasAppliedCustomLimits,
+                getRestoreBaseline: GetRestoreBaselineLimits,
+                isAntiCheatPaused: static () => PawnIo.IsAntiCheatPaused,
+                applyBaseline: RestoreBaseline),
             CancellationToken.None);
     }
 
@@ -362,29 +511,69 @@ public static class AmdRyzenSmuManager
         Func<PowerProfile, bool, bool> hasSavedFor,
         Func<PowerProfile, bool, AmdSmuLimits> loadFor,
         Func<PowerProfile, bool, AmdSmuLimits, string, CancellationToken, AmdSmuApplyResult> applyLimits,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<bool>? hasAppliedCustomLimits = null,
+        Func<PowerProfile, bool, AmdSmuLimits>? getRestoreBaseline = null,
+        Func<bool>? isAntiCheatPaused = null,
+        Func<PowerProfile, bool, AmdSmuLimits, string, CancellationToken, AmdSmuApplyResult>? applyBaseline = null)
     {
+        var getBaseline = getRestoreBaseline ?? GetRestoreBaselineLimits;
         if (ct.IsCancellationRequested)
-            return new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery));
+            return new AmdSmuApplyResult(false, "Canceled", getBaseline(profile, onBattery));
+
+        if ((isAntiCheatPaused ?? (static () => PawnIo.IsAntiCheatPaused))())
+        {
+            Logger.Info($"AMD SMU [{trigger}] ({profile}/{(onBattery ? "DC" : "AC")}): PawnIO paused in Anti-Cheat Mode; skipping SMU reapply/restore.");
+            return new AmdSmuApplyResult(false, Loc.Get("NH_SmuPawnIoPaused"), getBaseline(profile, onBattery));
+        }
 
         var savedCo = loadCoOffset();
         if (savedCo < 0 && canRunHardware())
             _ = applyCo(savedCo, trigger, ct);
 
         if (ct.IsCancellationRequested)
-            return new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery));
+            return new AmdSmuApplyResult(false, "Canceled", getBaseline(profile, onBattery));
 
-        if (!isManaged())
-            return new AmdSmuApplyResult(false, Loc.Get("NH_SmuMgmtOff"), GetDefaultLimits(profile, onBattery));
-
-        if (!hasSavedFor(profile, onBattery))
+        bool managed = isManaged();
+        bool hasSaved = managed && hasSavedFor(profile, onBattery);
+        if (!hasSaved)
         {
+            bool hasCustomApplied = (hasAppliedCustomLimits ?? (static () => HasAppliedCustomLimits))();
+            if (hasCustomApplied)
+            {
+                var baseline = getBaseline(profile, onBattery);
+                Logger.Info(
+                    $"AMD SMU [{trigger}] ({profile}/{(onBattery ? "DC" : "AC")}): " +
+                    $"no custom limits saved (managed={managed}); restoring stock baseline " +
+                    $"({baseline.StapmWatts}W / {baseline.SlowPptWatts}W / {baseline.FastPptWatts}W @ {baseline.TempLimitC}C).");
+
+                if (ct.IsCancellationRequested)
+                    return new AmdSmuApplyResult(false, "Canceled", baseline);
+
+                var restoreResult = applyBaseline != null
+                    ? applyBaseline(profile, onBattery, baseline, trigger, ct)
+                    : applyLimits(profile, onBattery, baseline, trigger, ct);
+
+                if (restoreResult.Ok && !restoreResult.PartialSuccess && applyBaseline == null && hasAppliedCustomLimits == null)
+                {
+                    lock (BaselineGate)
+                    {
+                        _hasAppliedCustomLimits = false;
+                    }
+                }
+
+                return restoreResult;
+            }
+
+            if (!managed)
+                return new AmdSmuApplyResult(false, Loc.Get("NH_SmuMgmtOff"), getBaseline(profile, onBattery));
+
             Logger.Info($"AMD SMU [{trigger}] ({profile}/{(onBattery ? "DC" : "AC")}): no custom limits saved; skipping reapply.");
-            return new AmdSmuApplyResult(true, Loc.Get("NH_SmuNoCustomSaved"), GetDefaultLimits(profile, onBattery));
+            return new AmdSmuApplyResult(true, Loc.Get("NH_SmuNoCustomSaved"), getBaseline(profile, onBattery));
         }
 
         if (ct.IsCancellationRequested)
-            return new AmdSmuApplyResult(false, "Canceled", GetDefaultLimits(profile, onBattery));
+            return new AmdSmuApplyResult(false, "Canceled", getBaseline(profile, onBattery));
 
         return applyLimits(profile, onBattery, loadFor(profile, onBattery), trigger, ct);
     }
@@ -503,7 +692,7 @@ public static class AmdRyzenSmuManager
         AmdSmuLimits rawLimits,
         string trigger,
         CancellationToken ct = default) =>
-        ApplyCore(profile, onBattery, rawLimits, trigger, DefaultIoOps, ct);
+        ApplyCore(profile, onBattery, rawLimits, trigger, DefaultIoOps, ct, marksCustomOverride: true);
 
     internal static AmdSmuApplyResult ApplyCore(
         PowerProfile profile,
@@ -511,9 +700,12 @@ public static class AmdRyzenSmuManager
         AmdSmuLimits rawLimits,
         string trigger,
         SmuIoOps io,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool marksCustomOverride = true)
     {
-        var limits = NormalizeAndClamp(rawLimits);
+        var limits = marksCustomOverride
+            ? NormalizeAndClamp(rawLimits)
+            : NormalizeStockBaseline(rawLimits);
 
         if (ct.IsCancellationRequested)
             return new AmdSmuApplyResult(false, "Canceled", limits, PartialSuccess: false, AppliedCount: 0, TotalCount: 4);
@@ -531,6 +723,30 @@ public static class AmdRyzenSmuManager
 
             if (ct.IsCancellationRequested)
                 return new AmdSmuApplyResult(false, "Canceled", limits, PartialSuccess: false, AppliedCount: 0, TotalCount: 4);
+        }
+
+        // Capture stock PM table baseline BEFORE entering SMU polling suppression scope.
+        // Uses ignorePollingSuppression=true so deferred startup/app-profile SMU applies running
+        // inside ScheduleDeferredAmdSmu's suppression scope still snapshot stock limits first
+        // (after the 800 ms EC settle delay has elapsed and before any MP1 write starts), while
+        // IsAntiCheatPaused remains strictly enforced.
+        if (marksCustomOverride && !HasAppliedCustomLimits && StockBaseline is null)
+        {
+            bool canReadPmTable = io.BypassEnvironmentChecks
+                ? io.ReadPmTable != null
+                : !PawnIo.IsAntiCheatPaused && PawnIo.IsInstalled;
+            if (canReadPmTable)
+            {
+                var readPm = io.ReadPmTable ?? (static () => PawnIo.ReadRyzenPmTable(32, ignorePollingSuppression: true));
+                var pmFloats = readPm();
+                if (pmFloats is { Length: >= 6 })
+                {
+                    var (stapmW, slowW, fastW) = AmdCpuTelemetry.ParsePmTableLimits(pmFloats);
+                    var tableVersion = (io.GetPmTableVersion ?? (static () => PawnIo.RyzenPmTableVersion))();
+                    var tempLimitC = AmdCpuTelemetry.ParsePmTableTempLimit(pmFloats, tableVersion);
+                    TryCaptureStockBaseline(stapmW, slowW, fastW, tempLimitC);
+                }
+            }
         }
 
         using var pollingScope = io.BypassEnvironmentChecks ? null : PawnIo.BeginSmuPollingSuppressionScope();
@@ -702,7 +918,7 @@ public static class AmdRyzenSmuManager
                         $"Fast={limits.FastPptWatts}W({fastOk}), Temp={limits.TempLimitC}C({tempOk}), ok={okCount}/4" +
                         $"{(abortReason is not null ? $" [aborted: {abortReason}]" : "")}.");
 
-            return FinalizeLimitWrites(
+            var finalResult = FinalizeLimitWrites(
                 limits,
                 stapmOk,
                 slowOk,
@@ -712,6 +928,26 @@ public static class AmdRyzenSmuManager
                 io.BypassEnvironmentChecks
                     ? static () => { }
                     : static () => CrashGuard.MarkClean(TuningDomains.AmdSmu));
+
+            if (marksCustomOverride)
+            {
+                if (okCount > 0)
+                {
+                    lock (BaselineGate)
+                    {
+                        _hasAppliedCustomLimits = true;
+                    }
+                }
+            }
+            else if (okCount == 4)
+            {
+                lock (BaselineGate)
+                {
+                    _hasAppliedCustomLimits = false;
+                }
+            }
+
+            return finalResult;
         }
     }
 

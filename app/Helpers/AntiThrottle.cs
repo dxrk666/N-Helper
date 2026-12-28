@@ -16,6 +16,9 @@ public readonly record struct AntiThrottleDecision(
 /// When chips sustain temperatures approaching throttling limits for <see cref="RequiredEngageTicks"/>
 /// consecutive ticks, linearly ramps protective fan boost from a 65% floor up to 100%
 /// (CPU: limit-12..limit-6 -> 83..89 C on Ryzen 7 8845HS; GPU: limit-6..limit -> 81..87 C).
+/// Uses wide release hysteresis (<see cref="ReleaseHysteresisC"/>), a minimum hold duration
+/// (<see cref="MinHoldDurationMs"/>), and a post-release re-engage cooldown
+/// (<see cref="ReengageCooldownMs"/>) to prevent fan surging.
 /// Holds on transient 1-2 tick sensor glitches and signals a sensor fault after 3 consecutive
 /// invalid CPU readings so Auto mode yields back to firmware Auto and Custom mode enters Auto failsafe.
 /// </summary>
@@ -28,13 +31,23 @@ public sealed class AntiThrottleController
     public const int MaxMissingSensorTicks = 3;
     public const int RequiredEngageTicks = 3;
     public const int MinOverridePercent = 65;
-    public const double ReleaseHysteresisC = 3.0;
+    public const double ReleaseHysteresisC = 9.0;
+    public const long MinHoldDurationMs = 50_000;
+    public const long ReengageCooldownMs = 50_000;
 
+    private readonly Func<long> _clockMs;
     private int _missingCpuTicks;
     private int _engageTicks;
     private bool _overrideActive;
     private int _lastCpuBoost;
     private int _lastGpuBoost;
+    private long _engagedAtMs = long.MinValue;
+    private long _releasedAtMs = long.MinValue;
+
+    public AntiThrottleController(Func<long>? clockMs = null)
+    {
+        _clockMs = clockMs ?? (() => Environment.TickCount64);
+    }
 
     public static bool IsEnabled
     {
@@ -52,6 +65,8 @@ public sealed class AntiThrottleController
         _overrideActive = false;
         _lastCpuBoost = 0;
         _lastGpuBoost = 0;
+        _engagedAtMs = long.MinValue;
+        _releasedAtMs = long.MinValue;
     }
 
     /// <summary>
@@ -71,8 +86,9 @@ public sealed class AntiThrottleController
     }
 
     /// <summary>
-    /// Evaluates current CPU and GPU temperatures in Auto or Custom mode with 3 C release hysteresis
-    /// so hovering near 83 C CPU / 81 C GPU does not cause rapid fan surging.
+    /// Evaluates current CPU and GPU temperatures in Auto or Custom mode with wide 9 C release
+    /// hysteresis, a 50 s minimum hold duration, and a 50 s post-release re-engage cooldown so
+    /// hovering near thermal thresholds never causes rapid fan surging.
     /// Pass gpuTempC &lt;= 0 when the dGPU is sleeping in D3 so it never triggers false fan overrides.
     /// </summary>
     public AntiThrottleDecision Evaluate(
@@ -90,12 +106,15 @@ public sealed class AntiThrottleController
                 _engageTicks = 0;
                 _lastCpuBoost = 0;
                 _lastGpuBoost = 0;
+                _engagedAtMs = long.MinValue;
+                _releasedAtMs = long.MinValue;
                 return new AntiThrottleDecision(false, 0, 0, SensorFault: true, HoldPrevious: false);
             }
             return new AntiThrottleDecision(false, 0, 0, SensorFault: false, HoldPrevious: true);
         }
 
         _missingCpuTicks = 0;
+        long now = _clockMs();
 
         var cpuStart = cpuLimitC - 12.0;
         var gpuStart = gpuLimitC - 6.0;
@@ -109,36 +128,60 @@ public sealed class AntiThrottleController
         {
             _engageTicks = 0;
 
-            // Release hysteresis: hold at protective floor until both chips cool by ReleaseHysteresisC.
-            var cpuStillWarm = _overrideActive && cpuTempC >= cpuStart - ReleaseHysteresisC;
-            var gpuStillWarm = _overrideActive && gpuValid && gpuTempC >= gpuStart - ReleaseHysteresisC;
-            if (cpuStillWarm || gpuStillWarm)
+            if (_overrideActive)
             {
-                var heldCpu = cpuStillWarm ? MinOverridePercent : (_lastCpuBoost > 0 ? Math.Min(_lastCpuBoost, MinOverridePercent) : 45);
-                var heldGpu = gpuStillWarm ? MinOverridePercent : (_lastGpuBoost > 0 ? Math.Min(_lastGpuBoost, MinOverridePercent) : 45);
-                return new AntiThrottleDecision(
-                    ShouldOverrideAuto: true,
-                    CpuBoostPercent: FanSafety.Clamp(heldCpu),
-                    GpuBoostPercent: FanSafety.Clamp(heldGpu),
-                    SensorFault: false,
-                    HoldPrevious: false);
+                bool minHoldActive = _engagedAtMs != long.MinValue &&
+                    now >= _engagedAtMs &&
+                    now - _engagedAtMs < MinHoldDurationMs;
+                bool cpuStillWarm = cpuTempC >= cpuStart - ReleaseHysteresisC;
+                bool gpuStillWarm = gpuValid && gpuTempC >= gpuStart - ReleaseHysteresisC;
+
+                if (minHoldActive || cpuStillWarm || gpuStillWarm)
+                {
+                    var heldCpu = (cpuStillWarm || (minHoldActive && _lastCpuBoost >= MinOverridePercent))
+                        ? MinOverridePercent
+                        : (_lastCpuBoost > 0 ? Math.Min(_lastCpuBoost, MinOverridePercent) : 45);
+                    var heldGpu = (gpuStillWarm || (minHoldActive && _lastGpuBoost >= MinOverridePercent))
+                        ? MinOverridePercent
+                        : (_lastGpuBoost > 0 ? Math.Min(_lastGpuBoost, MinOverridePercent) : 45);
+                    return new AntiThrottleDecision(
+                        ShouldOverrideAuto: true,
+                        CpuBoostPercent: FanSafety.Clamp(heldCpu),
+                        GpuBoostPercent: FanSafety.Clamp(heldGpu),
+                        SensorFault: false,
+                        HoldPrevious: false);
+                }
+
+                _overrideActive = false;
+                _engageTicks = 0;
+                _lastCpuBoost = 0;
+                _lastGpuBoost = 0;
+                _engagedAtMs = long.MinValue;
+                _releasedAtMs = now;
             }
 
-            _overrideActive = false;
-            _engageTicks = 0;
-            _lastCpuBoost = 0;
-            _lastGpuBoost = 0;
             return new AntiThrottleDecision(false, 0, 0, SensorFault: false, HoldPrevious: false);
         }
 
         if (!_overrideActive)
         {
+            if (_releasedAtMs != long.MinValue &&
+                now >= _releasedAtMs &&
+                now - _releasedAtMs < ReengageCooldownMs)
+            {
+                _engageTicks = 0;
+                return new AntiThrottleDecision(false, 0, 0, SensorFault: false, HoldPrevious: false);
+            }
+
             _engageTicks++;
             if (_engageTicks < RequiredEngageTicks)
                 return new AntiThrottleDecision(false, 0, 0, SensorFault: false, HoldPrevious: false);
+
+            _overrideActive = true;
+            _engagedAtMs = now;
+            _releasedAtMs = long.MinValue;
         }
 
-        _overrideActive = true;
         _engageTicks = RequiredEngageTicks;
         var finalCpu = cpuBoost > 0 ? FanSafety.Clamp(cpuBoost) : FanSafety.Clamp(Math.Max(45, gpuBoost * 2 / 3));
         var finalGpu = gpuBoost > 0 ? FanSafety.Clamp(gpuBoost) : FanSafety.Clamp(Math.Max(45, cpuBoost * 2 / 3));

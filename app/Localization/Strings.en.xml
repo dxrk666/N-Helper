@@ -774,6 +774,7 @@
     <sys:String x:Key="NH_OsdWinLockTitle">WinLock</sys:String>
     <sys:String x:Key="NH_OsdWinLockOn">Windows key locked</sys:String>
     <sys:String x:Key="NH_OsdWinLockOff">Windows key unlocked</sys:String>
+    <sys:String x:Key="NH_OsdWinLockHardwareLocked">Locked by hardware (Fn / NitroSense)</sys:String>
     <sys:String x:Key="NH_StatusProfileApp">App: {0}</sys:String>
     <sys:String x:Key="NH_RuleAutoHz">Auto Hz</sys:String>
     <sys:String x:Key="NH_RuleSmuNone">SMU: —</sys:String>
@@ -828,6 +829,7 @@
     <sys:String x:Key="NH_TipDiag">Export redacted diagnostics archive (.zip) for troubleshooting</sys:String>
 
     <!-- 4-Zone RGB & Unified Backlight Auto-Off -->
+    <sys:String x:Key="NH_RgbBrightnessLabel">Brightness</sys:String>
     <sys:String x:Key="NH_RgbPerZone">4 Zones</sys:String>
     <sys:String x:Key="NH_RgbZonesLabel">Zones</sys:String>
     <sys:String x:Key="NH_RgbZone1">Z1</sys:String>
