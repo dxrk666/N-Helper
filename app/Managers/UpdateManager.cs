@@ -13,6 +13,7 @@ using System.Windows.Forms;
 using NHelper.Diagnostics;
 using NHelper.Helpers;
 using NHelper.Localization;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -82,6 +83,9 @@ public static class UpdateManager
     /// </summary>
     public static async Task<UpdateCheckResult> FetchLatestReleaseAsync(CancellationToken ct = default)
     {
+        if (SimulationRuntime.IsActive)
+            return new UpdateCheckResult(false, false, CurrentVersion, null, AppIdentity.ReleasesUrl, "Disabled in simulation mode.");
+
         try
         {
             using var response = await Http.GetAsync(AppIdentity.LatestReleaseApiUrl, ct).ConfigureAwait(false);

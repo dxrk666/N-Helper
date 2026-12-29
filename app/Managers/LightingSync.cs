@@ -4,6 +4,7 @@ using System.Threading;
 using NHelper.Diagnostics;
 using NHelper.Helpers;
 using NHelper.Managers.Lighting;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -141,6 +142,9 @@ internal static class LightingSync
 
     public static void Start(string? source)
     {
+        if (SimulationRuntime.IsActive)
+            return;
+
         var normalized = Normalize(source);
         lock (LifecycleGate)
         {

@@ -9,6 +9,7 @@ using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
 using NHelper.Localization;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -72,6 +73,9 @@ internal static class GpuClockLimit
     /// </summary>
     public static int? CurrentCapMhz()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.Profile.HasDiscreteNvidiaGpu ? sim.GpuClockCapMhz : null;
+
         lock (NvidiaGpuManager.NvHardwareGate)
         {
             if (GpuPowerState.IsAsleep) return null;
@@ -102,6 +106,9 @@ internal static class GpuClockLimit
     /// <summary>The GPU's maximum boost clock, which bounds what may be offered. Null when unavailable.</summary>
     public static int? MaximumMhz()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.Profile.HasDiscreteNvidiaGpu ? sim.GpuMaxClockMhz : null;
+
         lock (NvidiaGpuManager.NvHardwareGate)
         {
             if (GpuPowerState.IsAsleep) return null;
@@ -137,6 +144,21 @@ internal static class GpuClockLimit
     /// </summary>
     public static Result Apply(int? mhz, int coreOffset)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            if (!sim.Profile.HasDiscreteNvidiaGpu)
+                return new Result(false, Loc.Get("NH_GpuCapNvmlNoDevice"));
+
+            var ceiling = CeilingFor(sim.GpuMaxClockMhz, coreOffset);
+            var target = mhz is { } wanted ? Math.Clamp(wanted, FloorMhz, Math.Max(ceiling, FloorMhz)) : 0;
+            if (target >= ceiling) target = 0;
+            sim.SetGpuClockCap(target);
+            _hasOwnedCap = target > 0;
+            return new Result(true, target > 0
+                ? Loc.Format("NH_GpuCapSetOk", target)
+                : Loc.Get("NH_GpuCapClearedOk"));
+        }
+
         lock (NvidiaGpuManager.NvHardwareGate)
         {
             if (GpuPowerState.IsAsleep)

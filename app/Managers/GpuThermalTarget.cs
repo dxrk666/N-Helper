@@ -9,6 +9,7 @@ using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
 using NHelper.Localization;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -54,6 +55,13 @@ internal static class GpuThermalTarget
     /// <summary>The policy's range and current value, or null when the GPU is asleep or exposes none.</summary>
     public static Limits? Read()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            return sim.Profile.HasDiscreteNvidiaGpu
+                ? new Limits(75, 87, sim.GpuThermalTargetC)
+                : null;
+        }
+
         lock (NvidiaGpuManager.NvHardwareGate)
         {
             if (GpuPowerState.IsAsleep) return null;
@@ -94,6 +102,19 @@ internal static class GpuThermalTarget
     /// </summary>
     public static Result Apply(int? celsius)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            if (!sim.Profile.HasDiscreteNvidiaGpu)
+                return new Result(false, Loc.Get("NH_GpuThermalUnsupported"));
+
+            var target = celsius is { } chosen ? Math.Clamp(chosen, 75, 87) : 87;
+            sim.SetGpuThermalTarget(target);
+            _hasOwnedTarget = target != 87;
+            return new Result(true, target == 87
+                ? Loc.Format("NH_GpuThermalDefaultOk", 87)
+                : Loc.Format("NH_GpuThermalSetOk", target));
+        }
+
         lock (NvidiaGpuManager.NvHardwareGate)
         {
             if (GpuPowerState.IsAsleep)

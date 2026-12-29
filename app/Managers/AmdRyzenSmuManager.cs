@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Enums;
+using NHelper.Simulation;
 using NHelper.Localization;
 
 namespace NHelper.Managers;
@@ -125,7 +126,7 @@ public static class AmdRyzenSmuManager
         ReadRegister: PawnIo.ReadRyzenSmuRegister,
         WriteRegister: PawnIo.WriteRyzenSmuRegister,
         SendRsmuCommand: static (cmd, arg0) => PawnIo.SendRyzenRsmuCommand(cmd, arg0),
-        SleepMs: Thread.Sleep,
+        SleepMs: static ms => { if (!SimulationRuntime.IsActive) Thread.Sleep(ms); },
         BypassEnvironmentChecks: false,
         ReadPmTable: static () => PawnIo.ReadRyzenPmTable(32, ignorePollingSuppression: true),
         GetPmTableVersion: static () => PawnIo.RyzenPmTableVersion);

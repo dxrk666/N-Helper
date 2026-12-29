@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 
 namespace NHelper.Helpers;
 
@@ -47,6 +48,9 @@ public static class GpuPowerState
     {
         get
         {
+            if (SimulationRuntime.ActiveBackend is { } sim)
+                return sim.Profile.HasDiscreteNvidiaGpu && sim.IsGpuSleepingD3;
+
             lock (Gate)
                 return QueryLocked() == DevicePower.D3;
         }
@@ -57,6 +61,9 @@ public static class GpuPowerState
     {
         get
         {
+            if (SimulationRuntime.ActiveBackend is { } sim)
+                return sim.Profile.HasDiscreteNvidiaGpu && !sim.IsGpuSleepingD3;
+
             lock (Gate)
                 return QueryLocked() == DevicePower.D0;
         }
@@ -64,6 +71,11 @@ public static class GpuPowerState
 
     public static DevicePower Query()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.Profile.HasDiscreteNvidiaGpu
+                ? (sim.IsGpuSleepingD3 ? DevicePower.D3 : DevicePower.D0)
+                : DevicePower.Unknown;
+
         lock (Gate)
             return QueryLocked();
     }

@@ -8,6 +8,7 @@ using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 using NHelper.Diagnostics;
 using NHelper.Helpers;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -61,8 +62,15 @@ internal static class PawnIo
         AppEvents.SettingsImported += ReloadAntiCheatPausedCache;
     }
 
-    public static bool HasIntelCpu => string.Equals(GetCpuVendor(), "GenuineIntel", StringComparison.Ordinal);
-    public static bool HasAmdCpu => string.Equals(GetCpuVendor(), "AuthenticAMD", StringComparison.Ordinal);
+    public static bool HasIntelCpu =>
+        SimulationRuntime.ActiveBackend is { } sim
+            ? sim.Smu.IsIntelCpu
+            : string.Equals(GetCpuVendor(), "GenuineIntel", StringComparison.Ordinal);
+
+    public static bool HasAmdCpu =>
+        SimulationRuntime.ActiveBackend is { } sim
+            ? sim.Smu.IsAmdCpu
+            : string.Equals(GetCpuVendor(), "AuthenticAMD", StringComparison.Ordinal);
 
     /// <summary>
     /// True when the user engaged Anti-Cheat Mode (driver paused/unloaded). While true, N-Helper
@@ -111,6 +119,9 @@ internal static class PawnIo
     {
         get
         {
+            if (SimulationRuntime.ActiveBackend is { } sim)
+                return sim.Smu.IsPawnIoInstalled;
+
             var cached = _installed;
             if (cached >= 0) return cached == 1;
 
@@ -157,6 +168,12 @@ internal static class PawnIo
     /// <summary>Closes every open \Device\PawnIO handle immediately so the kernel driver can unload.</summary>
     public static void CloseAllChannels()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            sim.Smu.CloseChannels();
+            return;
+        }
+
         lock (Gate)
         {
             IntelMsr.Close();
@@ -180,6 +197,9 @@ internal static class PawnIo
     /// </summary>
     internal static bool VerifyCurrentCpuForResume()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.Smu.IsPawnIoInstalled;
+
         lock (Gate)
         {
             ResetInstalledCacheLocked();
@@ -197,13 +217,22 @@ internal static class PawnIo
     }
 
     /// <summary>Whether PawnIO answers on Intel CPUs (legacy Intel PL1/PL2 check).</summary>
-    public static bool Answers => !IsAntiCheatPaused && IsInstalled && HasIntelCpu && EnsureChannel(IntelMsr);
+    public static bool Answers =>
+        SimulationRuntime.ActiveBackend is { } sim
+            ? !IsAntiCheatPaused && sim.Smu.IsPawnIoInstalled && sim.Smu.IsIntelCpu
+            : !IsAntiCheatPaused && IsInstalled && HasIntelCpu && EnsureChannel(IntelMsr);
 
     /// <summary>Whether PawnIO answers with AMDFamily17 on AMD Ryzen CPUs.</summary>
-    public static bool AnswersAmd => !IsAntiCheatPaused && IsInstalled && HasAmdCpu && EnsureChannel(AmdFam17);
+    public static bool AnswersAmd =>
+        SimulationRuntime.ActiveBackend is { } sim
+            ? !IsAntiCheatPaused && sim.Smu.IsPawnIoInstalled && sim.Smu.IsAmdCpu
+            : !IsAntiCheatPaused && IsInstalled && HasAmdCpu && EnsureChannel(AmdFam17);
 
     /// <summary>Whether PawnIO answers with RyzenSMU on AMD Ryzen CPUs.</summary>
-    public static bool AnswersRyzenSmu => !IsAntiCheatPaused && IsInstalled && HasAmdCpu && EnsureChannel(RyzenSmu);
+    public static bool AnswersRyzenSmu =>
+        SimulationRuntime.ActiveBackend is { } sim
+            ? !IsAntiCheatPaused && sim.Smu.IsPawnIoInstalled && sim.Smu.IsAmdCpu
+            : !IsAntiCheatPaused && IsInstalled && HasAmdCpu && EnsureChannel(RyzenSmu);
 
     /// <summary>Whether PawnIO is live for the current CPU vendor.</summary>
     public static bool AnswersCurrentCpu => (HasIntelCpu && Answers) || (HasAmdCpu && AnswersAmd);
@@ -325,21 +354,32 @@ internal static class PawnIo
     // --- Intel calls ---
 
     public static ulong? ReadMsr(uint register) =>
-        HasIntelCpu ? ExecuteSingle(IntelMsr, "ioctl_read_msr", 1, register) : null;
+        SimulationRuntime.ActiveBackend is { } sim
+            ? (!IsAntiCheatPaused ? sim.Smu.ReadMsr(register) : null)
+            : (HasIntelCpu ? ExecuteSingle(IntelMsr, "ioctl_read_msr", 1, register) : null);
 
     public static bool WriteMsr(uint register, ulong value) =>
-        HasIntelCpu && ExecuteSingle(IntelMsr, "ioctl_write_msr", 0, register, value) is not null;
+        SimulationRuntime.ActiveBackend is { } sim
+            ? (!IsAntiCheatPaused && sim.Smu.WriteMsr(register, value))
+            : (HasIntelCpu && ExecuteSingle(IntelMsr, "ioctl_write_msr", 0, register, value) is not null);
 
     public static ulong? ReadMchbar(ulong offset) =>
-        HasIntelCpu ? ExecuteSingle(IntelMchbar, "ioctl_read_qword", 1, offset) : null;
+        SimulationRuntime.ActiveBackend is { } sim
+            ? (!IsAntiCheatPaused ? sim.Smu.ReadMchbar(offset) : null)
+            : (HasIntelCpu ? ExecuteSingle(IntelMchbar, "ioctl_read_qword", 1, offset) : null);
 
     // --- AMD AMDFamily17 calls ---
 
     public static ulong? ReadAmdMsr(uint register) =>
-        HasAmdCpu ? ExecuteSingle(AmdFam17, "ioctl_read_msr", 1, register) : null;
+        SimulationRuntime.ActiveBackend is { } sim
+            ? (!IsAntiCheatPaused ? sim.Smu.ReadAmdMsr(register) : null)
+            : (HasAmdCpu ? ExecuteSingle(AmdFam17, "ioctl_read_msr", 1, register) : null);
 
     public static uint? ReadAmdSmn(uint offset)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return !IsAntiCheatPaused ? sim.Smu.ReadAmdSmn(offset) : null;
+
         if (!HasAmdCpu) return null;
         return WithPciLock(() =>
         {
@@ -352,6 +392,9 @@ internal static class PawnIo
 
     public static int? GetRyzenCodeName()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return !IsAntiCheatPaused ? sim.Smu.GetRyzenCodeName() : null;
+
         if (!HasAmdCpu) return null;
         var raw = ExecuteSingle(RyzenSmu, "ioctl_get_code_name", 1);
         return raw is { } v ? unchecked((int)v) : null;
@@ -359,6 +402,9 @@ internal static class PawnIo
 
     public static uint? GetRyzenSmuVersion()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return !IsAntiCheatPaused ? sim.Smu.GetRyzenSmuVersion() : null;
+
         if (!HasAmdCpu) return null;
         return WithPciLock(() =>
         {
@@ -369,6 +415,9 @@ internal static class PawnIo
 
     public static uint? ReadRyzenSmuRegister(uint address)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return !IsAntiCheatPaused ? sim.Smu.ReadRyzenSmuRegister(address) : null;
+
         if (!HasAmdCpu) return null;
         var raw = ExecuteSingle(RyzenSmu, "ioctl_read_smu_register", 1, address);
         return raw is { } v ? (uint)v : (uint?)null;
@@ -376,6 +425,9 @@ internal static class PawnIo
 
     public static bool WriteRyzenSmuRegister(uint address, uint value)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return !IsAntiCheatPaused && sim.Smu.WriteRyzenSmuRegister(address, value);
+
         if (!HasAmdCpu) return false;
         return ExecuteSingle(RyzenSmu, "ioctl_write_smu_register", 0, address, value) is not null;
     }
@@ -383,6 +435,9 @@ internal static class PawnIo
     public static ulong[]? SendRyzenRsmuCommand(uint cmd, ulong arg0 = 0, ulong arg1 = 0, ulong arg2 = 0,
         ulong arg3 = 0, ulong arg4 = 0, ulong arg5 = 0)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return !IsAntiCheatPaused ? sim.Smu.SendRyzenRsmuCommand(cmd, arg0, arg1, arg2, arg3, arg4, arg5) : null;
+
         if (!HasAmdCpu) return null;
         return WithPciLock(() =>
             ExecuteMulti(RyzenSmu, "ioctl_send_smu_command", 6, cmd, arg0, arg1, arg2, arg3, arg4, arg5),
@@ -392,7 +447,13 @@ internal static class PawnIo
     /// <summary>Cached PM table version returned by <c>ioctl_resolve_pm_table</c>, or null if unresolved.</summary>
     public static uint? RyzenPmTableVersion
     {
-        get { lock (Gate) return _pmTableVersion; }
+        get
+        {
+            if (SimulationRuntime.ActiveBackend is { } sim)
+                return sim.Smu.RyzenPmTableVersion;
+
+            lock (Gate) return _pmTableVersion;
+        }
     }
 
     internal static bool ShouldAllowRyzenPmTableRead(
@@ -422,6 +483,9 @@ internal static class PawnIo
 
         if (!ShouldAllowRyzenPmTableRead(HasAmdCpu, IsAntiCheatPaused, IsInstalled, IsSmuPollingSuppressed, ignorePollingSuppression))
             return null;
+
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.Smu.ReadRyzenPmTable(maxFloats);
 
         bool needsResolve;
         lock (Gate)
@@ -558,6 +622,9 @@ internal static class PawnIo
     /// </summary>
     public static T? WithPciLock<T>(Func<T?> action, int timeoutMs = 150)
     {
+        if (SimulationRuntime.IsActive)
+            return action();
+
         var mutex = GetOrCreatePciMutex();
         var acquired = false;
         if (mutex is not null)

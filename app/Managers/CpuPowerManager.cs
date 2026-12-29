@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Microsoft.Win32;
 using NHelper.Diagnostics;
 using NHelper.Enums;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -380,19 +381,42 @@ public static class CpuPowerManager
         var prevBackup = _backupStore;
         _backend = backend;
         _backupStore = backupStore ?? new InMemoryPowerBackupStore();
-        return new BackendScope(prevBackend, prevBackup);
+        return new BackendScope(prevBackend, prevBackup, restoreOverlayReader: false, prevOverlayReader: null);
+    }
+
+    internal static IDisposable UsePowerSchemeBackendForSimulation(
+        IPowerSchemeBackend backend,
+        IPowerBackupStore? backupStore = null,
+        Func<string?>? activeAcOverlayReader = null)
+    {
+        if (backend == null) throw new ArgumentNullException(nameof(backend));
+        var prevBackend = _backend;
+        var prevBackup = _backupStore;
+        var prevOverlayReader = ActiveAcOverlayReaderForTest;
+        _backend = backend;
+        _backupStore = backupStore ?? new InMemoryPowerBackupStore();
+        ActiveAcOverlayReaderForTest = activeAcOverlayReader ?? (static () => null);
+        return new BackendScope(prevBackend, prevBackup, restoreOverlayReader: true, prevOverlayReader: prevOverlayReader);
     }
 
     private sealed class BackendScope : IDisposable
     {
         private readonly IPowerSchemeBackend _prevBackend;
         private readonly IPowerBackupStore _prevBackup;
+        private readonly bool _restoreOverlayReader;
+        private readonly Func<string?>? _prevOverlayReader;
         private int _disposed;
 
-        public BackendScope(IPowerSchemeBackend prevBackend, IPowerBackupStore prevBackup)
+        public BackendScope(
+            IPowerSchemeBackend prevBackend,
+            IPowerBackupStore prevBackup,
+            bool restoreOverlayReader,
+            Func<string?>? prevOverlayReader)
         {
             _prevBackend = prevBackend;
             _prevBackup = prevBackup;
+            _restoreOverlayReader = restoreOverlayReader;
+            _prevOverlayReader = prevOverlayReader;
         }
 
         public void Dispose()
@@ -400,6 +424,8 @@ public static class CpuPowerManager
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _backend = _prevBackend;
             _backupStore = _prevBackup;
+            if (_restoreOverlayReader)
+                ActiveAcOverlayReaderForTest = _prevOverlayReader;
         }
     }
 
@@ -737,6 +763,13 @@ public static class CpuPowerManager
 
     private static (List<BoostModeOption> Options, bool UsedFallback) ReadBoostOptions()
     {
+        if (SimulationRuntime.IsActive)
+        {
+            return (FallbackBoostModeNames
+                .Select((name, index) => new BoostModeOption(index, name))
+                .ToList(), true);
+        }
+
         var options = new List<BoostModeOption>();
 
         try
@@ -1735,7 +1768,7 @@ public static class CpuPowerManager
 
     internal static bool TryAcquirePowerLock(IPowerSchemeBackend backend, TimeSpan timeout, out IDisposable lockHandle)
     {
-        if (!ReferenceEquals(backend, DefaultBackend))
+        if (SimulationRuntime.IsActive || !ReferenceEquals(backend, DefaultBackend))
         {
             if (Monitor.TryEnter(TestBackendGate, timeout))
             {
@@ -1890,8 +1923,9 @@ public static class CpuPowerManager
         bool isAc;
         try
         {
-            isAc = System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
-                   System.Windows.Forms.PowerLineStatus.Online;
+            isAc = SimulationRuntime.ActiveBackend?.IsAcOnline
+                ?? (System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
+                    System.Windows.Forms.PowerLineStatus.Online);
         }
         catch
         {

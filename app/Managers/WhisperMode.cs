@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using NHelper.Diagnostics;
 using NHelper.Helpers;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -55,6 +56,14 @@ internal static class WhisperMode
     /// </summary>
     public static void Apply(bool enable)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            if (!sim.Profile.HasDiscreteNvidiaGpu) return;
+            sim.SetWhisperMode(enable);
+            SettingsManager.Save("WhisperActive", enable ? 1 : 0);
+            return;
+        }
+
         lock (NvidiaGpuManager.NvHardwareGate)
         {
             // Clear refusal backoff whenever the requested WhisperMode target changes, even if

@@ -110,6 +110,8 @@ internal static class WmiKeyboard
         InvalidateCache();
     }
 
+    internal static void ResetForSimulation() => ResetProbeStateForTest();
+
     internal static bool WriteRecordForTest(
         KeyboardEffect effect, int brightness, int speed, bool leftwards, KeyboardColor color, bool force = false) =>
         WriteRecord(effect, brightness, speed, leftwards, color, force);

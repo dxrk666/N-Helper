@@ -55,6 +55,28 @@ public sealed class MainPopupForm : NForm
     internal bool BypassPreviewModeForFadeTests { get; set; }
     internal bool IsFadeTimerRunning => _fadeTimer.Enabled;
     internal bool IsFadeArmed => _fadeArmed;
+    internal bool IsRgbQuickBrightnessRowVisibleForTest =>
+        _lblRgbBrightness is { Visible: true } && _rgbBrightnessSteps.Any(b => b.Visible);
+    internal IReadOnlyList<PowerProfile> ExposedPowerModeTilesForTest
+    {
+        get
+        {
+            var result = new List<PowerProfile>(_tblModes.ColumnCount);
+            for (int i = 0; i < _tblModes.ColumnCount; i++)
+            {
+                var ctrl = _tblModes.GetControlFromPosition(i, 0);
+                if (ctrl == null || !ctrl.Visible)
+                    continue;
+                if (ReferenceEquals(ctrl, _btnEco)) result.Add(PowerProfile.Eco);
+                else if (ReferenceEquals(ctrl, _btnQuiet)) result.Add(PowerProfile.Quiet);
+                else if (ReferenceEquals(ctrl, _btnBalanced)) result.Add(PowerProfile.Balanced);
+                else if (ReferenceEquals(ctrl, _btnPerf)) result.Add(PowerProfile.Performance);
+                else if (ReferenceEquals(ctrl, _btnTurbo)) result.Add(PowerProfile.Turbo);
+            }
+            return result;
+        }
+    }
+    internal string HeaderSubtitleTextForTest => GetHeaderSubtitleText();
 
     private IReadOnlyList<PowerProfile> _displayedModes = Array.Empty<PowerProfile>();
     private PopupLayoutState? _lastDynamicLayout;
@@ -198,7 +220,9 @@ public sealed class MainPopupForm : NForm
 
         _pinned = SettingsManager.Get(NTheme.PinMainPopupKey, 0) == 1;
         ShowInTaskbar = false;
-        Text = AppIdentity.ProductName;
+        Text = _engine.IsSimulationMode && !string.IsNullOrWhiteSpace(_engine.SimulationTag)
+            ? $"{AppIdentity.ProductName} {_engine.SimulationTag}"
+            : AppIdentity.ProductName;
 
         if (_engine.IsPreviewMode)
             ApplyAcerServiceList(_engine.PreviewAcerServices);
@@ -1629,8 +1653,14 @@ public sealed class MainPopupForm : NForm
             Trimming = StringTrimming.EllipsisCharacter,
             FormatFlags = StringFormatFlags.NoWrap
         };
-        g.DrawString($"· {_engine.ModelName}", modelFont, modelBrush, modelRect, sf);
+        var headerSubtitle = GetHeaderSubtitleText();
+        g.DrawString(headerSubtitle, modelFont, modelBrush, modelRect, sf);
     }
+
+    private string GetHeaderSubtitleText() =>
+        _engine.IsSimulationMode && !string.IsNullOrWhiteSpace(_engine.SimulationTag)
+            ? $"· {_engine.SimulationTag}"
+            : $"· {_engine.ModelName}";
 
     private void OnPaintAcerBanner(object? sender, PaintEventArgs e)
     {
@@ -2393,7 +2423,7 @@ public sealed class MainPopupForm : NForm
 
                 ApplyAcerServiceList(state.Services);
                 RebuildDynamicSections();
-                if (Visible)
+                if (Visible && Location.X > -10000 && Location.Y > -10000)
                     PositionNearTray();
             }
             while (_acerCheckPending && !ct.IsCancellationRequested && !IsDisposed && !Disposing && IsHandleCreated);

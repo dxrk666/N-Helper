@@ -7,6 +7,7 @@ using System.Security;
 using System.Text;
 using System.Xml.Linq;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -17,6 +18,9 @@ public static class StartupManager
 
     public static bool CheckStartupTask()
     {
+        if (SimulationRuntime.IsActive)
+            return false;
+
         var result = RunSchtasks($"/query /tn \"{TaskName}\"");
         return result.ExitCode == 0;
     }
@@ -176,6 +180,9 @@ public static class StartupManager
     /// </summary>
     public static void SyncStartupTaskPathIfEnabled(string currentExePath)
     {
+        if (SimulationRuntime.IsActive)
+            return;
+
         try
         {
             if (string.IsNullOrWhiteSpace(currentExePath) || !File.Exists(currentExePath))
@@ -205,6 +212,12 @@ public static class StartupManager
     public static Dictionary<string, object?> GetDiagnosticsSnapshot()
     {
         var result = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        if (SimulationRuntime.IsActive)
+        {
+            result["taskExists"] = false;
+            result["simulated"] = true;
+            return result;
+        }
         try
         {
             var query = RunSchtasks($"/query /tn \"{TaskName}\" /v /fo LIST");
@@ -223,6 +236,9 @@ public static class StartupManager
 
     public static bool ToggleStartupTask(bool enable, string exePath)
     {
+        if (SimulationRuntime.IsActive)
+            return false;
+
         try
         {
             if (enable)

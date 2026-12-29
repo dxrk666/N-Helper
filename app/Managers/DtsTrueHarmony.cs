@@ -8,6 +8,7 @@ using System.Threading;
 using Microsoft.Win32;
 using NHelper.Diagnostics;
 using NHelper.Localization;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -66,6 +67,9 @@ internal static class DtsTrueHarmony
     /// <summary>Reads the active endpoint and its presets; null when DTS is not installed or idle.</summary>
     public static State? Read()
     {
+        if (SimulationRuntime.IsActive)
+            return null;
+
         var state = DtsHost.Read();
         if (state is not null) SaveCached(state);
         return state;
@@ -107,6 +111,9 @@ internal static class DtsTrueHarmony
     /// <summary>Reads in this process. The controller commits memory DTS never returns (see DtsHost).</summary>
     internal static State? ReadInProcess()
     {
+        if (SimulationRuntime.IsActive)
+            return null;
+
         try
         {
             return RunSta(() => WithBestEndpoint((_, state) => (state, "")).State);
@@ -124,6 +131,9 @@ internal static class DtsTrueHarmony
     /// </summary>
     public static (State? Applied, string Message) Set(string baseName)
     {
+        if (SimulationRuntime.IsActive)
+            return (null, "[SIM] DTS TrueHarmony is disabled in simulation mode.");
+
         var result = DtsHost.Set(baseName);
         if (result.Applied is { } applied) SaveCached(applied);
         return result;
@@ -179,13 +189,18 @@ internal static class DtsTrueHarmony
     }
 
     /// <summary>What the controller reports, for a diagnostics bundle - no state is changed.</summary>
-    public static Dictionary<string, object?> GetDiagnosticsSnapshot() =>
-        DtsHost.Diagnostics() ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+    public static Dictionary<string, object?> GetDiagnosticsSnapshot()
+    {
+        if (SimulationRuntime.IsActive)
+            return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) { ["simulated"] = true };
+
+        return DtsHost.Diagnostics() ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
             ["installed"] = false,
             ["available"] = false,
             ["error"] = "The DTS helper did not answer."
         };
+    }
 
     internal static Dictionary<string, object?> GetDiagnosticsSnapshotInProcess()
     {

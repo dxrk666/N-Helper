@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -102,7 +103,11 @@ public static class CrashGuard
     /// normal Windows shutdown afterward won't false-trip (even if a prior boot had BSOD EventID 41
     /// logged during this boot's startup), while an actual crash still triggers recovery.
     /// </summary>
-    public static void MarkCleanOnManualTrayExit() =>
+    public static void MarkCleanOnManualTrayExit()
+    {
+        if (SimulationRuntime.IsActive)
+            return;
+
         MarkGracefulExitForEvent41Check(
             getActiveDirty: () => ActiveDirty,
             queryLatestEvent41RecordId: QueryLatestKernelPower41RecordId,
@@ -110,6 +115,7 @@ public static class CrashGuard
             saveSetting: SettingsManager.Save,
             deleteSetting: SettingsManager.Delete,
             utcNow: () => DateTime.UtcNow);
+    }
 
     internal static void MarkCleanOnManualTrayExit(
         Func<TuningDomains> getActiveDirty,
@@ -141,7 +147,11 @@ public static class CrashGuard
     /// EventID 41 verification so clean shutdowns produce zero false positives while a BSOD
     /// during Windows shutdown still recovers on next boot.
     /// </summary>
-    public static void MarkSessionEnded() =>
+    public static void MarkSessionEnded()
+    {
+        if (SimulationRuntime.IsActive)
+            return;
+
         MarkGracefulExitForEvent41Check(
             getActiveDirty: () => ActiveDirty,
             queryLatestEvent41RecordId: QueryLatestKernelPower41RecordId,
@@ -149,6 +159,7 @@ public static class CrashGuard
             saveSetting: SettingsManager.Save,
             deleteSetting: SettingsManager.Delete,
             utcNow: () => DateTime.UtcNow);
+    }
 
     internal static void MarkSessionEnded(
         Func<TuningDomains> getActiveDirty,
@@ -274,7 +285,9 @@ public static class CrashGuard
     /// due to an unclean shutdown (BSOD / power loss).
     /// </summary>
     public static TuningDomains CheckAndRecoverOnBoot() =>
-        CheckAndRecoverOnBoot(CurrentBootEpochUtc(), unexpectedShutdownProbe: null);
+        SimulationRuntime.IsActive
+            ? TuningDomains.None
+            : CheckAndRecoverOnBoot(CurrentBootEpochUtc(), unexpectedShutdownProbe: null);
 
     internal static TuningDomains CheckAndRecoverOnBoot(
         DateTime currentBootUtc,

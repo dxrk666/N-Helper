@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Enums;
+using NHelper.Simulation;
 
 namespace NHelper.Managers.Acer;
 
@@ -39,11 +40,16 @@ internal sealed class AcerPowerModeService
         _getCapabilities = getCapabilities ?? (() => AcerCapabilitiesProvider.Current);
         _refreshCapabilities = refreshCapabilities ?? AcerCapabilitiesProvider.Refresh;
         _invalidateCapabilities = invalidateCapabilities ?? AcerCapabilitiesProvider.Invalidate;
-        _settleSleep = settleSleep ?? Thread.Sleep;
+        _settleSleep = settleSleep ?? (static ms => { if (!SimulationRuntime.IsActive) Thread.Sleep(ms); });
         _setPowerModeViaEcHid = setPowerModeViaEcHid ?? TrySetPowerModeViaEcHid;
         _setPowerModeViaWindowsPlan = setPowerModeViaWindowsPlan ?? CpuPowerManager.SetWindowsPowerPlan;
         _getPowerModeViaWindowsPlan = getPowerModeViaWindowsPlan ?? CpuPowerManager.GetActiveWindowsPowerPlanProfile;
         _clockMs = clockMs ?? (() => Environment.TickCount64);
+    }
+
+    internal void ResetCacheForSimulation()
+    {
+        Volatile.Write(ref _lastInconclusiveRefreshMs, long.MinValue);
     }
 
     private AcerCapabilities GetCapabilitiesWithInconclusiveRefresh(bool forceRefresh = false)

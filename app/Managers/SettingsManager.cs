@@ -14,10 +14,20 @@ public static class SettingsManager
     private static readonly object TestStoreGate = new();
     private static Dictionary<string, object>? _testStore;
 
-    internal static IDisposable UseInMemoryStoreForTest()
+    internal static IDisposable UseInMemoryStoreForTest() => UseInMemoryStore(seedValues: null);
+
+    internal static IDisposable UseInMemoryStore(IDictionary<string, object>? seedValues = null)
     {
         Dictionary<string, object>? previous;
         var store = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        if (seedValues != null)
+        {
+            foreach (var kv in seedValues)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                    store[kv.Key] = kv.Value;
+            }
+        }
         lock (TestStoreGate)
         {
             previous = _testStore;

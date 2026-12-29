@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
+using NHelper.Simulation;
 
 namespace NHelper.Managers.Acer;
 
@@ -54,7 +55,24 @@ internal sealed class AcerFanTelemetryService
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _isTurboSupported = isTurboSupported ?? (() => false);
-        _delayAsync = delayAsync ?? (static (ms, ct) => Task.Delay(ms, ct));
+        _delayAsync = delayAsync ?? (static (ms, ct) =>
+            SimulationRuntime.IsActive ? Task.CompletedTask : Task.Delay(ms, ct));
+    }
+
+    internal void ResetCacheForSimulation()
+    {
+        lock (_readbackCacheGate)
+        {
+            _hasGetGamingFanBehavior = null;
+            _topologyProbed = false;
+            _fanTopology = null;
+            _unrecognizedAutoReadbackLogged = false;
+            _cpuOnlyAutoReadbackLogged = false;
+            _loggedBehaviorRejections.Clear();
+            _loggedBehaviorFallbacks.Clear();
+            _loggedFanSpeedFailures.Clear();
+            _telemetryFailureLogged = false;
+        }
     }
 
     public async Task<bool> SetFansAsync(FanProfile profile, int settleDelayMs = 0, CancellationToken ct = default)

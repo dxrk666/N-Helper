@@ -35,6 +35,7 @@ public sealed class ExtraForm : NForm
     internal Func<Task<AcerServiceManager.AcerServiceOperationResult>>? AcerDisableServicesOverride { get; set; }
     internal Func<Task<AcerServiceManager.AcerServiceOperationResult>>? AcerRestoreServicesOverride { get; set; }
     internal Func<bool>? BootLogoSupportReaderOverride { get; set; }
+    internal bool IsBootLogoButtonEnabledForTest => _btnBootLogo.Enabled;
     private int _bootLogoProbeState;
     private int _bootLogoSupportState;
     private bool _micPinInFlight;
@@ -187,7 +188,7 @@ public sealed class ExtraForm : NForm
         _engine = engine;
         _testOsdCallback = testOsdCallback;
         ShowInTaskbar = false;
-        Text = Loc.Get("NH_ExtraWindowTitle");
+        Text = FormatWindowTitle();
 
         BuildLayout();
         ApplyLocalization();
@@ -1262,9 +1263,17 @@ public sealed class ExtraForm : NForm
         BackColor = Color.Transparent
     };
 
+    private string FormatWindowTitle()
+    {
+        var baseTitle = Loc.Get("NH_ExtraWindowTitle");
+        return _engine.IsSimulationMode && !string.IsNullOrWhiteSpace(_engine.SimulationTag)
+            ? $"{baseTitle} {_engine.SimulationTag}"
+            : baseTitle;
+    }
+
     public void ApplyLocalization()
     {
-        Text = Loc.Get("NH_ExtraWindowTitle");
+        Text = FormatWindowTitle();
         _tabs.SetTabs(
             Loc.Get("NH_ExtraTabProfiles"),
             Loc.Get("NH_ExtraTabKeys"),
@@ -1591,6 +1600,7 @@ public sealed class ExtraForm : NForm
                 _ = RefreshAcerServiceStatusAsync(version);
             }
             EnsureBootLogoSupportProbed();
+            _btnDiag.Enabled = !_engine.IsSimulationMode;
 
             // Look & Backup
             _cmbTheme.SelectedIndex = (int)NTheme.Preference;
@@ -2261,6 +2271,54 @@ public sealed class ExtraForm : NForm
         return RefreshBootLogoSupportCoreAsync();
     }
 
+    internal async Task WaitForBootLogoProbeForTestAsync()
+    {
+        if (IsDisposed || Disposing)
+            return;
+
+        await RefreshBootLogoSupportAsync().ConfigureAwait(true);
+
+        if (IsDisposed || Disposing)
+            return;
+
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated)
+                return;
+
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        if (!IsDisposed && !Disposing)
+                            ApplyBootLogoSupportUi();
+                    }
+                    finally
+                    {
+                        tcs.TrySetResult();
+                    }
+                }));
+            }
+            catch (ObjectDisposedException)
+            {
+                tcs.TrySetResult();
+            }
+            catch (InvalidOperationException)
+            {
+                tcs.TrySetResult();
+            }
+
+            await tcs.Task.ConfigureAwait(false);
+        }
+        else
+        {
+            ApplyBootLogoSupportUi();
+        }
+    }
+
     private Task RefreshBootLogoSupportCoreAsync()
     {
         var reader = BootLogoSupportReaderOverride ?? (() => BootLogo.IsSupported);
@@ -2394,7 +2452,7 @@ public sealed class ExtraForm : NForm
     {
         try
         {
-            if (_engine.IsPreviewMode) return;
+            if (_engine.IsPreviewMode || _engine.IsSimulationMode) return;
             _btnDiag.Enabled = false;
             try
             {
@@ -2415,7 +2473,7 @@ public sealed class ExtraForm : NForm
             }
             finally
             {
-                if (!IsDisposed) _btnDiag.Enabled = true;
+                if (!IsDisposed) _btnDiag.Enabled = !_engine.IsSimulationMode;
             }
         }
         catch (Exception ex)

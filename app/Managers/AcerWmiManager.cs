@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,13 +15,120 @@ public readonly record struct UsbChargingState(bool On, int? Floor);
 /// </summary>
 public static class AcerWmiManager
 {
-    internal static IAcerWmiTransport Transport { get; } = new AcerWmiTransport();
+    private static readonly SwitchableAcerWmiTransport SwitchableTransport = new(new AcerWmiTransport());
+    internal static IAcerWmiTransport Transport => SwitchableTransport;
 
     private static readonly AcerPowerModeService PowerModes = new(Transport);
     private static readonly AcerFanTelemetryService FanTelemetry = new(Transport, PowerModes.IsTurboModeSupported);
     private static readonly AcerBatteryWmiService Battery = new(Transport);
     private static readonly AcerKeyboardBacklightService KeyboardBacklight = new(Transport);
     private static readonly AcerDisplayMuxWmiService DisplayMux = new(Transport);
+
+    internal static IDisposable UseTransportForSimulation(IAcerWmiTransport transport)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        var previous = SwitchableTransport.Swap(transport);
+        ResetServicesForSimulation(previous, transport);
+        return new SimulationTransportScope(transport, previous);
+    }
+
+    private static void ResetServicesForSimulation(IAcerWmiTransport outgoing, IAcerWmiTransport incoming)
+    {
+        outgoing.InvalidateConnections();
+        incoming.InvalidateConnections();
+        PowerModes.ResetCacheForSimulation();
+        FanTelemetry.ResetCacheForSimulation();
+        Battery.ResetCacheForSimulation();
+        KeyboardBacklight.ResetCacheForSimulation();
+    }
+
+    private sealed class SimulationTransportScope : IDisposable
+    {
+        private readonly IAcerWmiTransport _installed;
+        private readonly IAcerWmiTransport _previous;
+        private int _disposed;
+
+        public SimulationTransportScope(IAcerWmiTransport installed, IAcerWmiTransport previous)
+        {
+            _installed = installed;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            if (SwitchableTransport.RestoreIfCurrent(_installed, _previous))
+                ResetServicesForSimulation(_installed, _previous);
+        }
+    }
+
+    private sealed class SwitchableAcerWmiTransport : IAcerWmiTransport
+    {
+        private readonly object _swapGate = new();
+        private volatile IAcerWmiTransport _inner;
+
+        public SwitchableAcerWmiTransport(IAcerWmiTransport initial)
+        {
+            _inner = initial ?? throw new ArgumentNullException(nameof(initial));
+        }
+
+        public IAcerWmiTransport Swap(IAcerWmiTransport next)
+        {
+            lock (_swapGate)
+            {
+                var previous = _inner;
+                _inner = next;
+                return previous;
+            }
+        }
+
+        public bool RestoreIfCurrent(IAcerWmiTransport expected, IAcerWmiTransport previous)
+        {
+            lock (_swapGate)
+            {
+                if (!ReferenceEquals(_inner, expected))
+                    return false;
+                _inner = previous;
+                return true;
+            }
+        }
+
+        public bool IsHardwareSupported() => _inner.IsHardwareSupported();
+        public void InvalidateConnections() => _inner.InvalidateConnections();
+        public void InvalidateGaming() => _inner.InvalidateGaming();
+        public void InvalidateBattery() => _inner.InvalidateBattery();
+        public T ExecuteLocked<T>(Func<T> action) => _inner.ExecuteLocked(action);
+        public bool IsGamingAvailable() => _inner.IsGamingAvailable();
+        public bool InvokeGaming(string methodName, ulong input) => _inner.InvokeGaming(methodName, input);
+        public ulong? InvokeGamingRaw(string methodName, ulong input) => _inner.InvokeGamingRaw(methodName, input);
+        public bool TryInvokeGamingRaw(string methodName, ulong input, out ulong? output) =>
+            _inner.TryInvokeGamingRaw(methodName, input, out output);
+        public ulong? ReadGamingMethod(string methodName, uint input, bool logFailure = true) =>
+            _inner.ReadGamingMethod(methodName, input, logFailure);
+        public ulong? ReadGamingSensorRaw(uint address) => _inner.ReadGamingSensorRaw(address);
+        public ulong? ReadGamingScalar(string methodName, ulong input) => _inner.ReadGamingScalar(methodName, input);
+        public bool WriteGamingScalar(string methodName, ulong input) => _inner.WriteGamingScalar(methodName, input);
+        public bool WriteGamingArray(string methodName, byte[] input) => _inner.WriteGamingArray(methodName, input);
+        public byte[]? ReadGamingArray(string methodName) => _inner.ReadGamingArray(methodName);
+        public byte[]? ReadGamingArray(string methodName, bool logFailure, bool invalidateOnError) =>
+            _inner.ReadGamingArray(methodName, logFailure, invalidateOnError);
+        public bool GamingInputIsArray(string methodName) => _inner.GamingInputIsArray(methodName);
+        public string GamingInputShape(string methodName) => _inner.GamingInputShape(methodName);
+        public bool TryReadActionFunction(uint input, out ulong value) => _inner.TryReadActionFunction(input, out value);
+        public bool TryWriteActionFunction(ulong value) => _inner.TryWriteActionFunction(value);
+        public BatteryWriteResult TrySetBatteryHealthControl(byte batteryNo, byte functionMask, byte functionStatus) =>
+            _inner.TrySetBatteryHealthControl(batteryNo, functionMask, functionStatus);
+        public BatteryCalibrationStatusRaw? GetBatteryHealthControlStatus(byte batteryNo, byte functionQuery) =>
+            _inner.GetBatteryHealthControlStatus(batteryNo, functionQuery);
+        public WmiClassInfo ProbeGamingClass() => _inner.ProbeGamingClass();
+        public WmiClassInfo ProbeBatteryClass() => _inner.ProbeBatteryClass();
+        public bool TryGetClassMethods(string className, out string[] methods) =>
+            _inner.TryGetClassMethods(className, out methods);
+        public bool IsActionClassPresent() => _inner.IsActionClassPresent();
+        public string[] GetClassMethods(string className) => _inner.GetClassMethods(className);
+    }
 
     /// <summary>Where the backlight brightness can be set on this model.</summary>
     public enum KeyboardBacklightPath

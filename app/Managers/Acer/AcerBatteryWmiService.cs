@@ -15,6 +15,11 @@ internal sealed class AcerBatteryWmiService
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
     }
 
+    internal void ResetCacheForSimulation()
+    {
+        _batteryFailureLogged = false;
+    }
+
     public Task<bool> SetChargeLimitAsync(bool enable)
     {
         return Task.Run(() =>

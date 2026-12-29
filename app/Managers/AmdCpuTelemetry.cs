@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -208,6 +209,9 @@ public static class AmdCpuTelemetry
     /// </summary>
     public static AmdExtendedTelemetry ReadExtendedTelemetry()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.ReadSimulatedAmdExtendedTelemetry();
+
         var igpu = AmdIgpuTelemetry.ReadSample();
 
         if (!PawnIo.HasAmdCpu || PawnIo.IsAntiCheatPaused || !PawnIo.IsInstalled)
@@ -266,6 +270,9 @@ public static class AmdCpuTelemetry
     /// </summary>
     public static double ReadTemperatureOnly(int ecFallbackTempC)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.CpuTempC;
+
         if (!PawnIo.HasAmdCpu || PawnIo.IsAntiCheatPaused || !PawnIo.IsInstalled)
             return ecFallbackTempC;
 
@@ -295,6 +302,9 @@ public static class AmdCpuTelemetry
 
     public static CpuTelemetrySample ReadSample(int ecFallbackTempC)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.ReadSimulatedCpuSample(ecFallbackTempC);
+
         lock (Gate)
         {
             if (!PawnIo.HasAmdCpu || PawnIo.IsAntiCheatPaused || !PawnIo.IsInstalled)
@@ -519,6 +529,9 @@ public static class AmdCpuTelemetry
     /// <summary>Zero-driver CPU effective frequency estimate via Windows Processor Performance counter.</summary>
     public static int? ReadWindowsClockMhz()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.CpuClockMhz;
+
         lock (Gate) return ReadWindowsClockMhzLocked();
     }
 

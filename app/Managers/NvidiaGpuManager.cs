@@ -16,6 +16,7 @@ using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
 using NHelper.Localization;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -443,6 +444,9 @@ public class NvidiaGpuManager : IDisposable
     /// </summary>
     public bool TryGetClocks(out int core, out int memory, out string? error)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.TryGetGpuClocks(out core, out memory, out error);
+
         core = 0;
         memory = 0;
         error = null;
@@ -559,6 +563,15 @@ public class NvidiaGpuManager : IDisposable
                 {
                     result["gpuSleeping"] = true;
                     result["error"] = GpuSleepingDiagnosticError;
+                    return result;
+                }
+
+                if (SimulationRuntime.ActiveBackend is { } simDiag)
+                {
+                    result["simulated"] = true;
+                    result["nvapiInitialized"] = simDiag.Profile.HasDiscreteNvidiaGpu;
+                    result["coreOffsetMhz"] = simDiag.GpuCoreOffsetMhz;
+                    result["memoryOffsetMhz"] = simDiag.GpuMemoryOffsetMhz;
                     return result;
                 }
 
@@ -742,6 +755,9 @@ public class NvidiaGpuManager : IDisposable
 
     private string? GetNvmlDriverVersion()
     {
+        if (SimulationRuntime.IsActive)
+            return "566.36 (SIM)";
+
         lock (_gate)
         {
             if (_disposed || !_nvmlInitialized) return null;
@@ -803,6 +819,15 @@ public class NvidiaGpuManager : IDisposable
             {
                 error = Loc.Get("NH_GpuErrDisposed");
                 return false;
+            }
+
+            if (SimulationRuntime.ActiveBackend is { } sim)
+            {
+                if (!sim.TrySetGpuClocks(core, memory, source, out error))
+                    return false;
+                SettingsManager.Save(LastAppliedCoreKey, core);
+                SettingsManager.Save(LastAppliedMemoryKey, memory);
+                return true;
             }
 
             // An asleep dGPU is never woken by a write, not even an explicit APPLY. The user is
@@ -1371,10 +1396,13 @@ public class NvidiaGpuManager : IDisposable
             if (_disposed) return;
             _disposed = true;
 
-            try { NVIDIA.Unload(); } catch { }
-            if (_nvmlInitialized)
+            if (!SimulationRuntime.IsActive)
             {
-                try { NativeNvml.Shutdown(); } catch { }
+                try { NVIDIA.Unload(); } catch { }
+                if (_nvmlInitialized)
+                {
+                    try { NativeNvml.Shutdown(); } catch { }
+                }
             }
             _internalGpu = null;
             _nvmlInitialized = false;
@@ -1402,6 +1430,9 @@ public class NvidiaGpuManager : IDisposable
 
     public async Task<GpuTelemetry> GetNvmlTelemetryAsync(CancellationToken cancellationToken = default)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.ReadSimulatedGpuTelemetry();
+
         var telemetry = new GpuTelemetry();
 
         return await Task.Run(() =>

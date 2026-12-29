@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -62,6 +63,9 @@ public static class AcerServiceManager
 
     public static AcerServiceState GetState()
     {
+        if (SimulationRuntime.IsActive)
+            return new AcerServiceState(Array.Empty<AcerServiceInfo>(), false, BackupFilePath, null);
+
         List<AcerServiceInfo> services;
         try
         {
@@ -90,6 +94,9 @@ public static class AcerServiceManager
     /// <summary>Stops and disables every detected service, preserving the original state first.</summary>
     public static async Task<AcerServiceOperationResult> DisableAllAsync()
     {
+        if (SimulationRuntime.IsActive)
+            return new AcerServiceOperationResult(true, "[SIM] Acer services control disabled in simulation mode.", 0);
+
         await OperationGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -104,6 +111,9 @@ public static class AcerServiceManager
     /// <summary>Restores the start modes and running state captured by <see cref="DisableAllAsync"/>.</summary>
     public static async Task<AcerServiceOperationResult> RestoreAllAsync()
     {
+        if (SimulationRuntime.IsActive)
+            return new AcerServiceOperationResult(true, "[SIM] Acer services restore disabled in simulation mode.", 0);
+
         await OperationGate.WaitAsync().ConfigureAwait(false);
         try
         {

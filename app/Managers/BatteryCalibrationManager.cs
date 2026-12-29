@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Engine;
 using NHelper.Localization;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -281,14 +282,28 @@ public static class BatteryCalibrationManager
 
         try
         {
-            var ps = System.Windows.Forms.SystemInformation.PowerStatus;
-            var pct = (int)Math.Round(ps.BatteryLifePercent * 100f);
-            var online = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
+            int pct;
+            bool online;
+            bool charging;
             var power = SystemInfoManager.GetBatteryPowerTelemetry();
+            if (SimulationRuntime.ActiveBackend is { } sim)
+            {
+                pct = sim.BatteryPercent;
+                online = sim.IsAcOnline;
+                charging = sim.IsAcOnline && sim.BatteryPercent < 100;
+            }
+            else
+            {
+                var ps = System.Windows.Forms.SystemInformation.PowerStatus;
+                pct = (int)Math.Round(ps.BatteryLifePercent * 100f);
+                online = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online;
+                charging = power.Charging;
+            }
+
             var watts = power.Discharging
                 ? power.DischargeRateMw / 1000.0
-                : power.Charging ? power.ChargeRateMw / 1000.0 : 0.0;
-            return DescribeCalibrationProgress(running, pct, online, power.Charging, power.Discharging, watts);
+                : charging ? power.ChargeRateMw / 1000.0 : 0.0;
+            return DescribeCalibrationProgress(running, pct, online, charging, power.Discharging, watts);
         }
         catch
         {
@@ -723,6 +738,9 @@ public static class BatteryCalibrationManager
         if (_testOverrides?.IsAcOnline is { } overrideOnline)
             return overrideOnline();
 
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.IsAcOnline;
+
         return System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
                System.Windows.Forms.PowerLineStatus.Online;
     }
@@ -738,7 +756,9 @@ public static class BatteryCalibrationManager
             : AcerWmiManager.SetBatteryCalibrationAsync(enable);
 
     private static CpuPowerManager.IPowerSchemeBackend ResolvePowerSchemeBackend() =>
-        _testOverrides?.PowerSchemeBackend ?? CpuPowerManager.CreateDefaultBackend();
+        _testOverrides?.PowerSchemeBackend
+        ?? SimulationRuntime.ActiveBackend?.PowerSchemeBackend
+        ?? CpuPowerManager.CreateDefaultBackend();
 
     private static CpuPowerManager.IPowerBackupStore ResolvePowerBackupStore() =>
         _testOverrides?.PowerBackupStore ?? CpuPowerManager.CreateDefaultBackupStore();

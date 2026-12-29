@@ -262,7 +262,14 @@ internal static class AcerCapabilitiesProvider
         }
     }
 
+    internal static Func<(string? Manufacturer, string? Model, string? SystemFamily, string? Bios)>? IdentityReaderOverrideForSimulation { get; set; }
+
     public static void Invalidate()
+    {
+        lock (Gate) _cached = null;
+    }
+
+    internal static void InvalidateCacheForSimulation()
     {
         lock (Gate) _cached = null;
     }
@@ -428,6 +435,9 @@ internal static class AcerCapabilitiesProvider
 
     private static (string? Manufacturer, string? Model, string? SystemFamily, string? Bios) ReadIdentity()
     {
+        if (IdentityReaderOverrideForSimulation is { } simulationReader)
+            return simulationReader();
+
         string? manufacturer = null, model = null, systemFamily = null, bios = null;
 
         try

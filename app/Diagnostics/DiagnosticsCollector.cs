@@ -13,6 +13,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using NHelper.Managers;
+using NHelper.Simulation;
 
 namespace NHelper.Diagnostics;
 
@@ -60,6 +61,9 @@ public static class DiagnosticsCollector
         IProgress<string>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        if (SimulationRuntime.IsActive)
+            throw new InvalidOperationException("Diagnostics export is disabled in simulation mode to preserve host isolation.");
+
         Directory.CreateDirectory(OutputDirectory);
         CleanupOldTemporaryDirectories();
 

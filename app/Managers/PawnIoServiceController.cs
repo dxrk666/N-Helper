@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Helpers;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -40,6 +41,9 @@ public static class PawnIoServiceController
 
     public static PawnIoDriverState GetState()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.Smu.GetPawnIoDriverState(PawnIo.IsAntiCheatPaused);
+
         var paused = PawnIo.IsAntiCheatPaused;
         var raw = QueryRawServiceState();
         if (raw is null) return PawnIoDriverState.NotInstalled;
@@ -52,6 +56,15 @@ public static class PawnIoServiceController
 
     public static Task<PawnIoToggleResult> PauseForAntiCheatAsync() => Task.Run(async () =>
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            PawnIo.SetAntiCheatPaused(true);
+            sim.Smu.SetDriverRunning(false);
+            AppEvents.RaisePawnIoStateChanged();
+            return new PawnIoToggleResult(true, PawnIoDriverState.PausedForAntiCheat,
+                "[SIM SMU] PawnIO paused cleanly for Anti-Cheat Mode.");
+        }
+
         try
         {
             Logger.Info("PawnIO: engaging Anti-Cheat Mode (closing handles and stopping PawnIO driver).");
@@ -112,8 +125,19 @@ public static class PawnIoServiceController
         Action RaiseStateChanged,
         Func<PawnIoDriverState> GetState);
 
-    public static Task<PawnIoToggleResult> ResumeDriverAsync() =>
-        ResumeDriverCoreAsync(new ResumeDriverDependencies(
+    public static Task<PawnIoToggleResult> ResumeDriverAsync()
+    {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            sim.Smu.SetDriverRunning(true);
+            PawnIo.SetAntiCheatPaused(false);
+            AmdRyzenSmuManager.ResetVerificationCache();
+            AppEvents.RaisePawnIoStateChanged();
+            return Task.FromResult(new PawnIoToggleResult(true, PawnIoDriverState.Running,
+                "[SIM SMU] PawnIO resumed cleanly."));
+        }
+
+        return ResumeDriverCoreAsync(new ResumeDriverDependencies(
             QueryRawServiceState: QueryRawServiceState,
             StartService: () => StartService(TimeSpan.FromSeconds(5)),
             DelayAfterStartAsync: () => Task.Delay(150),
@@ -123,6 +147,7 @@ public static class PawnIoServiceController
             CloseAllChannels: PawnIo.CloseAllChannels,
             RaiseStateChanged: AppEvents.RaisePawnIoStateChanged,
             GetState: GetState));
+    }
 
     internal static Task<PawnIoToggleResult> ResumeDriverCoreAsync(ResumeDriverDependencies deps) => Task.Run(async () =>
     {

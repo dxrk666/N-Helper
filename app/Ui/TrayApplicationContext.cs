@@ -61,10 +61,15 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _osd = new OsdForm();
         _trayMenu = BuildTrayMenu();
+        var initialTip = _engine.IsSimulationMode && !string.IsNullOrWhiteSpace(_engine.SimulationTag)
+            ? $"{AppIdentity.ProductName} {_engine.SimulationTag}"
+            : AppIdentity.ProductName;
+        if (initialTip.Length > 63) initialTip = initialTip[..63];
+
         _trayIcon = new NotifyIcon
         {
             Visible = true,
-            Text = AppIdentity.ProductName,
+            Text = initialTip,
             ContextMenuStrip = _trayMenu
         };
         _trayIcon.MouseUp += OnTrayMouseUp;
@@ -100,6 +105,9 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void SetupSingleInstanceShowListener()
     {
+        if (_engine.IsSimulationMode)
+            return;
+
         try
         {
             _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppIdentity.ShowWindowEvent);
@@ -379,9 +387,12 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         var t = _engine.Telemetry;
         string modeLabel = LocalizeMode(profile);
+        string titlePrefix = _engine.IsSimulationMode && !string.IsNullOrWhiteSpace(_engine.SimulationTag)
+            ? _engine.SimulationTag!
+            : AppIdentity.ProductName;
         string tip = t.CpuTempC > 0
-            ? $"{AppIdentity.ProductName} · {modeLabel}\nCPU {t.CpuTempC}°C · GPU {(t.GpuSleepingD3 ? "D3" : $"{t.GpuTempC}°C")}"
-            : $"{AppIdentity.ProductName} · {modeLabel}";
+            ? $"{titlePrefix} · {modeLabel}\nCPU {t.CpuTempC}°C · GPU {(t.GpuSleepingD3 ? "D3" : $"{t.GpuTempC}°C")}"
+            : $"{titlePrefix} · {modeLabel}";
         tip = tip.Length > 63 ? tip[..63] : tip;
         if (!string.Equals(_trayIcon.Text, tip, StringComparison.Ordinal))
             _trayIcon.Text = tip;
@@ -423,7 +434,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         _exiting = true;
         HandleSessionEndedCore(
-            _engine.IsPreviewMode,
+            _engine.IsPreviewMode || _engine.IsSimulationMode,
             CrashGuard.MarkSessionEnded,
             () => KeepAwake.Apply(false, false),
             _engine.Dispose);

@@ -6,6 +6,7 @@ using NHelper.Diagnostics;
 using NHelper.Enums;
 using NHelper.Helpers;
 using NHelper.Managers;
+using NHelper.Simulation;
 
 namespace NHelper.Engine;
 
@@ -135,12 +136,26 @@ internal sealed class TelemetryPoller : IDisposable
     {
         int tick = Interlocked.Increment(ref _tickCount);
 
-        var power = SystemInformation.PowerStatus;
-        bool acNow = IsAcPowerOverrideForTest != null
-            ? IsAcPowerOverrideForTest()
-            : power.PowerLineStatus == PowerLineStatus.Online;
-        int batPct = Math.Clamp((int)Math.Round(power.BatteryLifePercent * 100f), 0, 100);
-        bool charging = (power.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
+        bool acNow;
+        int batPct;
+        bool charging;
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            acNow = IsAcPowerOverrideForTest != null
+                ? IsAcPowerOverrideForTest()
+                : sim.IsAcOnline;
+            batPct = Math.Clamp(sim.BatteryPercent, 0, 100);
+            charging = acNow && batPct < 100;
+        }
+        else
+        {
+            var power = SystemInformation.PowerStatus;
+            acNow = IsAcPowerOverrideForTest != null
+                ? IsAcPowerOverrideForTest()
+                : power.PowerLineStatus == PowerLineStatus.Online;
+            batPct = Math.Clamp((int)Math.Round(power.BatteryLifePercent * 100f), 0, 100);
+            charging = (power.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
+        }
         _host.UpdateAcPower(acNow);
 
         (int CpuTemp, int CpuRpm, int GpuTemp, int GpuRpm) ec = SkipExternalProbesForTest

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Windows.Forms;
 using NHelper.Diagnostics;
 using NHelper.Enums;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -42,6 +43,15 @@ internal static class CpuPowerCap
 
     private static readonly Dictionary<(PowerProfile Profile, bool Online), Limits> Learned = new();
     private static (Limits Now, Limits Ask)? _dipNoted;
+
+    internal static void ResetCacheForSimulation()
+    {
+        lock (Gate)
+        {
+            Learned.Clear();
+            _dipNoted = null;
+        }
+    }
 
     public readonly record struct Limits(int Pl1, int Pl2);
 
@@ -127,7 +137,8 @@ internal static class CpuPowerCap
     }
 
     private static bool IsOnline() =>
-        SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
+        SimulationRuntime.ActiveBackend?.IsAcOnline
+        ?? (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online);
 
     private static string MaxKey((PowerProfile Profile, bool Online) key) =>
         $"CpuPowerCapMax_{key.Profile}_{(key.Online ? "AC" : "DC")}";

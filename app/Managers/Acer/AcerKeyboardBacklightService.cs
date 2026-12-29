@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using NHelper.Diagnostics;
 using NHelper.Enums;
+using NHelper.Simulation;
 
 namespace NHelper.Managers.Acer;
 
@@ -67,7 +68,7 @@ internal sealed class AcerKeyboardBacklightService
         Func<int?>? nitroSense3RegistryHotkeyProvider = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
-        _sleep = sleep ?? Thread.Sleep;
+        _sleep = sleep ?? (static ms => { if (!SimulationRuntime.IsActive) Thread.Sleep(ms); });
         _hotkeyProvider = hotkeyProvider;
         _ecHidReadTimeout = ecHidReadTimeout;
         _ecHidWriteTimeout = ecHidWriteTimeout;
@@ -76,6 +77,16 @@ internal sealed class AcerKeyboardBacklightService
         _registryHotkeyProvider = registryHotkeyProvider;
         _nitroSense3RegistryHotkeyProvider = nitroSense3RegistryHotkeyProvider;
         _modelProvider = modelProvider;
+    }
+
+    internal void ResetCacheForSimulation()
+    {
+        _keyboardBrightnessLevels = DefaultKeyboardBrightnessLevels;
+        _keyboardBrightnessLevelsProbed = false;
+        BacklightLevelsUnverified = false;
+        BacklightLevelReadbackBlind = false;
+        _autoOffHotkeyCache = null;
+        _backlightTimeoutCache = null;
     }
 
     /// <summary>
@@ -703,6 +714,9 @@ internal sealed class AcerKeyboardBacklightService
 
     internal static int? ReadRegistryBacklightHotkey(string subKeyPath)
     {
+        if (SimulationRuntime.IsActive)
+            return null;
+
         try
         {
             using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(subKeyPath);

@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using NHelper.Diagnostics;
 using NHelper.Enums;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -237,6 +238,9 @@ public static class DisplayManager
     /// </summary>
     public static string? GetAdapterName()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.Profile.HasDiscreteNvidiaGpu ? sim.Profile.GpuName : "Integrated Graphics";
+
         var (name, _) = PrimaryAdapter();
         var cleaned = CleanAdapterName(name);
         return cleaned.Length == 0 ? null : cleaned;
@@ -268,6 +272,9 @@ public static class DisplayManager
     /// <summary>Attached displays, primary first. Empty when the desktop cannot be enumerated.</summary>
     public static IReadOnlyList<DisplayTarget> GetDisplays()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return [sim.GetSimulatedPrimaryDisplay()];
+
         var displays = new List<DisplayTarget>();
         try
         {
@@ -590,6 +597,9 @@ public static class DisplayManager
     /// </summary>
     public static int GetBitsPerColorChannel()
     {
+        if (SimulationRuntime.IsActive)
+            return 8;
+
         var (_, gdi) = PrimaryAdapter();
 
         try
@@ -703,6 +713,9 @@ public static class DisplayManager
 
     public static int GetPrimaryMaxRefreshRate()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.GetPrimaryMaxRefreshRate();
+
         var maxHz = 60;
         try
         {
@@ -734,6 +747,9 @@ public static class DisplayManager
     /// <summary>The refresh rate Windows is actually running right now on that display.</summary>
     public static int GetCurrentRefreshRate(string? gdiDeviceName = null)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.CurrentRefreshHz;
+
         try
         {
             var mode = new DEVMODEW { dmSize = (short)Marshal.SizeOf<DEVMODEW>() };
@@ -886,13 +902,15 @@ public static class DisplayManager
     }
 
     private static bool IsOnAc() =>
-        System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
-        System.Windows.Forms.PowerLineStatus.Online;
+        SimulationRuntime.ActiveBackend?.IsAcOnline ??
+        (System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
+         System.Windows.Forms.PowerLineStatus.Online);
 
     /// <summary>The GDI name behind a null/empty hint, so the primary display is the default.</summary>
     private static string ResolveGdi(string? gdiDeviceName)
     {
         if (!string.IsNullOrWhiteSpace(gdiDeviceName)) return gdiDeviceName;
+        if (SimulationRuntime.IsActive) return @"\\.\DISPLAY1";
 
         var (_, gdi) = PrimaryAdapter();
         return gdi ?? "";
@@ -1002,6 +1020,9 @@ public static class DisplayManager
 
     private static bool ApplyRefreshRate(DisplayTarget display, int targetHz, RefreshMode mode, bool persist = true)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.SetRefreshRate(display.GdiName, targetHz, mode, persist);
+
         try
         {
             Logger.Info($"Display: {display.GdiName} {mode} -> target {targetHz} Hz " +
@@ -1042,6 +1063,9 @@ public static class DisplayManager
 
     public static Dictionary<string, object?> GetDiagnosticsSnapshot()
     {
+        if (SimulationRuntime.IsActive)
+            return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) { ["simulated"] = true };
+
         var result = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         try
         {

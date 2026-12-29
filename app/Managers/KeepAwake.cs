@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -33,6 +34,8 @@ internal static class KeepAwake
     /// </summary>
     public static void Apply(bool keepDisplayAwake, bool keepSystemAwake = false)
     {
+        if (SimulationRuntime.IsActive) return;
+
         var wantSystem = keepDisplayAwake || keepSystemAwake;
         if (keepDisplayAwake == _displayOn && wantSystem == _systemOn) return;
 

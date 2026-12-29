@@ -188,7 +188,7 @@ public sealed class FansPowerForm : NForm
         _powerActions = powerActions ?? CreateDefaultPowerActions(engine);
         _editingProfile = engine.CurrentProfile;
         ShowInTaskbar = false;
-        Text = Loc.Get("NH_FansWindowTitle");
+        Text = FormatWindowTitle();
 
         // Build supported profile list from host laptop capabilities (excluding fan-locked modes)
         var allModes = new List<PowerProfile>();
@@ -1856,9 +1856,17 @@ public sealed class FansPowerForm : NForm
         if (_btnApplyCurves.Top != btnY) _btnApplyCurves.Top = btnY;
     }
 
+    private string FormatWindowTitle()
+    {
+        var baseTitle = Loc.Get("NH_FansWindowTitle");
+        return _engine.IsSimulationMode && !string.IsNullOrWhiteSpace(_engine.SimulationTag)
+            ? $"{baseTitle} {_engine.SimulationTag}"
+            : baseTitle;
+    }
+
     public void ApplyLocalization()
     {
-        Text = Loc.Get("NH_FansWindowTitle");
+        Text = FormatWindowTitle();
         _leftTabs.SetTabs(Loc.Get("NH_TabCpu"), Loc.Get("NH_TabGpu"), Loc.Get("NH_TabPawn"));
         UpdateCpuContextHeader();
 

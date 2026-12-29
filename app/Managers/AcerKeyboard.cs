@@ -60,6 +60,16 @@ public readonly record struct KeyboardColor(byte R, byte G, byte B)
 /// queries zone count via Report <c>0xA2</c> / <c>0xA3</c> (Usage <c>0x35</c>), and sizes
 /// feature report buffers dynamically from <c>FeatureReportByteLength</c> (at least 11 bytes).
 /// </summary>
+/// <summary>
+/// Minimal simulation seam for LightingHID (<c>0xFF5A</c>) discovery and feature writes
+/// so simulation sessions never enumerate real USB HID devices.
+/// </summary>
+internal interface ILightingHidSimulationBackend
+{
+    AcerKeyboard.CachedDeviceInfo? ProbeDevice();
+    bool SendFeature(byte[] packet, string operation);
+}
+
 internal static class AcerKeyboard
 {
     public const ushort UsagePage = 0xFF5A;
@@ -96,11 +106,59 @@ internal static class AcerKeyboard
     private static bool _probed;
     private static long _cacheGeneration;
     private static CachedDeviceInfo? _cachedDevice;
+    private static volatile ILightingHidSimulationBackend? _simulationBackend;
 
     internal static Action<int>? SleepOverride { get; set; }
     internal static Func<byte[], bool>? SendFeatureOverrideForTest { get; set; }
     internal static CachedDeviceInfo? CachedDeviceOverrideForTest { get; set; }
     internal static Func<CachedDeviceInfo?>? ProbeDeviceOverrideForTest { get; set; }
+
+    internal static void ResetForSimulation() => InvalidateCache();
+
+    internal static IDisposable UseSimulationBackend(ILightingHidSimulationBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ILightingHidSimulationBackend? previous;
+        lock (CacheGate)
+        {
+            previous = _simulationBackend;
+            _simulationBackend = backend;
+            _cacheGeneration++;
+            _probed = false;
+            _cachedDevice = null;
+        }
+        return new SimulationBackendScope(backend, previous);
+    }
+
+    private sealed class SimulationBackendScope : IDisposable
+    {
+        private readonly ILightingHidSimulationBackend _installed;
+        private readonly ILightingHidSimulationBackend? _previous;
+        private int _disposed;
+
+        public SimulationBackendScope(
+            ILightingHidSimulationBackend installed,
+            ILightingHidSimulationBackend? previous)
+        {
+            _installed = installed;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            lock (CacheGate)
+            {
+                if (ReferenceEquals(_simulationBackend, _installed))
+                    _simulationBackend = _previous;
+                _cacheGeneration++;
+                _probed = false;
+                _cachedDevice = null;
+            }
+        }
+    }
 
     /// <summary>Invalidates cached HID discovery metadata (call on resume or write errors).</summary>
     public static void InvalidateCache()
@@ -153,7 +211,11 @@ internal static class AcerKeyboard
             generation = _cacheGeneration;
         }
 
-        var discovered = (ProbeDeviceOverrideForTest ?? ProbeDevice)();
+        var discovered = ProbeDeviceOverrideForTest != null
+            ? ProbeDeviceOverrideForTest()
+            : _simulationBackend != null
+                ? _simulationBackend.ProbeDevice()
+                : ProbeDevice();
 
         lock (CacheGate)
         {
@@ -424,6 +486,20 @@ internal static class AcerKeyboard
             return allOk;
         }
 
+        if (_simulationBackend is { } simBackend)
+        {
+            var allOk = true;
+            for (var zone = 0; zone < zoneCount; zone++)
+            {
+                var color = zone < colors.Count ? colors[zone] : KeyboardColor.White;
+                var level = zone < brightness.Count ? brightness[zone] : 0;
+                var packet = BuildZoneColorPacket(zone, color, level, reportLength);
+                allOk &= simBackend.SendFeature(packet, $"SetZoneColors(zone={zone})");
+            }
+            if (!allOk) InvalidateCache();
+            return allOk;
+        }
+
         using var device = HidDevice.OpenPath(info.Path);
         if (device == null)
         {
@@ -522,6 +598,13 @@ internal static class AcerKeyboard
             return testOk;
         }
 
+        if (_simulationBackend is { } simBackend)
+        {
+            var simOk = simBackend.SendFeature(packet, operation);
+            if (!simOk) InvalidateCache();
+            return simOk;
+        }
+
         var info = GetCachedOrProbe();
         if (info == null)
             return false;
@@ -544,7 +627,17 @@ internal static class AcerKeyboard
         return ok;
     }
 
-    private static void Sleep(int ms) => (SleepOverride ?? Thread.Sleep)(ms);
+    private static void Sleep(int ms)
+    {
+        if (SleepOverride is { } custom)
+        {
+            custom(ms);
+            return;
+        }
+        if (_simulationBackend != null)
+            return;
+        Thread.Sleep(ms);
+    }
 
     internal static bool TryReadHidCaps<TCaps>(
         IntPtr preparsed,

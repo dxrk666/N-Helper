@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 using NHelper.Helpers;
 
 namespace NHelper.Managers;
@@ -45,6 +46,9 @@ public static class AmdIgpuTelemetry
     {
         get
         {
+            if (SimulationRuntime.ActiveBackend is { } sim)
+                return sim.Smu.IsAmdCpu;
+
             EnsureProbed();
             return !string.IsNullOrEmpty(_adapterName);
         }
@@ -52,6 +56,9 @@ public static class AmdIgpuTelemetry
 
     public static AmdIgpuSample? ReadSample()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.ReadSimulatedAmdIgpuSample();
+
         lock (Gate)
         {
             EnsureProbedLocked();

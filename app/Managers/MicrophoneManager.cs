@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -47,6 +48,9 @@ internal static class MicrophoneManager
     /// <summary>Every active capture endpoint, sorted the way Windows lists them.</summary>
     public static List<State> Enumerate()
     {
+        if (SimulationRuntime.IsActive)
+            return new List<State>();
+
         var result = new List<State>();
         var enumerator = Enumerator();
         if (enumerator is null) return result;
@@ -209,6 +213,9 @@ internal static class MicrophoneManager
 
     public static bool SetLevel(string id, double level)
     {
+        if (SimulationRuntime.IsActive)
+            return false;
+
         if (Volume(id) is not { } volume) return false;
 
         try
@@ -230,6 +237,9 @@ internal static class MicrophoneManager
 
     public static bool SetMute(string id, bool muted, Guid? eventContext = null)
     {
+        if (SimulationRuntime.IsActive)
+            return false;
+
         if (Volume(id) is not { } volume) return false;
 
         try

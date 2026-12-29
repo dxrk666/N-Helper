@@ -12,6 +12,7 @@ using NHelper.Localization;
 using NHelper.Managers;
 using NHelper.Managers.Acer;
 using NHelper.Managers.Lighting;
+using NHelper.Simulation;
 using NHelper.Ui;
 
 namespace NHelper.Engine;
@@ -118,6 +119,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private PowerProfile? _lastBlinkedMode;
 
     private readonly TelemetryPoller _telemetryPoller;
+    private Task _startupPipelineTask = Task.CompletedTask;
     private int _disposed;
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
@@ -155,7 +157,9 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
         else
         {
+            IsSimulationMode = SimulationRuntime.IsActive;
             ModelName = SafeGetModelName();
+            SimulationTag = IsSimulationMode ? SimulationRuntime.FormatTag(ModelName) : null;
             SupportedRefreshRates = LoadSupportedRefreshRates();
             var hw = SystemInfoManager.GetHardwareNames();
             CpuName = hw.CpuShort;
@@ -193,6 +197,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         new(hasNvidiaGpu);
 
     public bool IsPreviewMode => _previewMode;
+    public bool IsSimulationMode { get; }
+    public string? SimulationTag { get; }
     public IReadOnlyList<AcerServiceManager.AcerServiceInfo> PreviewAcerServices { get; private set; } = Array.Empty<AcerServiceManager.AcerServiceInfo>();
     public string ModelName { get; private set; } = "Acer Nitro";
     public string CpuName { get; private set; } = "CPU";
@@ -353,6 +359,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal long CalibrationStateVersionForTest => Volatile.Read(ref _calibrationStateVersion);
     internal void LoadSavedPreferencesForTest() => LoadSavedPreferences();
     internal Task RunStartupPipelineForTestAsync() => RunStartupPipelineAsync();
+    internal Task WaitForStartupPipelineForTestAsync() => _startupPipelineTask;
+    internal Task PollTelemetryOnceForTestAsync() => _telemetryPoller.PollHardwareOnceAsync();
     internal Task ApplyStartupHardwareForTestAsync() => ApplyStartupHardwareAsync();
     internal Task HandleResumeForTestAsync(CancellationToken token = default) => HandleResumeAsync(token, resumeDelayMs: 0);
     internal Func<IReadOnlyList<KeyboardColor>, int, bool>? SetRgbZoneColorsOverrideForTest { get; set; }
@@ -490,18 +498,21 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     {
         if (_previewMode) return;
 
-        Logger.Info($"Engine: starting {AppIdentity.ProductName} on {ModelName}.");
+        Logger.Info($"Engine: starting {AppIdentity.ProductName} on {ModelName}{(IsSimulationMode ? " [SIMULATION]" : "")}.");
         HotkeyDefaults.EnsureSeeded();
 
-        try
+        if (!IsSimulationMode)
         {
-            RecoveredCrashDomains = CrashGuard.CheckAndRecoverOnBoot();
-            if (RecoveredCrashDomains != TuningDomains.None)
-                Logger.Warn($"CrashGuard: recovered dirty tuning domains after unexpected reboot ({RecoveredCrashDomains}).");
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("CrashGuard: boot check failed.", ex);
+            try
+            {
+                RecoveredCrashDomains = CrashGuard.CheckAndRecoverOnBoot();
+                if (RecoveredCrashDomains != TuningDomains.None)
+                    Logger.Warn($"CrashGuard: recovered dirty tuning domains after unexpected reboot ({RecoveredCrashDomains}).");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("CrashGuard: boot check failed.", ex);
+            }
         }
 
         if (HasNvidiaGpu)
@@ -509,19 +520,22 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         LoadSavedPreferences();
         ReadInitialDisplayState();
 
-        // Start hardware/firmware input hooks, global hotkeys, system power watcher, and mic pin guard
-        _inputEvents.Start(IsAcPower, WinKeyLocked);
+        if (!IsSimulationMode)
+        {
+            // Start hardware/firmware input hooks, global hotkeys, system power watcher, and mic pin guard
+            _inputEvents.Start(IsAcPower, WinKeyLocked);
 
-        // Start per-app process watcher and push-based Auto Anti-Cheat coordinator
-        _appProfiles.Start();
-        _antiCheat.Start();
+            // Start per-app process watcher and push-based Auto Anti-Cheat coordinator
+            _appProfiles.Start();
+            _antiCheat.Start();
 
-        // Apply Keep Awake state on UI thread
-        KeepAwakeRequested?.Invoke(KeepAwakeEnabled, false);
+            // Apply Keep Awake state on UI thread
+            KeepAwakeRequested?.Invoke(KeepAwakeEnabled, false);
+        }
 
         // Run ordered startup pipeline: EC initial state (only when unsaved) -> apply startup
         // tuning under _powerGate -> secondary hardware probes outside _powerGate.
-        _ = Task.Run(RunStartupPipelineAsync);
+        _startupPipelineTask = Task.Run(RunStartupPipelineAsync);
 
         // Start 1.5s telemetry + fan curve loop
         _telemetryPoller.Start();
@@ -590,7 +604,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     private void LoadSavedPreferences()
     {
-        IsAcPower = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
+        IsAcPower = SimulationRuntime.ActiveBackend?.IsAcOnline
+            ?? (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online);
         _inputEvents.SyncAcOnline(IsAcPower);
 
         int rawSavedMode = SettingsManager.Get("LastPowerProfile", -1);
@@ -1070,7 +1085,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             await ApplyEffectiveFanModeLockedAsync(
                 appliedProfile,
                 trigger: "startup",
-                settleDelayMs: SkipHostSideEffectsForTest ? 0 : PowerModeFanSettleMs).ConfigureAwait(false);
+                settleDelayMs: (SkipHostSideEffectsForTest || IsSimulationMode) ? 0 : PowerModeFanSettleMs).ConfigureAwait(false);
 
             if (!SkipHostSideEffectsForTest)
             {
@@ -1472,7 +1487,10 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
             Interlocked.Exchange(ref _lastEcModeSwitchTickMs, CurrentMonotonicMs());
             modeApplied = true;
 
-            await ApplyEffectiveFanModeLockedAsync(clamped, trigger, settleDelayMs: PowerModeFanSettleMs).ConfigureAwait(false);
+            await ApplyEffectiveFanModeLockedAsync(
+                clamped,
+                trigger,
+                settleDelayMs: IsSimulationMode ? 0 : PowerModeFanSettleMs).ConfigureAwait(false);
 
             if (!SkipHostSideEffectsForTest)
                 await ApplyPowerModeAuxiliaryHardwareLockedAsync(clamped, trigger).ConfigureAwait(false);
@@ -2774,9 +2792,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         return true;
     }
 
-    public void EnforceMicPins() => _inputEvents.EnforceMicPins();
+    public void EnforceMicPins()
+    {
+        if (IsSimulationMode) return;
+        _inputEvents.EnforceMicPins();
+    }
 
-    public void RefreshMicWatcher() => _inputEvents.RefreshMicWatcher();
+    public void RefreshMicWatcher()
+    {
+        if (IsSimulationMode) return;
+        _inputEvents.RefreshMicWatcher();
+    }
 
     public void SetAntiThrottle(bool enabled, int thresholdC)
     {
@@ -3865,7 +3891,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 await Task.Delay(resumeDelayMs, token).ConfigureAwait(false);
             bool online = SkipHostSideEffectsForTest
                 ? IsAcPower
-                : SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
+                : SimulationRuntime.ActiveBackend?.IsAcOnline
+                  ?? (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online);
             _inputEvents.SyncAcOnline(online);
             IsAcPower = online;
 
@@ -3909,7 +3936,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
                 await ApplyEffectiveFanModeLockedAsync(
                     clamped,
                     trigger: "resume",
-                    settleDelayMs: SkipHostSideEffectsForTest ? 0 : PowerModeFanSettleMs).ConfigureAwait(false);
+                    settleDelayMs: (SkipHostSideEffectsForTest || IsSimulationMode) ? 0 : PowerModeFanSettleMs).ConfigureAwait(false);
 
                 if (!SkipHostSideEffectsForTest)
                 {
@@ -4260,9 +4287,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
-    public void RefreshNitroKeyInterception() => _inputEvents.RefreshNitroKeyInterception();
+    public void RefreshNitroKeyInterception()
+    {
+        if (IsSimulationMode) return;
+        _inputEvents.RefreshNitroKeyInterception();
+    }
 
-    public void RegisterHotkeys() => _inputEvents.RegisterHotkeys();
+    public void RegisterHotkeys()
+    {
+        if (IsSimulationMode) return;
+        _inputEvents.RegisterHotkeys();
+    }
 
     private void RestoreLightingOnResume()
     {
@@ -4443,9 +4478,12 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
         LoadSavedPreferences();
         SyncOverlayAfterImport(prevOverlay);
-        _inputEvents.RegisterHotkeys();
-        _inputEvents.RefreshNitroKeyInterception();
-        _appProfiles.RestartWatcher();
+        if (!IsSimulationMode)
+        {
+            _inputEvents.RegisterHotkeys();
+            _inputEvents.RefreshNitroKeyInterception();
+            _appProfiles.RestartWatcher();
+        }
         StateChanged?.Invoke();
     }
 
@@ -4537,7 +4575,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
 
         // 5. Mark CrashGuard clean and dispose watchers/hooks/GPU manager (never dispose gates or _cts)
-        if (!_previewMode)
+        if (!_previewMode && !IsSimulationMode)
         {
             try { CrashGuard.MarkCleanOnManualTrayExit(); } catch { }
         }

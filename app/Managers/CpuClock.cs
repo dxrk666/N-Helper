@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -27,7 +28,11 @@ internal static class CpuClock
     /// <summary>False once Windows has shown no counter or no nominal clock; unchanged until then.</summary>
     public static bool Supported
     {
-        get { lock (Gate) return !_unavailable && NominalMhz() > 0; }
+        get
+        {
+            if (SimulationRuntime.IsActive) return true;
+            lock (Gate) return !_unavailable && NominalMhz() > 0;
+        }
     }
 
     /// <summary>
@@ -36,6 +41,12 @@ internal static class CpuClock
     /// </summary>
     public static bool TryRead(out double megahertz)
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+        {
+            megahertz = sim.CpuClockMhz;
+            return true;
+        }
+
         megahertz = 0;
 
         lock (Gate)

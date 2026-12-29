@@ -9,6 +9,7 @@ using System.Management;
 using System.Runtime.InteropServices;
 using NHelper.Diagnostics;
 using NHelper.Localization;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -28,10 +29,28 @@ internal static class BootLogo
     private const long MaxBytes = 8 * 1024 * 1024;
 
     private static readonly object LogoLock = new();
-    private static readonly Lazy<bool> Probe = new(ReadSupport);
+    private static readonly object SupportGate = new();
+    private static bool? _cachedSupported;
 
     /// <summary>SMBIOS record 0x0D, or the BIOS switch answering 0/1.</summary>
-    public static bool IsSupported => Probe.Value;
+    public static bool IsSupported
+    {
+        get
+        {
+            lock (SupportGate)
+            {
+                return _cachedSupported ??= ReadSupport();
+            }
+        }
+    }
+
+    internal static void ResetCacheForSimulation()
+    {
+        lock (SupportGate)
+        {
+            _cachedSupported = null;
+        }
+    }
 
     /// <summary>The picture in use, or null while Acer's logo shows.</summary>
     public static (string Name, byte[]? Data)? Read()
@@ -72,6 +91,12 @@ internal static class BootLogo
         if (!userInitiated)
         {
             error = Loc.Get("NH_BootLogoUserActionRequired");
+            return false;
+        }
+
+        if (SimulationRuntime.IsActive)
+        {
+            error = "Boot logo disk writes are disabled in simulation mode.";
             return false;
         }
 
@@ -426,6 +451,9 @@ internal static class BootLogo
     /// <summary>The EFI system partition as a volume path, never a drive letter.</summary>
     private static string? FindPartition()
     {
+        if (SimulationRuntime.IsActive)
+            return null;
+
         const string esp = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}";
         try
         {

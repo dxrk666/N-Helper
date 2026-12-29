@@ -10,6 +10,7 @@ using System.Xml.Linq;
 using System.Xml;
 using Microsoft.Win32;
 using NHelper.Diagnostics;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -49,7 +50,9 @@ public static class SystemInfoManager
     /// would make a percentage meaningless.
     /// </summary>
     public static BatteryHealthInfo? GetBatteryHealth() =>
-        ReadBatteryClassDriver() ?? ReadBatteryClasses() ?? ReadBatteryReport();
+        SimulationRuntime.ActiveBackend is { } sim
+            ? sim.GetSimulatedBatteryHealth()
+            : ReadBatteryClassDriver() ?? ReadBatteryClasses() ?? ReadBatteryReport();
 
     /// <summary>
     /// Windows' battery class driver: <c>IOCTL_BATTERY_QUERY_INFORMATION</c> on the battery device
@@ -223,6 +226,9 @@ public static class SystemInfoManager
 
     public static string GetSystemModel()
     {
+        if (SimulationRuntime.ActiveProfile is { } simProfile)
+            return simProfile.ModelName;
+
         if (_cachedModel != null) return _cachedModel;
         try
         {
@@ -249,6 +255,9 @@ public static class SystemInfoManager
     /// </summary>
     public static BatteryPowerTelemetry GetBatteryPowerTelemetry()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.GetSimulatedBatteryPowerTelemetry();
+
         lock (BatteryPowerGate)
         {
             try
@@ -297,6 +306,9 @@ public static class SystemInfoManager
     /// </summary>
     public static Dictionary<string, object?> GetDiagnosticsSnapshot()
     {
+        if (SimulationRuntime.IsActive)
+            return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) { ["simulated"] = true };
+
         var result = GetHardwareSnapshot();
         var batteryPower = GetBatteryPowerTelemetry();
         result["batteryPower"] = new Dictionary<string, object?>
@@ -486,6 +498,9 @@ public static class SystemInfoManager
     /// </summary>
     public static HardwareNames GetHardwareNames()
     {
+        if (SimulationRuntime.ActiveBackend is { } sim)
+            return sim.GetSimulatedHardwareNames();
+
         if (_cachedHardwareNames != null) return _cachedHardwareNames;
 
         string rawCpu = ReadRawCpuName();

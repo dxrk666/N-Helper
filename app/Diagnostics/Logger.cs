@@ -25,11 +25,25 @@ public static class Logger
     private static volatile string _role = "app";
     private static volatile bool _suppressFileOutput;
     private static volatile string? _logDirectoryOverride;
+    private static volatile string? _simulationTag;
+    private static volatile Action<string>? _simulationLogSink;
 
     internal static bool SuppressFileOutput
     {
         get => _suppressFileOutput;
         set => _suppressFileOutput = value;
+    }
+
+    internal static string? SimulationTag
+    {
+        get => _simulationTag;
+        set => _simulationTag = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    internal static Action<string>? SimulationLogSink
+    {
+        get => _simulationLogSink;
+        set => _simulationLogSink = value;
     }
 
     internal static string? LogDirectoryOverride
@@ -91,6 +105,40 @@ public static class Logger
 
     private static void Write(string level, string message, Exception? exception)
     {
+        var sink = _simulationLogSink;
+        var simTag = _simulationTag;
+
+        if (_suppressFileOutput && sink == null) return;
+
+        var lineBuilder = new StringBuilder()
+            .Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"))
+            .Append(" [").Append(level).Append("] [")
+            .Append(_role).Append(':').Append(Environment.ProcessId).Append("] ");
+
+        if (!string.IsNullOrEmpty(simTag))
+        {
+            if (simTag.StartsWith('[') && simTag.EndsWith(']'))
+                lineBuilder.Append(simTag).Append(' ');
+            else
+                lineBuilder.Append('[').Append(simTag).Append("] ");
+        }
+
+        lineBuilder.Append(message);
+
+        if (exception != null)
+        {
+            lineBuilder.AppendLine();
+            lineBuilder.Append(exception);
+        }
+
+        var formatted = lineBuilder.ToString();
+
+        if (sink != null)
+        {
+            try { sink(formatted); }
+            catch { }
+        }
+
         if (_suppressFileOutput) return;
 
         try
@@ -107,20 +155,7 @@ public static class Logger
                 try
                 {
                     RotateIfNeeded(logDir, logPath);
-
-                    var line = new StringBuilder()
-                        .Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"))
-                        .Append(" [").Append(level).Append("] [")
-                        .Append(_role).Append(':').Append(Environment.ProcessId).Append("] ")
-                        .Append(message);
-
-                    if (exception != null)
-                    {
-                        line.AppendLine();
-                        line.Append(exception);
-                    }
-
-                    File.AppendAllText(logPath, line.AppendLine().ToString(), new UTF8Encoding(false));
+                    File.AppendAllText(logPath, formatted + Environment.NewLine, new UTF8Encoding(false));
                 }
                 finally
                 {

@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -8,13 +11,24 @@ using NHelper.Diagnostics;
 using NHelper.Engine;
 using NHelper.Localization;
 using NHelper.Managers;
+using NHelper.Simulation;
 using NHelper.Ui;
 
 namespace NHelper;
 
 internal static class Program
 {
+    private const int AttachParentProcess = -1;
+    private const int StdOutputHandle = -11;
+    private const int StdErrorHandle = -12;
+
     private static Mutex? _instanceMutex;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AttachConsole(int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
 
     internal static bool ShouldStartMinimized(string[]? args)
     {
@@ -31,6 +45,134 @@ internal static class Program
         }
 
         return false;
+    }
+
+    internal static bool TryParseOptionValue(string[]? args, string flagName, out bool flagPresent, out string? value)
+    {
+        flagPresent = false;
+        value = null;
+        if (args == null || args.Length == 0)
+            return false;
+
+        var prefix = flagName + "=";
+        for (int i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.Equals(arg, flagName, StringComparison.OrdinalIgnoreCase))
+            {
+                flagPresent = true;
+                if (i + 1 < args.Length && !string.IsNullOrWhiteSpace(args[i + 1]))
+                {
+                    value = args[i + 1];
+                    return true;
+                }
+                return false;
+            }
+
+            if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                flagPresent = true;
+                var inlineVal = arg.Substring(prefix.Length);
+                if (!string.IsNullOrWhiteSpace(inlineVal))
+                {
+                    value = inlineVal;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryParseSmokeIniDirs(string[]? args, out List<string> iniDirs, out string? error) =>
+        TryParseRepeatablePathOption(args, "--ini-dir", "Missing directory path after", out iniDirs, out error);
+
+    internal static bool TryParseSmokeReplayZips(string[]? args, out List<string> replayZips, out string? error) =>
+        TryParseRepeatablePathOption(args, "--replay-zip", "Missing ZIP path after", out replayZips, out error);
+
+    private static bool TryParseRepeatablePathOption(
+        string[]? args,
+        string flag,
+        string missingPrefixError,
+        out List<string> values,
+        out string? error)
+    {
+        values = new List<string>();
+        error = null;
+        if (args == null || args.Length == 0)
+            return true;
+
+        var prefix = flag + "=";
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.Equals(arg, flag, StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
+                {
+                    error = $"{missingPrefixError} {flag}.";
+                    return false;
+                }
+                values.Add(args[++i]);
+            }
+            else if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var path = arg.Substring(prefix.Length);
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    error = $"{missingPrefixError} {prefix}.";
+                    return false;
+                }
+                values.Add(path);
+            }
+        }
+
+        return true;
+    }
+
+    private static void EnsureConsoleAttachedIfInteractive()
+    {
+        var stdOut = GetStdHandle(StdOutputHandle);
+        var stdErr = GetStdHandle(StdErrorHandle);
+        bool hasValidStdOut = stdOut != IntPtr.Zero && stdOut != new IntPtr(-1);
+        bool hasValidStdErr = stdErr != IntPtr.Zero && stdErr != new IntPtr(-1);
+
+        if ((!hasValidStdOut && !hasValidStdErr) || !Console.IsOutputRedirected)
+            AttachConsole(AttachParentProcess);
+
+        try { Console.OutputEncoding = Encoding.UTF8; }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static void WireUnhandledExceptionHandlers()
+    {
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            Logger.Error("Unhandled exception.", e.ExceptionObject as Exception);
+        Application.ThreadException += (_, e) =>
+            Logger.Error("UI thread exception.", e.Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            try { Logger.Error("Unobserved task exception.", e.Exception); }
+            catch { }
+            e.SetObserved();
+        };
+    }
+
+    private static void RunInteractiveSimulation(SimulationProfile profile, bool startMinimized)
+    {
+        using var session = new SimulationSession(profile);
+        Logger.Initialize("nhelper");
+        WireUnhandledExceptionHandlers();
+
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+
+        using var engine = new NHelperEngine(previewMode: false);
+        using var context = new TrayApplicationContext(engine, startMinimized);
+        Application.Run(context);
     }
 
     [STAThread]
@@ -86,21 +228,109 @@ internal static class Program
             return;
         }
 
-        Logger.Initialize("nhelper");
-        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-            Logger.Error("Unhandled exception.", e.ExceptionObject as Exception);
-        Application.ThreadException += (_, e) =>
-            Logger.Error("UI thread exception.", e.Exception);
-        TaskScheduler.UnobservedTaskException += (_, e) =>
+        // 5. Simulation CLI modes (isolated in-memory hardware emulation; skips host mutex & startup task sync)
+        if (args.Any(a => string.Equals(a, "--simulate-smoke", StringComparison.OrdinalIgnoreCase)))
         {
-            try { Logger.Error("Unobserved task exception.", e.Exception); }
-            catch { }
-            e.SetObserved();
-        };
+            EnsureConsoleAttachedIfInteractive();
+            if (!TryParseSmokeIniDirs(args, out var iniDirs, out var parseError) ||
+                !TryParseSmokeReplayZips(args, out var replayZips, out parseError))
+            {
+                Console.Error.WriteLine($"Error: {parseError}");
+                Console.Error.Flush();
+                Environment.ExitCode = 2;
+                return;
+            }
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            Environment.ExitCode = SimulationSmokeRunner.Run(iniDirs, replayZips, Console.Out, Console.Error);
+            Console.Out.Flush();
+            Console.Error.Flush();
+            return;
+        }
 
         bool startMinimized = ShouldStartMinimized(args);
 
-        // 5. Single-instance enforcement: wake existing popup if already running (unless launched minimized)
+        if (TryParseOptionValue(args, "--simulate", out bool simFlag, out var simModelId) || simFlag)
+        {
+            if (string.IsNullOrWhiteSpace(simModelId) || !SimulationCatalog.TryGet(simModelId, out var simProfile) || simProfile == null)
+            {
+                EnsureConsoleAttachedIfInteractive();
+                var label = string.IsNullOrWhiteSpace(simModelId) ? "<missing>" : simModelId;
+                Console.Error.WriteLine($"Error: unknown simulation model '{label}'.");
+                Console.Error.WriteLine($"Available model IDs: {string.Join(", ", SimulationCatalog.GetIds())}");
+                Console.Error.Flush();
+                Environment.ExitCode = 2;
+                return;
+            }
+
+            RunInteractiveSimulation(simProfile, startMinimized);
+            return;
+        }
+
+        if (TryParseOptionValue(args, "--simulate-ini", out bool simIniFlag, out var simIniPath) || simIniFlag)
+        {
+            if (string.IsNullOrWhiteSpace(simIniPath))
+            {
+                EnsureConsoleAttachedIfInteractive();
+                Console.Error.WriteLine("Error: --simulate-ini requires a path to an Acer NitroSense/PredatorSense .ini file.");
+                Console.Error.Flush();
+                Environment.ExitCode = 2;
+                return;
+            }
+
+            SimulationProfile iniProfile;
+            try
+            {
+                iniProfile = NitroSenseIniProfileLoader.LoadFile(simIniPath);
+            }
+            catch (Exception ex)
+            {
+                EnsureConsoleAttachedIfInteractive();
+                Console.Error.WriteLine($"Error: failed to load simulation INI '{simIniPath}': {ex.Message}");
+                Console.Error.Flush();
+                Environment.ExitCode = 2;
+                return;
+            }
+
+            RunInteractiveSimulation(iniProfile, startMinimized);
+            return;
+        }
+
+        if (TryParseOptionValue(args, "--replay", out bool replayFlag, out var replayZipPath) || replayFlag)
+        {
+            if (string.IsNullOrWhiteSpace(replayZipPath))
+            {
+                EnsureConsoleAttachedIfInteractive();
+                Console.Error.WriteLine("Error: --replay requires a path to an N-Helper diagnostics .zip archive.");
+                Console.Error.Flush();
+                Environment.ExitCode = 2;
+                return;
+            }
+
+            SimulationProfile replayProfile;
+            try
+            {
+                replayProfile = DiagnosticZipProfileLoader.LoadZip(replayZipPath);
+            }
+            catch (Exception ex)
+            {
+                EnsureConsoleAttachedIfInteractive();
+                Console.Error.WriteLine($"Error: failed to load replay diagnostics ZIP '{replayZipPath}': {ex.Message}");
+                Console.Error.Flush();
+                Environment.ExitCode = 2;
+                return;
+            }
+
+            RunInteractiveSimulation(replayProfile, startMinimized);
+            return;
+        }
+
+        Logger.Initialize("nhelper");
+        WireUnhandledExceptionHandlers();
+
+        // 6. Single-instance enforcement: wake existing popup if already running (unless launched minimized)
         _instanceMutex = new Mutex(true, AppIdentity.SingleInstanceMutex, out bool createdNew);
         if (!createdNew)
         {
@@ -122,7 +352,7 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
-        // 6. Keep scheduled task executable path and arguments in sync if startup is enabled
+        // 7. Keep scheduled task executable path and arguments in sync if startup is enabled
         try
         {
             var exePath = Environment.ProcessPath ?? Application.ExecutablePath;

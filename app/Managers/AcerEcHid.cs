@@ -33,6 +33,24 @@ internal readonly record struct EcHidDynamicPowerStatus(
     ushort? UsbCAdapter);
 
 /// <summary>
+/// Minimal transport seam for Acer EC HID operations so simulation sessions never touch
+/// SetupAPI, Configuration Manager, HidD, or <c>CreateFileW</c>.
+/// </summary>
+internal interface IAcerEcHidTransport
+{
+    EcHidInfo? Probe();
+    PowerProfile? GetMode();
+    bool SetMode(PowerProfile profile);
+    (int Brightness, int TimeoutSeconds)? GetKeyboardBacklight();
+    bool SetKeyboardBacklight(int brightness, int timeoutSeconds);
+    bool SetKeyboardBacklight(int brightness, bool autoOff) =>
+        SetKeyboardBacklight(brightness, autoOff ? 30 : 0);
+    EcHidDynamicPowerStatus? ReadDynamicPowerStatus();
+    IReadOnlyList<AcerEcHid.HidSummary> ListDiagnosticDevices() => Array.Empty<AcerEcHid.HidSummary>();
+    IReadOnlyList<AcerEcHid.HidSummary> ListGamingInterfaces() => Array.Empty<AcerEcHid.HidSummary>();
+}
+
+/// <summary>
 /// The embedded controller's HID feature-report interface: how Acer's own software, and OpenSense,
 /// actually change the operating mode on 2024+ Nitro/Predator models.
 ///
@@ -89,10 +107,78 @@ internal sealed class AcerEcHid : IDisposable
     private static readonly PowerProfile[] ModeOrder =
         { PowerProfile.Eco, PowerProfile.Quiet, PowerProfile.Balanced, PowerProfile.Performance, PowerProfile.Turbo };
 
-    private readonly SafeFileHandle _handle;
+    private static readonly object SimulationGate = new();
+    private static volatile IAcerEcHidTransport? _simulationTransport;
+
+    internal static IDisposable UseTransportForSimulation(IAcerEcHidTransport transport)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        IAcerEcHidTransport? previous;
+        lock (SimulationGate)
+        {
+            previous = _simulationTransport;
+            _simulationTransport = transport;
+        }
+        return new SimulationTransportScope(transport, previous);
+    }
+
+    private sealed class SimulationTransportScope : IDisposable
+    {
+        private readonly IAcerEcHidTransport _installed;
+        private readonly IAcerEcHidTransport? _previous;
+        private int _disposed;
+
+        public SimulationTransportScope(IAcerEcHidTransport installed, IAcerEcHidTransport? previous)
+        {
+            _installed = installed;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            lock (SimulationGate)
+            {
+                if (ReferenceEquals(_simulationTransport, _installed))
+                    _simulationTransport = _previous;
+            }
+        }
+    }
+
+    private readonly SafeFileHandle? _handle;
     private readonly Mutex? _lock;
     private readonly int _reportLength;
     private readonly byte[] _reply;
+    private readonly IAcerEcHidTransport? _simTransport;
+
+    private AcerEcHid(
+        IAcerEcHidTransport simTransport,
+        EcHidInfo info,
+        IReadOnlyList<PowerProfile>? knownModes)
+    {
+        _simTransport = simTransport;
+        _handle = null;
+        _lock = null;
+        _reportLength = Math.Max(info.FeatureLength, MinimumReportLength);
+        _reply = Array.Empty<byte>();
+
+        DevicePath = info.DevicePath;
+        VendorId = info.VendorId;
+        ProductId = info.ProductId;
+        UsagePage = info.UsagePage;
+        Usage = info.Usage;
+        FeatureLength = info.FeatureLength;
+        Version = info.Version;
+        Capability = info.Capability;
+        Modes = knownModes is { Count: > 0 } ? knownModes : info.Modes;
+        BatteryBoost = info.BatteryBoost;
+        Adapter = info.Adapter;
+        OverclockProfiles = info.OverclockProfiles;
+        ModeLimit = info.ModeLimit;
+        UsbCAdapter = info.UsbCAdapter;
+    }
 
     private AcerEcHid(
         SafeFileHandle handle,
@@ -189,6 +275,9 @@ internal sealed class AcerEcHid : IDisposable
     public static EcHidDynamicPowerStatus? ReadDynamicPowerStatuses(EcHidInfo existing)
     {
         ArgumentNullException.ThrowIfNull(existing);
+        if (_simulationTransport is { } sim)
+            return sim.ReadDynamicPowerStatus();
+
         using var hid = OpenInternal(existing.Modes, existing.Version);
         if (hid is null) return null;
 
@@ -204,6 +293,9 @@ internal sealed class AcerEcHid : IDisposable
     /// <summary>Reads what the interface offers and closes it; null when this model has none.</summary>
     public static EcHidInfo? Probe()
     {
+        if (_simulationTransport is { } sim)
+            return sim.Probe();
+
         using var hid = OpenInternal(null);
         return hid is null
             ? null
@@ -224,6 +316,9 @@ internal sealed class AcerEcHid : IDisposable
     /// </summary>
     public static IReadOnlyList<HidSummary> ListDiagnosticDevices()
     {
+        if (_simulationTransport is { } sim)
+            return sim.ListDiagnosticDevices();
+
         var devices = new List<HidSummary>();
 
         foreach (var path in HidInterop.DevicePaths())
@@ -251,7 +346,8 @@ internal sealed class AcerEcHid : IDisposable
     /// is where the Nitro key arrives on the models that do not send it as a keystroke, so its
     /// presence says whether a hook alone could ever see the key there.
     /// </summary>
-    public static IReadOnlyList<HidSummary> ListGamingInterfaces() => ListByUsagePage(GamingUsagePage);
+    public static IReadOnlyList<HidSummary> ListGamingInterfaces() =>
+        _simulationTransport is { } sim ? sim.ListGamingInterfaces() : ListByUsagePage(GamingUsagePage);
 
     private static IReadOnlyList<HidSummary> ListByUsagePage(ushort usagePage)
     {
@@ -276,6 +372,12 @@ internal sealed class AcerEcHid : IDisposable
         IReadOnlyList<PowerProfile>? knownModes,
         string? knownVersion = null)
     {
+        if (_simulationTransport is { } sim)
+        {
+            var simInfo = sim.Probe();
+            return simInfo is null ? null : new AcerEcHid(sim, simInfo, knownModes);
+        }
+
         foreach (var path in HidInterop.DevicePaths())
         {
             var handle = HidInterop.Open(path);
@@ -304,6 +406,9 @@ internal sealed class AcerEcHid : IDisposable
     /// <summary>The mode the controller reports; null when it did not answer.</summary>
     public PowerProfile? ReadMode()
     {
+        if (_simTransport is not null)
+            return _simTransport.GetMode();
+
         if (Exchange(CommandMode, FunctionGet) is not { } reply) return null;
         return ModeFromValue(Byte(reply.Data, 4));
     }
@@ -314,6 +419,9 @@ internal sealed class AcerEcHid : IDisposable
     /// </summary>
     public bool WriteMode(PowerProfile mode)
     {
+        if (_simTransport is not null)
+            return ValueFor(mode) != null && _simTransport.SetMode(mode);
+
         var value = ValueFor(mode);
         if (value == null) return false;
 
@@ -328,6 +436,9 @@ internal sealed class AcerEcHid : IDisposable
     public (int Brightness, int TimeoutSeconds)? ReadBacklightTimeout()
     {
         if (!SupportsBacklight) return null;
+        if (_simTransport is not null)
+            return _simTransport.GetKeyboardBacklight();
+
         if (Exchange(CommandDevice, FunctionGet, KeyboardBacklight) is not { } reply) return null;
 
         // The reply repeats the device id at data[5], then 1, brightness and timeout.
@@ -339,6 +450,8 @@ internal sealed class AcerEcHid : IDisposable
     public bool WriteBacklightTimeout(int brightness, int timeoutSeconds)
     {
         if (!SupportsBacklight) return false;
+        if (_simTransport is not null)
+            return _simTransport.SetKeyboardBacklight(brightness, timeoutSeconds);
 
         var data = new byte[7];
         data[0] = KeyboardBacklight;
@@ -436,6 +549,8 @@ internal sealed class AcerEcHid : IDisposable
     /// </summary>
     private Reply? Exchange(ushort command, byte function, params byte[] data)
     {
+        if (_handle is null) return null;
+
         var request = BuildRequest(command, function, data, _reportLength);
 
         for (var attempt = 0; attempt < Attempts; attempt++)
@@ -524,7 +639,7 @@ internal sealed class AcerEcHid : IDisposable
 
     public void Dispose()
     {
-        _handle.Dispose();
+        _handle?.Dispose();
         _lock?.Dispose();
     }
 

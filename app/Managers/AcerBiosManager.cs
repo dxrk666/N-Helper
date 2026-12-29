@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using NHelper.Diagnostics;
 using NHelper.Localization;
+using NHelper.Simulation;
 
 namespace NHelper.Managers;
 
@@ -241,6 +242,9 @@ public static partial class AcerBiosManager
 
     public static BiosReadSnapshot ReadSettings()
     {
+        if (SimulationRuntime.IsActive)
+            return new BiosReadSnapshot(false, Array.Empty<BiosSetting>(), "BIOS WMI access is disabled in simulation mode.");
+
         lock (Gate)
         {
             try
@@ -294,6 +298,9 @@ public static partial class AcerBiosManager
 
     public static BiosWriteOutcome SetSetting(string name, string value, string password = "")
     {
+        if (SimulationRuntime.IsActive)
+            return new BiosWriteOutcome(BiosChangeResult.NotAllowed, "BIOS WMI writes are disabled in simulation mode.");
+
         var risk = RiskOf(name);
         if (!Allows(risk))
             return new BiosWriteOutcome(BiosChangeResult.NotAllowed,
@@ -359,6 +366,9 @@ public static partial class AcerBiosManager
         Func<string, string, bool> confirmPrompt,
         string password = "")
     {
+        if (SimulationRuntime.IsActive)
+            return Task.FromResult(new BiosWriteOutcome(BiosChangeResult.NotAllowed, "BIOS WMI writes are disabled in simulation mode."));
+
         ArgumentNullException.ThrowIfNull(confirmPrompt);
         if (!Allows(BiosRisk.Dangerous))
             return Task.FromResult(new BiosWriteOutcome(BiosChangeResult.NotAllowed,
@@ -376,6 +386,9 @@ public static partial class AcerBiosManager
 
     public static BiosWriteOutcome LoadDefaults(string password = "", bool bitlockerWarningConfirmed = false)
     {
+        if (SimulationRuntime.IsActive)
+            return new BiosWriteOutcome(BiosChangeResult.NotAllowed, "BIOS WMI writes are disabled in simulation mode.");
+
         if (!Allows(BiosRisk.Dangerous))
             return new BiosWriteOutcome(BiosChangeResult.NotAllowed,
                 Loc.IsRussian

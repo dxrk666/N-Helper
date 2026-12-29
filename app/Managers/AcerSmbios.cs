@@ -159,9 +159,14 @@ public sealed record AcerSmbios(
                $"hotkey functions {HotkeyFunctions.Count}{acInfo}";
     }
 
+    internal static Func<AcerSmbios>? ReadOverrideForSimulation { get; set; }
+
     /// <summary>Reads the tables Windows was given at boot; empty when they are unavailable.</summary>
     public static AcerSmbios Read()
     {
+        if (ReadOverrideForSimulation is { } simulationReader)
+            return simulationReader();
+
         try
         {
             var size = GetSystemFirmwareTable(RawSmbios, 0, null, 0);
