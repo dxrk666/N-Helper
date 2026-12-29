@@ -76,6 +76,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private readonly object _fanLogGate = new();
     private readonly object _calibrationTelemetryGate = new();
     private readonly object _winLockGate = new();
+    private readonly object _winLockIoGate = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _cpuCurveCache = new();
     private readonly Dictionary<PowerProfile, List<FanPoint>> _gpuCurveCache = new();
     private string _fanRampPreset = FanRamp.Balanced;
@@ -86,6 +87,8 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     private (int CpuPct, int GpuPct)? _lastAppliedAntiThrottleSpeeds;
     private bool _softwareWinKeyLocked;
     private bool _hardwareWinKeyLocked;
+    private bool? _hardwareWinLockSupported;
+    private string _pendingTogglePopupSource = "toggle";
     private int _hardwareWinLockSyncRunning;
     private volatile string? _pendingHardwareWinLockSyncSource;
     private int _popupUiSyncRunning;
@@ -259,6 +262,14 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
     internal bool HardwareWinKeyLocked
     {
         get { lock (_winLockGate) return _hardwareWinKeyLocked; }
+    }
+    internal bool SoftwareWinKeyLocked
+    {
+        get { lock (_winLockGate) return _softwareWinKeyLocked; }
+    }
+    internal bool? HardwareWinLockSupportedForTest
+    {
+        get { lock (_winLockGate) return _hardwareWinLockSupported; }
     }
     public bool OverlayEnabled { get; private set; }
     public bool OsdToastsEnabled { get; private set; } = true;
@@ -594,6 +605,7 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         {
             _softwareWinKeyLocked = state.WinKeyLocked;
             _hardwareWinKeyLocked = false;
+            _hardwareWinLockSupported = null;
             WinKeyLocked = state.WinKeyLocked;
         }
         OverlayEnabled = state.OverlayEnabled;
@@ -2501,76 +2513,162 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         }
     }
 
+    private bool? TryReadHardwareWinLock(Func<bool?>? readerOverride, string source = "winlock")
+    {
+        try
+        {
+            if (readerOverride != null)
+                return readerOverride();
+            if (GetHardwareWinLockOverrideForTest != null)
+                return GetHardwareWinLockOverrideForTest();
+            if (!SkipHostSideEffectsForTest && !_previewMode)
+                return AcerWmiManager.GetHardwareWinLock();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Engine: hardware WinLock read failed (source={source}).", ex);
+            return null;
+        }
+    }
+
+    private bool TryWriteHardwareWinLock(bool locked)
+    {
+        try
+        {
+            return SetHardwareWinLockOverrideForTest != null
+                ? SetHardwareWinLockOverrideForTest(locked)
+                : (!_previewMode && !SkipHostSideEffectsForTest && AcerWmiManager.SetHardwareWinLock(locked));
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Engine: SetHardwareWinLock({locked}) failed with an exception.", ex);
+            return false;
+        }
+    }
+
     public void SetWinKeyLock(bool locked, bool showOsd = true)
     {
-        bool wasHardwareLocked;
-        lock (_winLockGate)
+        string? osdSubtitle;
+
+        lock (_winLockIoGate)
         {
-            wasHardwareLocked = _hardwareWinKeyLocked;
-        }
-
-        if (!locked && wasHardwareLocked)
-        {
-            bool hwUnlocked = false;
-            try
+            if (_previewMode && GetHardwareWinLockOverrideForTest == null && SetHardwareWinLockOverrideForTest == null)
             {
-                hwUnlocked = SetHardwareWinLockOverrideForTest != null
-                    ? SetHardwareWinLockOverrideForTest(false)
-                    : (!_previewMode && !SkipHostSideEffectsForTest && AcerWmiManager.SetHardwareWinLock(false));
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn("Engine: SetHardwareWinLock(false) failed with an exception.", ex);
-                hwUnlocked = false;
-            }
-
-            bool effective;
-            lock (_winLockGate)
-            {
-                _softwareWinKeyLocked = false;
-                if (hwUnlocked)
-                    _hardwareWinKeyLocked = false;
-                effective = _softwareWinKeyLocked || _hardwareWinKeyLocked;
-                WinKeyLocked = effective;
-            }
-
-            _inputEvents.SetWinKeyLocked(effective);
-            StateChanged?.Invoke();
-
-            if (!hwUnlocked)
-            {
-                Logger.Warn("Engine: firmware refused or does not support unlocking hardware WinLock; keeping WinKeyLocked=True.");
-                if (showOsd && OsdToastsEnabled)
+                lock (_winLockGate)
                 {
-                    EmitStatusOsd(
-                        Loc.Get("NH_OsdWinLockTitle"),
-                        Loc.Get("NH_OsdWinLockHardwareLocked"));
+                    _softwareWinKeyLocked = locked;
+                    _hardwareWinKeyLocked = false;
+                    WinKeyLocked = locked;
+                }
+
+                _inputEvents.SetWinKeyLocked(locked);
+                Logger.Info($"WinLock: software -> {(locked ? "locked" : "unlocked")}");
+                osdSubtitle = locked ? Loc.Get("NH_OsdWinLockOn") : Loc.Get("NH_OsdWinLockOff");
+            }
+            else
+            {
+                bool? hwSupported;
+                bool wasHardwareLocked;
+                lock (_winLockGate)
+                {
+                    hwSupported = _hardwareWinLockSupported;
+                    wasHardwareLocked = _hardwareWinKeyLocked;
+                }
+
+                if (hwSupported == null && SetHardwareWinLockOverrideForTest == null)
+                {
+                    var probed = TryReadHardwareWinLock(null, "winlock-probe");
+                    lock (_winLockGate)
+                    {
+                        _hardwareWinLockSupported = probed.HasValue;
+                        if (probed.HasValue)
+                        {
+                            _hardwareWinKeyLocked = probed.Value;
+                            wasHardwareLocked = probed.Value;
+                        }
+                        hwSupported = _hardwareWinLockSupported;
+                    }
+                }
+
+                bool useHardwarePath = SetHardwareWinLockOverrideForTest != null
+                    || hwSupported == true
+                    || wasHardwareLocked;
+
+                bool handledByHardware = false;
+                osdSubtitle = null;
+
+                if (useHardwarePath)
+                {
+                    bool hwOk = TryWriteHardwareWinLock(locked);
+                    if (hwOk)
+                    {
+                        bool verified = locked;
+                        if (SetHardwareWinLockOverrideForTest == null)
+                        {
+                            var readback = TryReadHardwareWinLock(null, "winlock-verify");
+                            if (readback.HasValue)
+                            {
+                                if (readback.Value != locked)
+                                {
+                                    Logger.Warn(
+                                        $"WinLock: hardware write({locked}) succeeded but readback returned {readback.Value}.");
+                                }
+                                verified = readback.Value;
+                            }
+                        }
+
+                        lock (_winLockGate)
+                        {
+                            _hardwareWinLockSupported = true;
+                            _hardwareWinKeyLocked = verified;
+                            _softwareWinKeyLocked = false;
+                            WinKeyLocked = verified;
+                        }
+
+                        _inputEvents.SetWinKeyLocked(false);
+                        Logger.Info($"WinLock: hardware -> {(verified ? "locked" : "unlocked")}");
+                        osdSubtitle = verified ? Loc.Get("NH_OsdWinLockOn") : Loc.Get("NH_OsdWinLockOff");
+                        handledByHardware = true;
+                    }
+                    else if (!locked && wasHardwareLocked)
+                    {
+                        lock (_winLockGate)
+                        {
+                            _softwareWinKeyLocked = false;
+                            WinKeyLocked = true;
+                        }
+
+                        _inputEvents.SetWinKeyLocked(false);
+                        Logger.Warn("WinLock: hardware -> unlock refused by firmware; keeping WinKeyLocked=True.");
+                        osdSubtitle = Loc.Get("NH_OsdWinLockHardwareLocked");
+                        handledByHardware = true;
+                    }
+                }
+
+                if (!handledByHardware)
+                {
+                    bool nextEffective;
+                    bool swLocked;
+                    lock (_winLockGate)
+                    {
+                        _softwareWinKeyLocked = locked;
+                        swLocked = _softwareWinKeyLocked;
+                        nextEffective = swLocked || _hardwareWinKeyLocked;
+                        WinKeyLocked = nextEffective;
+                    }
+
+                    _inputEvents.SetWinKeyLocked(swLocked);
+                    Logger.Info($"WinLock: software -> {(nextEffective ? "locked" : "unlocked")}");
+                    osdSubtitle = nextEffective ? Loc.Get("NH_OsdWinLockOn") : Loc.Get("NH_OsdWinLockOff");
                 }
             }
-            else if (showOsd && OsdToastsEnabled)
-            {
-                EmitStatusOsd(
-                    Loc.Get("NH_OsdWinLockTitle"),
-                    Loc.Get("NH_OsdWinLockOff"));
-            }
-
-            return;
         }
 
-        bool nextEffective;
-        lock (_winLockGate)
+        SafeInvokeStateChanged();
+        if (showOsd && OsdToastsEnabled && osdSubtitle != null)
         {
-            _softwareWinKeyLocked = locked;
-            nextEffective = _softwareWinKeyLocked || _hardwareWinKeyLocked;
-            WinKeyLocked = nextEffective;
-        }
-        _inputEvents.SetWinKeyLocked(nextEffective);
-        StateChanged?.Invoke();
-        if (showOsd && OsdToastsEnabled)
-        {
-            EmitStatusOsd(
-                Loc.Get("NH_OsdWinLockTitle"),
-                nextEffective ? Loc.Get("NH_OsdWinLockOn") : Loc.Get("NH_OsdWinLockOff"));
+            EmitStatusOsd(Loc.Get("NH_OsdWinLockTitle"), osdSubtitle);
         }
     }
 
@@ -2582,45 +2680,48 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
         if (IsDisposed || _stopToken.IsCancellationRequested)
             return false;
 
-        bool? hwLocked;
-        try
+        bool changed = false;
+        lock (_winLockIoGate)
         {
-            if (readerOverride != null)
-                hwLocked = readerOverride();
-            else if (GetHardwareWinLockOverrideForTest != null)
-                hwLocked = GetHardwareWinLockOverrideForTest();
-            else if (!SkipHostSideEffectsForTest && !_previewMode)
-                hwLocked = AcerWmiManager.GetHardwareWinLock();
-            else
-                hwLocked = null;
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"Engine: read-only hardware WinLock sync failed (source={source}).", ex);
-            return false;
-        }
+            if (IsDisposed || _stopToken.IsCancellationRequested)
+                return false;
 
-        if (!hwLocked.HasValue)
-            return false;
+            var hwLocked = TryReadHardwareWinLock(readerOverride, source);
+            if (!hwLocked.HasValue)
+            {
+                if (readerOverride == null && GetHardwareWinLockOverrideForTest == null)
+                {
+                    lock (_winLockGate)
+                    {
+                        _hardwareWinLockSupported = false;
+                    }
+                }
+                return false;
+            }
 
-        bool effective;
-        bool swLocked;
-        bool changed;
-        lock (_winLockGate)
-        {
-            _hardwareWinKeyLocked = hwLocked.Value;
-            swLocked = _softwareWinKeyLocked;
-            effective = swLocked || _hardwareWinKeyLocked;
-            changed = WinKeyLocked != effective;
+            bool effective;
+            bool swHookNeeded;
+            lock (_winLockGate)
+            {
+                _hardwareWinLockSupported = true;
+                _hardwareWinKeyLocked = hwLocked.Value;
+                effective = _softwareWinKeyLocked || _hardwareWinKeyLocked;
+                changed = WinKeyLocked != effective;
+                if (changed)
+                    WinKeyLocked = effective;
+                swHookNeeded = _softwareWinKeyLocked;
+            }
+
+            _inputEvents.SetWinKeyLocked(swHookNeeded);
             if (changed)
-                WinKeyLocked = effective;
+            {
+                Logger.Info($"WinLock: hardware -> {(effective ? "locked" : "unlocked")} (synced, source={source}).");
+            }
         }
 
         if (!changed)
             return false;
 
-        _inputEvents.SetWinKeyLocked(effective);
-        Logger.Info($"Engine: synced hardware WinLock -> {(effective ? "ON" : "OFF")} (hw={hwLocked.Value}, sw={swLocked}, source={source}).");
         SafeInvokeStateChanged();
         return true;
     }
@@ -3452,7 +3553,17 @@ public sealed class NHelperEngine : IAppProfileHost, ITelemetryHost, IInputEvent
 
     void IAppProfileHost.NotifyStateChanged() => StateChanged?.Invoke();
 
-    void IInputEventsHost.RequestToggleMainPopup() => ToggleMainPopupRequested?.Invoke();
+    void IInputEventsHost.RequestToggleMainPopup() =>
+        ((IInputEventsHost)this).RequestToggleMainPopup("toggle");
+
+    void IInputEventsHost.RequestToggleMainPopup(string source)
+    {
+        Volatile.Write(ref _pendingTogglePopupSource, string.IsNullOrWhiteSpace(source) ? "toggle" : source);
+        ToggleMainPopupRequested?.Invoke();
+    }
+
+    internal string ConsumeTogglePopupSource() =>
+        Interlocked.Exchange(ref _pendingTogglePopupSource, "toggle");
 
     void IInputEventsHost.RequestStatusOsd(string title, string? subtitle) =>
         EmitStatusOsd(title, subtitle, OsdBadgeKind.Default);

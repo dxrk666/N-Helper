@@ -35,6 +35,7 @@ internal interface IInputEventsHost
     void SetOverlayEnabled(bool enabled);
     void SetWinKeyLock(bool locked, bool showOsd);
     void RequestToggleMainPopup();
+    void RequestToggleMainPopup(string source) => RequestToggleMainPopup();
     void RequestStatusOsd(string title, string? subtitle);
     void RequestStatusOsd(string title, string? subtitle, OsdBadgeKind badge);
     void HandleSystemResume();
@@ -399,7 +400,7 @@ internal sealed class InputEventsCoordinator : IDisposable
             return true;
         }
 
-        _host.RequestToggleMainPopup();
+        _host.RequestToggleMainPopup("nitro-key");
         return true;
     }
 
@@ -538,7 +539,7 @@ internal sealed class InputEventsCoordinator : IDisposable
         switch (id)
         {
             case NHelperEngine.HotkeyIdDashboard:
-                _host.RequestToggleMainPopup();
+                _host.RequestToggleMainPopup("hotkey");
                 break;
             case NHelperEngine.HotkeyIdOverlay:
                 _host.SetOverlayEnabled(!_host.OverlayEnabled);

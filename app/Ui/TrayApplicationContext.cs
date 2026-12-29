@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -22,6 +23,33 @@ namespace NHelper.Ui;
 /// </summary>
 public sealed class TrayApplicationContext : ApplicationContext
 {
+    internal const int DeactivateToggleGuardMs = 250;
+
+    internal enum PopupToggleAction
+    {
+        Show,
+        Hide,
+        SuppressRecentDeactivate
+    }
+
+    internal static PopupToggleAction ResolvePopupToggleAction(
+        bool popupVisible,
+        DateTime lastDeactivatedHideUtc,
+        DateTime nowUtc,
+        int deactivateGuardMs = DeactivateToggleGuardMs)
+    {
+        if (popupVisible)
+            return PopupToggleAction.Hide;
+
+        if (lastDeactivatedHideUtc != DateTime.MinValue)
+        {
+            var elapsed = nowUtc - lastDeactivatedHideUtc;
+            if (elapsed >= TimeSpan.Zero && elapsed < TimeSpan.FromMilliseconds(deactivateGuardMs))
+                return PopupToggleAction.SuppressRecentDeactivate;
+        }
+
+        return PopupToggleAction.Show;
+    }
     private readonly NHelperEngine _engine;
     private readonly NotifyIcon _trayIcon;
     private readonly ContextMenuStrip _trayMenu;
@@ -58,6 +86,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         // Hidden control guarantees BeginInvoke marshaling on the WinForms UI thread even before any Form opens.
         _uiMarshal = new Control();
         _uiMarshal.CreateControl();
+        _ = _uiMarshal.Handle;
 
         _osd = new OsdForm();
         _trayMenu = BuildTrayMenu();
@@ -102,6 +131,23 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     internal bool HasMainPopup => _mainPopup is { IsDisposed: false };
     internal bool IsMainPopupVisible => _mainPopup is { IsDisposed: false, Visible: true };
+    internal MainPopupForm? MainPopupForTest => _mainPopup;
+    internal Func<IntPtr, bool>? IsWindowVisibleOverrideForTest { get; set; }
+    internal Action<IntPtr, int>? ShowWindowOverrideForTest { get; set; }
+    internal void ToggleMainPopupForTest(string source = "nitro-key") => ToggleMainPopup(source);
+
+    private bool CheckWindowVisible(IntPtr hWnd) =>
+        IsWindowVisibleOverrideForTest != null
+            ? IsWindowVisibleOverrideForTest(hWnd)
+            : IsWindowVisible(hWnd);
+
+    private void InvokeShowWindow(IntPtr hWnd, int nCmdShow)
+    {
+        if (ShowWindowOverrideForTest != null)
+            ShowWindowOverrideForTest(hWnd, nCmdShow);
+        else
+            ShowWindow(hWnd, nCmdShow);
+    }
 
     private void SetupSingleInstanceShowListener()
     {
@@ -133,18 +179,57 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             return;
         }
-        ToggleMainPopup();
+        ToggleMainPopup("tray");
     }
 
-    private void ToggleMainPopup()
+    private void ToggleMainPopup(string source = "tray")
     {
-        if (_mainPopup is { IsDisposed: false, Visible: true })
+        if (_exiting) return;
+        bool hasPopup = _mainPopup != null;
+        bool? disposed = _mainPopup?.IsDisposed;
+        bool? formVisible = _mainPopup is { IsDisposed: false } p1 ? p1.Visible : null;
+        bool? hasHandle = _mainPopup is { IsDisposed: false } p2 ? p2.IsHandleCreated : null;
+        IntPtr hWnd = _mainPopup is { IsDisposed: false, IsHandleCreated: true } p3 ? p3.Handle : IntPtr.Zero;
+        bool isWindowVisible = hWnd != IntPtr.Zero && CheckWindowVisible(hWnd);
+        bool popupVisible = _mainPopup is { IsDisposed: false } && (hWnd != IntPtr.Zero ? isWindowVisible : formVisible == true);
+        DateTime nowUtc = DateTime.UtcNow;
+        var lastDeactivatedHideUtc = _mainPopup is { IsDisposed: false }
+            ? _mainPopup.LastDeactivatedHideUtc
+            : DateTime.MinValue;
+        string msSinceDeactivate = lastDeactivatedHideUtc == DateTime.MinValue
+            ? "none"
+            : ((long)(nowUtc - lastDeactivatedHideUtc).TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+        string stateDiag =
+            $"hasPopup={hasPopup}, disposed={(disposed?.ToString() ?? "null")}, visible={(formVisible?.ToString() ?? "null")}, hwnd={(hasHandle?.ToString() ?? "null")}, isWindowVisible={isWindowVisible}, msSinceDeactivate={msSinceDeactivate}";
+        bool isNitroKey = string.Equals(source, "nitro-key", StringComparison.OrdinalIgnoreCase);
+
+        switch (ResolvePopupToggleAction(popupVisible, lastDeactivatedHideUtc, nowUtc))
         {
-            _mainPopup.CancelFadeInAndResetOpacity();
-            _mainPopup.Hide();
-            return;
+            case PopupToggleAction.Hide:
+                Logger.Info(isNitroKey
+                    ? $"Nitro key: toggling popup -> hide [{stateDiag}]"
+                    : $"Popup ({source}): toggling -> hide [{stateDiag}]");
+                _mainPopup!.CancelFadeInAndResetOpacity();
+                _mainPopup.Hide();
+                if (hWnd != IntPtr.Zero && (formVisible != true || CheckWindowVisible(hWnd)))
+                    InvokeShowWindow(hWnd, SwHide);
+                return;
+
+            case PopupToggleAction.SuppressRecentDeactivate:
+                Logger.Info(isNitroKey
+                    ? $"Nitro key: toggling popup -> hide (suppressed reopen after recent deactivate) [{stateDiag}]"
+                    : $"Popup ({source}): toggling -> hide (suppressed reopen after recent deactivate) [{stateDiag}]");
+                return;
+
+            default:
+                Logger.Info(isNitroKey
+                    ? $"Nitro key: toggling popup -> show [{stateDiag}]"
+                    : $"Popup ({source}): toggling -> show [{stateDiag}]");
+                if (_mainPopup is { IsDisposed: false, Visible: true } && hWnd != IntPtr.Zero && !isWindowVisible)
+                    _mainPopup.Hide();
+                ShowMainPopup();
+                return;
         }
-        ShowMainPopup();
     }
 
     private void ShowMainPopup()
@@ -162,12 +247,13 @@ public sealed class TrayApplicationContext : ApplicationContext
                 openExtraAtTab: tab => OpenExtraForm(tab));
         }
 
-        _mainPopup.RefreshFromEngine(refreshStartup: true);
+        _mainPopup.RefreshFromEngine(refreshStartup: false);
         _mainPopup.PositionNearTray();
         _mainPopup.HoldOpenBriefly(400);
         _mainPopup.PrepareForFadeInIfEnabled();
 
         WindowActivationHelper.BringToForeground(_mainPopup);
+        _mainPopup.RefreshAsyncStateOnPopupShown();
     }
 
     private bool HasSecondaryWindowActive()
@@ -412,7 +498,11 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void OnStateChanged() => RunOnUi(() => { RebuildTrayMenu(force: false); RefreshTrayIcon(force: false); });
     private void OnModeOsdRequested(PowerProfile mode, string? sub) => RunOnUi(() => _osd.ShowMode(mode, sub));
     private void OnRichStatusOsdRequested(string title, string? sub, OsdBadgeKind badge) => RunOnUi(() => _osd.ShowStatus(title, sub, badge));
-    private void OnToggleMainPopupRequested() => RunOnUi(ToggleMainPopup);
+    private void OnToggleMainPopupRequested()
+    {
+        var source = _engine.ConsumeTogglePopupSource();
+        RunOnUi(() => ToggleMainPopup(source));
+    }
     private void OnToggleOverlayRequested(bool enabled) => RunOnUi(() => SetOverlayVisible(enabled));
     private void OnRefreshOverlayRequested() => RunOnUi(() => _overlay?.RefreshFromSettings());
     private void OnKeepAwakeRequested(bool disp, bool sys) => RunOnUi(() => KeepAwake.Apply(disp, sys));
@@ -427,7 +517,10 @@ public sealed class TrayApplicationContext : ApplicationContext
             if (_uiMarshal.InvokeRequired) _uiMarshal.BeginInvoke(action);
             else action();
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Logger.Warn("Tray: UI marshal action failed.", ex);
+        }
     }
 
     private void OnSessionEnded(object? sender, SessionEndedEventArgs e)
@@ -513,6 +606,16 @@ public sealed class TrayApplicationContext : ApplicationContext
             CleanupResources();
         base.Dispose(disposing);
     }
+
+    private const int SwHide = 0;
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);

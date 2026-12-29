@@ -8,6 +8,7 @@ using System.Threading;
 using System.Windows.Forms;
 using NHelper.Diagnostics;
 using NHelper.Helpers;
+using NHelper.Simulation;
 
 namespace NHelper.Hooks;
 
@@ -60,6 +61,9 @@ public partial class NitroKeyHook : IDisposable
     internal const ushort RiKeyE0 = 0x0002;
     internal const ushort LegacyBacklightUpMakeCode = 0x6F;
     internal const ushort LegacyBacklightDownMakeCode = 0x70;
+    internal const ushort NitroKeyMakeCode = 0x75;
+    private const uint WM_QUIT = 0x0012;
+    private const uint PmNoRemove = 0x0000;
     private const uint RidevInputSink = 0x00000100;
     private const uint RidevRemove = 0x00000001;
     private const ushort GenericDesktopPage = 0x01;
@@ -77,10 +81,19 @@ public partial class NitroKeyHook : IDisposable
     private readonly HidReportWindow? _window;
     private readonly bool _rawKeyboardRegistered;
     private readonly byte[] _rawInputBuffer = new byte[4096];
-    private readonly KeyEventDebouncer _nitroKeyDebouncer = new(HookDebounceMs);
+    private readonly KeyEventDebouncer _nitroKeyDebouncer;
     private readonly HashSet<uint> _suppressedWinKeys = new();
     private readonly HashSet<uint> _passedDownWinKeys = new();
-    private volatile bool _disposed;
+    private Thread? _hookThread;
+    private uint _hookThreadId;
+    private ManualResetEventSlim? _hookReady;
+    private int _disposedState;
+
+    private bool IsDisposed => Volatile.Read(ref _disposedState) != 0;
+
+    internal bool IsHookThreadAliveForTest => _hookThread?.IsAlive ?? false;
+    internal uint HookThreadIdForTest => Volatile.Read(ref _hookThreadId);
+    internal bool IsHookInstalledForTest => Volatile.Read(ref _hookID) != IntPtr.Zero;
 
     public event EventHandler? NitroKeyPressed;
     public event EventHandler? ModeKeyPressed;
@@ -149,14 +162,22 @@ public partial class NitroKeyHook : IDisposable
     private static readonly FrozenSet<uint> NitroScanCodes = new[] { 117u, 175u, 236u }.ToFrozenSet();
 
     public NitroKeyHook()
+        : this(installOsHooks: !SimulationRuntime.IsActive, clockMs: null)
     {
+    }
+
+    internal NitroKeyHook(bool installOsHooks, Func<long>? clockMs = null)
+    {
+        _nitroKeyDebouncer = new KeyEventDebouncer(HookDebounceMs, clockMs);
         _proc = HookCallback;
-        _hookID = SetHook(_proc);
-        if (_hookID == IntPtr.Zero)
-            Logger.Warn($"Nitro key: SetWindowsHookEx failed (error {Marshal.GetLastWin32Error()}).");
+
+        if (!installOsHooks)
+            return;
+
+        StartHookThread();
 
         // Raw input needs a window to deliver to; a message-only one costs nothing and never shows.
-        // Created on the tray's UI thread, which is where the messages are then pumped.
+        // Created on the caller's thread, which is where the messages are then pumped.
         try
         {
             _window = new HidReportWindow(this);
@@ -198,25 +219,117 @@ public partial class NitroKeyHook : IDisposable
         }
     }
 
+    private void StartHookThread()
+    {
+        _hookReady = new ManualResetEventSlim(false);
+        _hookThread = new Thread(HookThreadMain)
+        {
+            Name = "NHelper.NitroKeyHook",
+            IsBackground = true
+        };
+        _hookThread.Start();
+        try
+        {
+            _hookReady.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void HookThreadMain()
+    {
+        try
+        {
+            // Force Win32 message queue creation before exposing _hookThreadId so
+            // PostThreadMessage(..., WM_QUIT) from Dispose() cannot race queue setup.
+            PeekMessage(out _, IntPtr.Zero, 0, 0, PmNoRemove);
+            Volatile.Write(ref _hookThreadId, GetCurrentThreadId());
+
+            try
+            {
+                if (!IsDisposed)
+                {
+                    IntPtr hookId = SetHook(_proc);
+                    Interlocked.Exchange(ref _hookID, hookId);
+                    if (hookId == IntPtr.Zero)
+                        Logger.Warn($"Nitro key: SetWindowsHookEx failed (error {Marshal.GetLastWin32Error()}).");
+                }
+            }
+            finally
+            {
+                try
+                {
+                    _hookReady?.Set();
+                }
+                catch (ObjectDisposedException) { }
+            }
+
+            if (Volatile.Read(ref _hookID) != IntPtr.Zero && !IsDisposed)
+            {
+                while (!IsDisposed && GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessage(ref msg);
+                }
+            }
+        }
+        finally
+        {
+            var h = Interlocked.Exchange(ref _hookID, IntPtr.Zero);
+            if (h != IntPtr.Zero)
+                UnhookWindowsHookEx(h);
+
+            Volatile.Write(ref _hookThreadId, 0);
+            GC.KeepAlive(_proc);
+        }
+    }
+
     private static IntPtr SetHook(LowLevelKeyboardProc proc)
     {
         try
         {
-            using var curProcess = Process.GetCurrentProcess();
-            using var curModule = curProcess.MainModule;
-            if (curModule?.ModuleName == null)
+            IntPtr hMod;
+            using (var curProcess = Process.GetCurrentProcess())
+            using (var curModule = curProcess.MainModule)
             {
-                Logger.Warn("Nitro key: could not resolve the current module name.");
-                return IntPtr.Zero;
+                hMod = curModule?.ModuleName is { } moduleName
+                    ? GetModuleHandle(moduleName)
+                    : GetModuleHandle(null);
             }
 
-            return SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
+            return SetWindowsHookEx(WH_KEYBOARD_LL, proc, hMod, 0);
         }
         catch (Exception ex)
         {
             Logger.Warn("Nitro key: hook installation failed.", ex);
             return IntPtr.Zero;
         }
+    }
+
+    internal bool HandleLowLevelNitroScanCode(int msg, uint scanCode, bool dispatchAsync = false)
+    {
+        if (!NitroScanCodes.Contains(scanCode))
+            return false;
+
+        if (msg is WM_KEYDOWN or WM_SYSKEYDOWN && _nitroKeyDebouncer.TryAcquire())
+        {
+            if (dispatchAsync)
+            {
+                // Dispatch asynchronously so WH_KEYBOARD_LL always returns in microseconds
+                // and Windows never silently detaches the low-level keyboard hook.
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    Logger.Info($"Nitro key: pressed (scanCode={scanCode}).");
+                    Raise();
+                });
+            }
+            else
+            {
+                Logger.Info($"Nitro key: pressed (scanCode={scanCode}).");
+                Raise();
+            }
+        }
+
+        return SwallowNitroKey;
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -231,23 +344,12 @@ public partial class NitroKeyHook : IDisposable
                 if (ShouldSuppressWinKey(WinKeyLocked, msg, kbd.vkCode, _suppressedWinKeys, _passedDownWinKeys))
                     return (IntPtr)1;
 
-                if (NitroScanCodes.Contains(kbd.scanCode))
-                {
-                    if (msg is WM_KEYDOWN or WM_SYSKEYDOWN && _nitroKeyDebouncer.TryAcquire())
-                    {
-                        Logger.Info($"Nitro key: pressed (scanCode={kbd.scanCode}).");
-                        // Dispatch asynchronously so WH_KEYBOARD_LL always returns in microseconds
-                        // and Windows never silently detaches the low-level keyboard hook.
-                        ThreadPool.QueueUserWorkItem(_ => Raise());
-                    }
-
-                    if (SwallowNitroKey)
-                        return (IntPtr)1;
-                }
+                if (HandleLowLevelNitroScanCode(msg, kbd.scanCode, dispatchAsync: true))
+                    return (IntPtr)1;
             }
         }
 
-        return CallNextHookEx(_hookID, nCode, wParam, lParam);
+        return CallNextHookEx(Volatile.Read(ref _hookID), nCode, wParam, lParam);
     }
 
     /// <summary>
@@ -311,11 +413,35 @@ public partial class NitroKeyHook : IDisposable
     }
 
     /// <summary>
-    /// Parses a complete <c>RAWINPUT</c> buffer (<c>RAWINPUTHEADER</c> followed by <c>RAWKEYBOARD</c>)
-    /// for legacy NitroSense 3.1 Fn backlight keys (<c>E0 6F</c> / <c>E0 70</c>).
+    /// Decodes raw-input keyboard scan codes requiring <c>RI_KEY_E0</c> key-down
+    /// (<c>(flags &amp; RI_KEY_BREAK) == 0</c>), recognizing the Nitro hardware key
+    /// (<c>E0 75</c>, <c>175</c>, <c>236</c>) and delegating legacy backlight keys to
+    /// <see cref="ParseLegacyBacklightKeyboardInput"/>.
     /// </summary>
-    internal static AcerRawHidEventKind ParseRawKeyboardBuffer(ReadOnlySpan<byte> buffer, uint headerSize)
+    internal static AcerRawHidEventKind ParseRawKeyboardInput(ushort makeCode, ushort flags)
     {
+        if ((flags & RiKeyE0) == 0 || (flags & RiKeyBreak) != 0)
+            return AcerRawHidEventKind.None;
+
+        if (NitroScanCodes.Contains(makeCode))
+            return AcerRawHidEventKind.NitroKey;
+
+        return ParseLegacyBacklightKeyboardInput(makeCode, flags);
+    }
+
+    /// <summary>
+    /// Parses a complete <c>RAWINPUT</c> buffer (<c>RAWINPUTHEADER</c> followed by <c>RAWKEYBOARD</c>)
+    /// for Nitro key (<c>E0 75</c>) and legacy NitroSense 3.1 Fn backlight keys (<c>E0 6F</c> / <c>E0 70</c>).
+    /// </summary>
+    internal static AcerRawHidEventKind ParseRawKeyboardBuffer(ReadOnlySpan<byte> buffer, uint headerSize) =>
+        ParseRawKeyboardBuffer(buffer, headerSize, out _);
+
+    internal static AcerRawHidEventKind ParseRawKeyboardBuffer(
+        ReadOnlySpan<byte> buffer,
+        uint headerSize,
+        out ushort makeCode)
+    {
+        makeCode = 0;
         const ulong RawKeyboardMinSize = 4; // MakeCode (u16) + Flags (u16)
         ulong bufferLength = (ulong)buffer.Length;
         if (headerSize < 4 || bufferLength < 4)
@@ -328,9 +454,9 @@ public partial class NitroKeyHook : IDisposable
         if (bufferLength < kbdOffset || bufferLength - kbdOffset < RawKeyboardMinSize)
             return AcerRawHidEventKind.None;
 
-        ushort makeCode = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice((int)kbdOffset, 2));
+        makeCode = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice((int)kbdOffset, 2));
         ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice((int)kbdOffset + 2, 2));
-        return ParseLegacyBacklightKeyboardInput(makeCode, flags);
+        return ParseRawKeyboardInput(makeCode, flags);
     }
 
     internal delegate void RawHidReportVisitor(ReadOnlySpan<byte> report);
@@ -413,13 +539,29 @@ public partial class NitroKeyHook : IDisposable
         }
         else if (dwType == RimTypeKeyboard)
         {
-            var kind = ParseRawKeyboardBuffer(span, headerSize);
-            if (kind is AcerRawHidEventKind.BacklightBrightnessUp or AcerRawHidEventKind.BacklightBrightnessDown)
-            {
+            DispatchRawKeyboardBuffer(span, headerSize);
+        }
+    }
+
+    internal void DispatchRawKeyboardBuffer(ReadOnlySpan<byte> span, uint headerSize)
+    {
+        var kind = ParseRawKeyboardBuffer(span, headerSize, out ushort makeCode);
+        switch (kind)
+        {
+            case AcerRawHidEventKind.NitroKey:
+                if (_nitroKeyDebouncer.TryAcquire())
+                {
+                    Logger.Info($"Nitro key: pressed (raw keyboard scanCode={makeCode}).");
+                    Raise();
+                }
+                break;
+
+            case AcerRawHidEventKind.BacklightBrightnessUp:
+            case AcerRawHidEventKind.BacklightBrightnessDown:
                 Logger.Info($"Backlight raw keyboard: observed {kind}.");
                 try { BacklightHidEvent?.Invoke(kind); }
                 catch (Exception ex) { Logger.Warn("Backlight raw keyboard: handler failed.", ex); }
-            }
+                break;
         }
     }
 
@@ -455,41 +597,73 @@ public partial class NitroKeyHook : IDisposable
 
     private void Raise()
     {
-        if (_disposed) return;
+        if (IsDisposed) return;
         try { NitroKeyPressed?.Invoke(this, EventArgs.Empty); }
         catch (Exception ex) { Logger.Warn("Nitro key: handler failed.", ex); }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposedState, 1) != 0)
+            return;
 
         if (_window != null)
         {
-            var rawInputSize = (uint)Marshal.SizeOf<RawInputDevice>();
-            var gamingRemove = new[]
+            try
             {
-                new RawInputDevice { UsagePage = AcerGamingPage, Usage = AcerGamingUsage, Flags = RidevRemove }
-            };
-            RegisterRawInputDevices(gamingRemove, 1, rawInputSize);
-
-            if (_rawKeyboardRegistered)
-            {
-                var keyboardRemove = new[]
+                var rawInputSize = (uint)Marshal.SizeOf<RawInputDevice>();
+                var gamingRemove = new[]
                 {
-                    new RawInputDevice { UsagePage = GenericDesktopPage, Usage = GenericKeyboardUsage, Flags = RidevRemove }
+                    new RawInputDevice { UsagePage = AcerGamingPage, Usage = AcerGamingUsage, Flags = RidevRemove }
                 };
-                RegisterRawInputDevices(keyboardRemove, 1, rawInputSize);
-            }
+                RegisterRawInputDevices(gamingRemove, 1, rawInputSize);
 
-            _window.DestroyHandle();
+                if (_rawKeyboardRegistered)
+                {
+                    var keyboardRemove = new[]
+                    {
+                        new RawInputDevice { UsagePage = GenericDesktopPage, Usage = GenericKeyboardUsage, Flags = RidevRemove }
+                    };
+                    RegisterRawInputDevices(keyboardRemove, 1, rawInputSize);
+                }
+
+                _window.DestroyHandle();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("Nitro key: raw-input cleanup failed.", ex);
+            }
         }
 
-        if (_hookID != IntPtr.Zero)
+        var hookThread = _hookThread;
+        if (hookThread != null)
         {
-            UnhookWindowsHookEx(_hookID);
-            _hookID = IntPtr.Zero;
+            try
+            {
+                _hookReady?.Wait(TimeSpan.FromMilliseconds(500));
+            }
+            catch (ObjectDisposedException) { }
+
+            uint tid = Volatile.Read(ref _hookThreadId);
+            if (tid != 0)
+                PostThreadMessage(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+
+            bool joined = Thread.CurrentThread == hookThread || hookThread.Join(TimeSpan.FromSeconds(2));
+            if (!joined)
+            {
+                Logger.Warn("Nitro key: hook thread did not exit within timeout; best-effort unhooking.");
+                var h = Interlocked.Exchange(ref _hookID, IntPtr.Zero);
+                if (h != IntPtr.Zero)
+                    UnhookWindowsHookEx(h);
+            }
+            else
+            {
+                _hookReady?.Dispose();
+            }
+        }
+        else
+        {
+            _hookReady?.Dispose();
         }
     }
 
@@ -532,7 +706,43 @@ public partial class NitroKeyHook : IDisposable
         public IntPtr WParam;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    private static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [DllImport("user32.dll")]
+    private static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostThreadMessage(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
@@ -544,7 +754,7 @@ public partial class NitroKeyHook : IDisposable
     private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GetModuleHandle(string lpModuleName);
+    private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterRawInputDevices(

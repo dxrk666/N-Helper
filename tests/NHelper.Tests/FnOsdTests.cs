@@ -1094,10 +1094,17 @@ public class FnOsdTests
             AcerRawHidEventKind.None,
             NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x70, 0x00), HeaderSize));
 
-        // 0x75 Nitro key is left completely untouched by the legacy backlight raw keyboard parser
+        // 0x75 Nitro key is left completely untouched by the legacy backlight parser,
+        // while ParseRawKeyboardBuffer recognizes E0 0x75 key-down as NitroKey and ignores key-up
         Assert.Equal(
             AcerRawHidEventKind.None,
+            NitroKeyHook.ParseLegacyBacklightKeyboardInput(0x75, NitroKeyHook.RiKeyE0));
+        Assert.Equal(
+            AcerRawHidEventKind.NitroKey,
             NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x75, NitroKeyHook.RiKeyE0), HeaderSize));
+        Assert.Equal(
+            AcerRawHidEventKind.None,
+            NitroKeyHook.ParseRawKeyboardBuffer(BuildRawKeyboard(NitroKeyHook.RimTypeKeyboard, 0x75, (ushort)(NitroKeyHook.RiKeyE0 | NitroKeyHook.RiKeyBreak)), HeaderSize));
 
         // Non-keyboard dwType (RIM_TYPEHID = 2) is ignored by ParseRawKeyboardBuffer
         Assert.Equal(

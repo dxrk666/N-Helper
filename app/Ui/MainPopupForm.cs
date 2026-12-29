@@ -77,6 +77,9 @@ public sealed class MainPopupForm : NForm
         }
     }
     internal string HeaderSubtitleTextForTest => GetHeaderSubtitleText();
+    internal bool IsWinLockButtonActiveForTest => _btnWinLock.Active;
+    internal Task LastEngineActionTaskForTest { get; private set; } = Task.CompletedTask;
+    internal void InvokeWinLockClickForTest() => OnWinLockButtonClicked();
 
     private IReadOnlyList<PowerProfile> _displayedModes = Array.Empty<PowerProfile>();
     private PopupLayoutState? _lastDynamicLayout;
@@ -104,6 +107,8 @@ public sealed class MainPopupForm : NForm
         int Pad);
 
     public DateTime LastHiddenUtc { get; private set; } = DateTime.MinValue;
+    public DateTime LastDeactivatedHideUtc { get; private set; } = DateTime.MinValue;
+    internal void MarkDeactivatedHideForTest(DateTime utc) => LastDeactivatedHideUtc = utc;
 
     public void HoldOpenBriefly(int milliseconds = 1500)
     {
@@ -362,6 +367,7 @@ public sealed class MainPopupForm : NForm
         _isVisible = Visible;
         if (Visible)
         {
+            LastDeactivatedHideUtc = DateTime.MinValue;
             bool allowFade = !_engine.IsPreviewMode || BypassPreviewModeForFadeTests;
             if (_fadeArmed && allowFade)
             {
@@ -405,6 +411,7 @@ public sealed class MainPopupForm : NForm
             if (ContainsFocus || _hasOwnedChildFocused()) return;
             if (Bounds.Contains(Cursor.Position)) return;
             CancelFadeInAndResetOpacity();
+            LastDeactivatedHideUtc = DateTime.UtcNow;
             Hide();
         }));
     }
@@ -957,12 +964,7 @@ public sealed class MainPopupForm : NForm
             Secondary = true,
             ActiveColor = Color.Empty
         };
-        _btnWinLock.Click += (_, _) =>
-        {
-            HoldOpenBriefly(1200);
-            bool target = !_engine.WinKeyLocked;
-            RunEngineAction(() => _engine.SetWinKeyLock(target));
-        };
+        _btnWinLock.Click += (_, _) => OnWinLockButtonClicked();
 
         _secFooter.Controls.Add(_btnOsd);
         _secFooter.Controls.Add(_btnWinLock);
@@ -1903,11 +1905,8 @@ public sealed class MainPopupForm : NForm
 
             if (_engine.IsPreviewMode)
                 ApplyAcerServiceList(_engine.PreviewAcerServices);
-            else if (refreshStartup)
-            {
-                _ = RefreshAcerServicesStatusAsync();
-                _engine.RefreshHardwareUiStateOnPopupOpen();
-            }
+            if (refreshStartup)
+                RefreshAsyncStateOnPopupShown();
 
             RebuildDynamicSections();
 
@@ -2044,7 +2043,7 @@ public sealed class MainPopupForm : NForm
             {
                 if (_cachedStartupChecked.HasValue)
                     _chkStartup.Checked = _cachedStartupChecked.Value;
-                if (refreshStartup || !_cachedStartupChecked.HasValue)
+                if (!refreshStartup && !_cachedStartupChecked.HasValue)
                     RefreshStartupCheckedAsync();
             }
 
@@ -2139,17 +2138,73 @@ public sealed class MainPopupForm : NForm
         }
     }
 
-    private void RunEngineAction(Action action)
+    internal void RefreshAsyncStateOnPopupShown()
+    {
+        if (IsDisposed)
+            return;
+
+        if (_engine.IsPreviewMode)
+        {
+            _engine.RefreshHardwareUiStateOnPopupOpen();
+            return;
+        }
+
+        _ = RefreshAcerServicesStatusAsync();
+        _engine.RefreshHardwareUiStateOnPopupOpen();
+        RefreshStartupCheckedAsync();
+    }
+
+    private void OnWinLockButtonClicked()
+    {
+        HoldOpenBriefly(1200);
+        bool target = !_engine.WinKeyLocked;
+        RunEngineAction(
+            () => _engine.SetWinKeyLock(target),
+            onCompletedOnUi: RefreshWinLockButton);
+    }
+
+    private void RefreshWinLockButton()
+    {
+        if (IsDisposed) return;
+        _btnWinLock.Active = _engine.WinKeyLocked;
+    }
+
+    private void RunEngineAction(Action action, Action? onCompletedOnUi = null)
     {
         if (_engine.IsPreviewMode)
         {
             action();
+            if (onCompletedOnUi != null && !IsDisposed)
+                onCompletedOnUi();
+            LastEngineActionTaskForTest = Task.CompletedTask;
             return;
         }
-        _ = Task.Run(() =>
+        LastEngineActionTaskForTest = Task.Run(() =>
         {
-            try { action(); }
-            catch (Exception ex) { Logger.Warn("UI: background engine action failed.", ex); }
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("UI: background engine action failed.", ex);
+            }
+            finally
+            {
+                if (onCompletedOnUi != null && IsHandleCreated && !IsDisposed)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(() =>
+                        {
+                            if (!IsDisposed)
+                                onCompletedOnUi();
+                        }));
+                    }
+                    catch (ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
+                }
+            }
         });
     }
 
@@ -2302,13 +2357,17 @@ public sealed class MainPopupForm : NForm
 
     private void OnEngineStateChanged()
     {
-        if (IsDisposed) return;
+        if (IsDisposed || !IsHandleCreated) return;
         if (InvokeRequired)
         {
-            try { BeginInvoke(new Action(OnEngineStateChanged)); } catch { }
+            try { BeginInvoke(new Action(OnEngineStateChanged)); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
             return;
         }
-        if (IsDisposed || !Visible) return;
+        if (IsDisposed) return;
+        _btnWinLock.Active = _engine.WinKeyLocked;
+        if (!Visible) return;
         HoldOpenBriefly(800);
         RefreshFromEngine();
     }

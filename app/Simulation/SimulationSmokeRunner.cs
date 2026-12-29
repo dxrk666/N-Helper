@@ -640,21 +640,23 @@ internal static class SimulationSmokeRunner
 
         int writesBefore = backend.WinLockWrites;
 
-        bool lockOk = AcerWmiManager.SetHardwareWinLock(true);
-        engine.RefreshHardwareWinLockReadOnly("smoke");
+        // Lock directly through engine so NHelperEngine's hardware-first WinLock path executes and writes WMI byte 3 = 0.
+        engine.SetWinKeyLock(true, showOsd: false);
         bool? lockedReadback = AcerWmiManager.GetHardwareWinLock();
         Application.DoEvents();
 
-        if (!lockOk)
-            failures.Add("SetHardwareWinLock(true) returned false on a WinLock-capable profile.");
         if (lockedReadback != true)
             failures.Add($"GetHardwareWinLock() after locking expected True, got {lockedReadback?.ToString() ?? "null"}.");
         if (!engine.WinKeyLocked)
-            failures.Add("Engine.WinKeyLocked did not reflect hardware WinLock ON after refresh.");
+            failures.Add("Engine.WinKeyLocked did not reflect hardware WinLock ON after SetWinKeyLock(true).");
+        if (!engine.HardwareWinKeyLocked)
+            failures.Add("Engine.HardwareWinKeyLocked was False after SetWinKeyLock(true) on a WinLock-capable profile.");
+        if (engine.SoftwareWinKeyLocked)
+            failures.Add("Engine.SoftwareWinKeyLocked was True after hardware SetWinKeyLock(true); software hook should stay OFF.");
         if (profile.WinLockInvertedByte3 && !backend.WinLock)
-            failures.Add("Backend.WinLock was False after SetHardwareWinLock(true) under inverted byte 3 semantics.");
+            failures.Add("Backend.WinLock was False after SetWinKeyLock(true) under inverted byte 3 semantics.");
 
-        // Unlock through engine so NHelperEngine's hardware-unlock path executes and writes WMI byte 3 = 1.
+        // Unlock directly through engine so NHelperEngine's hardware-unlock path executes and writes WMI byte 3 = 1.
         engine.SetWinKeyLock(false, showOsd: false);
         bool? unlockedReadback = AcerWmiManager.GetHardwareWinLock();
         Application.DoEvents();
@@ -663,6 +665,10 @@ internal static class SimulationSmokeRunner
             failures.Add($"GetHardwareWinLock() after unlocking expected False, got {unlockedReadback?.ToString() ?? "null"}.");
         if (engine.WinKeyLocked)
             failures.Add("Engine.WinKeyLocked remained True after SetWinKeyLock(false).");
+        if (engine.HardwareWinKeyLocked)
+            failures.Add("Engine.HardwareWinKeyLocked remained True after SetWinKeyLock(false).");
+        if (engine.SoftwareWinKeyLocked)
+            failures.Add("Engine.SoftwareWinKeyLocked was True after hardware SetWinKeyLock(false).");
         if (profile.WinLockInvertedByte3 && backend.WinLock)
             failures.Add("Backend.WinLock remained True after unlocking under inverted byte 3 semantics.");
 
