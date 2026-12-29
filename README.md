@@ -73,22 +73,22 @@ N-Helper probes your laptop's real hardware interfaces (Acer WMI, EC HID, CPU ve
 
 | Category | Capabilities |
 |---|---|
-| **Performance Modes** | `Eco` / `Quiet` / `Balanced` / `Performance` / `Turbo` (filtered by model & AC/DC) + physical **Nitro** / **Mode** key hooks |
-| **Fan Control** | `Auto` / `Max` / 60 FPS **CPU & GPU curves** per profile, Fan Ramp Smoothing, **CoolBoost**, **Anti-Throttle** boost, **Custom Fan Failsafe** (CPU sensor loss → `Auto`), and non-disableable **95 °C / 98 °C** thermal floor (`>= 85%` at `95 °C`, `100%` at `98 °C`) |
-| **AMD Ryzen CPU** | Live `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM`, and **Ryzen SMU** wattage/temp limits (5 presets) via [PawnIO](https://pawnio.eu/) for **Ryzen 4000/5000** (Renoir / Lucienne / Cezanne, mailbox `0x03B10564`, All-Core Curve Optimizer `0x55` on Cezanne) and **Rembrandt / Phoenix / Hawk Point+** (`0x03B10578`, CO `0x4C`) |
+| **Performance Modes** | NitroSense 3.x–5.0 `Eco` / `Quiet` / `Balanced` / `Performance` / `Turbo` (filtered by model & AC/DC, including automatic `WindowsPowerPlan` mode channel on legacy CoolBoost models with zero WMI `0x0B` writes) + dedicated-thread **Nitro** / **Mode** key hooks (`WH_KEYBOARD_LL` + `RawInput` `E0 75` fallback) with popup toggle |
+| **Fan Control** | `Auto` / `Max` / 60 FPS **CPU & GPU curves** per profile, Fan Ramp Smoothing, **CoolBoost**, hardened **Anti-Throttle** boost (9 °C release hysteresis, 50 s hold/cooldown), **Custom Fan Failsafe** (CPU sensor loss → `Auto`), and non-disableable **95 °C / 98 °C** thermal floor (`>= 85%` at `95 °C`, `100%` at `98 °C`) |
+| **AMD Ryzen CPU** | Live `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM`, and **Ryzen SMU** wattage/temp limits (5 presets) with automatic **stock PM-table baseline restore** (`STAPM / Slow / Fast / TempLimitC`) when leaving custom-limit profiles via [PawnIO](https://pawnio.eu/) for **Ryzen 4000/5000** (Renoir / Lucienne / Cezanne, mailbox `0x03B10564`, All-Core Curve Optimizer `0x55` on Cezanne) and **Rembrandt / Phoenix / Hawk Point+** (`0x03B10578`, CO `0x4C`) |
 | **Intel Core CPU** | Lower-only **PL1 / PL2** power caps (`MSR 0x610`, bounded by `MCHBAR 0x59A0`), Windows EPP, and CPU Boost via PawnIO |
 | **NVIDIA GPU & MUX** | Strict **D3 sleep** respect, BIOS MUX (`Hybrid / Discrete`), **Advanced Optimus (DDS)** detection, WhisperMode, OC, plus independent **Thermal Target** and **Clock Cap** at stock `0/0` offsets (without arming GPU OC or waking D3 GPUs) |
 | **Display** | Refresh rate control, adaptive **Auto AC / Battery** switching, and **LCD Overdrive** |
-| **Keyboard & Audio** | Auto **4-Zone RGB** (LightingHID `0xFF5A` / WMI effects, color, brightness; respects **Windows 11 Dynamic Lighting**) or **Single-Color** stepped brightness + 30s Auto-Off; **DTS:X / TrueHarmony** presets |
+| **Keyboard & Audio** | Auto **4-Zone RGB** (LightingHID `0xFF5A` / **NitroSense 3.1+ WMI** effects, color, quick brightness steps preserving per-zone colors; respects **Windows 11 Dynamic Lighting**) or **Single-Color** stepped brightness + 30s Auto-Off + non-polling `Fn` backlight sync; **DTS:X / TrueHarmony** presets |
 | **Battery & System** | **80% Charge Limit**, Calibration (power-scheme protected), Health (`mWh` & cycles), USB Charging, Keep Awake, Mic Pin, Acer Services toggle, BIOS WMI viewer, Boot Logo, JSON Backup, redacted Diagnostics ZIP |
-| **Gaming & Safety** | **Per-App Profiles**, **Scenes** (AC/DC auto-switch), non-injected **Telemetry OSD 2.0** (`Compact` & `Card` with live dGPU `MHz`, auto-hidden in D3), push-based **Auto Anti-Cheat Pause**, and **CrashGuard** recovery |
+| **Gaming & Safety** | **Per-App Profiles**, **Scenes** (AC/DC auto-switch), **hardware-first bidirectional WinLock** (`Get/SetGamingProfile(0)` with software-hook fallback), non-injected **Telemetry OSD 2.0** (`Compact` & `Card` with live dGPU `MHz`, auto-hidden in D3), push-based **Auto Anti-Cheat Pause**, and **CrashGuard** recovery |
 | **Personalization** | Dark / Light / System themes, **4 Brand Accents** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), optional **Popup Fade In** (off by default), **EN / RU** UI, manual GitHub update check |
 
 ---
 
 ## Supported Hardware
 
-N-Helper works generically across Acer gaming laptops without per-model hardcoding:
+N-Helper works generically across **NitroSense 3.x–5.0** and **PredatorSense** generations without per-model hardcoding (verified via offline model-matrix emulation across 80 OEM models / 14 hardware archetypes, including legacy CoolBoost laptops such as `AN515-45`):
 
 - **Acer Nitro 5** (`AN515-*`, `AN517-*`)
 - **Acer Nitro 16 / 17** (`AN16-*`, `AN17-*`)
@@ -100,6 +100,7 @@ N-Helper works generically across Acer gaming laptops without per-model hardcodi
 
 - **Acer Nitro V 16** (`ANV16-41` — AMD Ryzen 7 8845HS, RTX 4050) — primary development machine, full support
 - **Acer Nitro V 15** (`ANV15-51` — Intel Core i5-13420H, RTX 3050)
+- **Acer Nitro 5** (`AN515-45` — AMD Ryzen 5000, legacy NitroSense 3.1 / CoolBoost) — verified via diagnostics replay
 
 > Not seeing a feature on your model? Open a [Model Support Issue](https://github.com/dxrk666/N-Helper/issues/new?template=model_support.yml) and attach `NHelper-Diagnostics-*.zip` from **Extra → System → Diagnostics** (serial numbers, usernames, and hardware UUIDs are automatically redacted).
 
@@ -133,12 +134,30 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) 
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Run full unit test suite (868 tests)
+# Run full unit test suite (999 tests)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Build lightweight single-file executable (~2.5 MB)
 dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o dist
 ```
+
+### Offline Hardware Emulation & Diagnostics Replay
+
+```powershell
+# Launch UI against a built-in virtual model archetype (e.g. anv16-41, an515-45, ph16-71)
+NHelper.exe --simulate anv16-41
+
+# Launch UI against a local NitroSense 3/4/5 OEM .ini profile
+NHelper.exe --simulate-ini path\to\model.ini
+
+# Replay a user NHelper-Diagnostics-*.zip bundle offline
+NHelper.exe --replay path\to\NHelper-Diagnostics-*.zip
+
+# Run headless model-matrix smoke suite
+NHelper.exe --simulate-smoke [--ini-dir <dir>] [--replay-zip <zip>]
+```
+
+All simulation and replay modes run strictly isolated in memory from host WMI/EC/PawnIO transports, persisted settings, and any live tray instance.
 
 ---
 

@@ -73,22 +73,22 @@ N-Helper определяет реальные интерфейсы ноутбу
 
 | Раздел | Функции |
 |---|---|
-| **Режимы питания** | `Эко` / `Тихий` / `Баланс` / `Произв.` / `Турбо` (по возможностям модели и AC/DC) + перехват клавиш **Nitro** / **Mode** |
-| **Вентиляторы** | `Авто` / `Макс` / 60 FPS **кривые CPU и GPU** по профилям, плавность спада (Fan Ramp), **CoolBoost**, **Анти-троттлинг**, **Custom Fan Failsafe** (потеря датчика CPU → `Авто`) и неотключаемый **термопорог 95 °C / 98 °C** (`>= 85%` при `95 °C`, `100%` при `98 °C`) |
-| **AMD Ryzen** | Живые `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM` и лимиты **Ryzen SMU** (5 пресетов) через [PawnIO](https://pawnio.eu/) для **Ryzen 4000/5000** (Renoir / Lucienne / Cezanne, mailbox `0x03B10564`, All-Core Curve Optimizer `0x55` на Cezanne) и **Rembrandt / Phoenix / Hawk Point+** (`0x03B10578`, CO `0x4C`) |
+| **Режимы питания** | NitroSense 3.x–5.0: `Эко` / `Тихий` / `Баланс` / `Произв.` / `Турбо` (по возможностям модели и AC/DC, включая автоматический канал `WindowsPowerPlan` на старых моделях CoolBoost без записи в WMI `0x0B`) + перехват клавиш **Nitro** / **Mode** в выделенном потоке (`WH_KEYBOARD_LL` + резерв `RawInput` `E0 75`) с переключением окна (show/hide) |
+| **Вентиляторы** | `Авто` / `Макс` / 60 FPS **кривые CPU и GPU** по профилям, плавность спада (Fan Ramp), **CoolBoost**, усиленный **Анти-троттлинг** (гистерезис отпускания 9 °C, удержание/кулдаун 50 с), **Custom Fan Failsafe** (потеря датчика CPU → `Авто`) и неотключаемый **термопорог 95 °C / 98 °C** (`>= 85%` при `95 °C`, `100%` при `98 °C`) |
+| **AMD Ryzen** | Живые `Vcore`, `STAPM / Slow / Fast`, `Radeon iGPU % / VRAM` и лимиты **Ryzen SMU** (5 пресетов) с автоматическим **восстановлением стокового baseline PM-таблицы** (`STAPM / Slow / Fast / TempLimitC`) при выходе из профилей с кастомными лимитами через [PawnIO](https://pawnio.eu/) для **Ryzen 4000/5000** (Renoir / Lucienne / Cezanne, mailbox `0x03B10564`, All-Core Curve Optimizer `0x55` на Cezanne) и **Rembrandt / Phoenix / Hawk Point+** (`0x03B10578`, CO `0x4C`) |
 | **Intel Core** | Понижающие лимиты **PL1 / PL2** (`MSR 0x610`, не выше потолка `MCHBAR 0x59A0`), Windows EPP и CPU Boost через PawnIO |
 | **NVIDIA GPU и MUX** | Строгий сон **D3**, BIOS MUX (`Гибрид / Дискрет.`), **Advanced Optimus (DDS)**, WhisperMode, разгон, а также независимые **Thermal Target** и **Clock Cap** на стоковых офсетах `0/0` (без активации GPU OC и пробуждения GPU из D3) |
 | **Экран** | Частота обновления, адаптивное автопереключение **Сеть / Батарея** и **LCD Overdrive** |
-| **Клавиатура и звук** | Авто **4-Zone RGB** (LightingHID `0xFF5A` / WMI эффекты, цвет, яркость; учёт **Windows 11 Dynamic Lighting**) или **одноцветная** яркость + автовыключение 30с; **DTS:X / TrueHarmony** |
+| **Клавиатура и звук** | Авто **4-Zone RGB** (LightingHID `0xFF5A` / WMI-эффекты **NitroSense 3.1+**, цвет, быстрые шаги яркости с сохранением цветов по зонам; учёт **Windows 11 Dynamic Lighting**) или **одноцветная** яркость + автовыключение 30с + синхронизация подсветки по `Fn` без опроса; **DTS:X / TrueHarmony** |
 | **Батарея и система** | **Лимит заряда 80%**, калибровка (с защитой схемы питания), здоровье (`mWh` и циклы), USB-зарядка, Keep Awake, Mic Pin, службы Acer, BIOS WMI, Boot Logo, бэкап JSON, обезличенный ZIP диагностики |
-| **Игры и безопасность** | **Автопрофили приложений**, **Сцены** (AC/DC), **Telemetry OSD 2.0** без DLL-инъекций (`Compact` и `Card` с частотой dGPU в `MHz`, автоскрытие в D3), push-режим **Авто-Античит** и **CrashGuard** |
+| **Игры и безопасность** | **Автопрофили приложений**, **Сцены** (AC/DC), **аппаратно-первичный двусторонний WinLock** (`Get/SetGamingProfile(0)` с программным резервом), **Telemetry OSD 2.0** без DLL-инъекций (`Compact` и `Card` с частотой dGPU в `MHz`, автоскрытие в D3), push-режим **Авто-Античит** и **CrashGuard** |
 | **Оформление** | Тёмная / Светлая / Системная темы, **4 акцента** (`Nitro Orange`, `Nitro Red`, `Predator Blue`, `Emerald`), опциональный **Popup Fade In** (выкл. по умолчанию), **RU / EN**, ручная проверка обновлений |
 
 ---
 
 ## Поддерживаемые ноутбуки
 
-N-Helper работает универсально на игровых ноутбуках Acer без жёсткой привязки к конкретной модели:
+N-Helper работает универсально на поколениях **NitroSense 3.x–5.0** и **PredatorSense** без жёсткой привязки к конкретной модели (проверено офлайн-эмуляцией матрицы из 80 OEM-моделей / 14 аппаратных архетипов, включая старые ноутбуки с CoolBoost вроде `AN515-45`):
 
 - **Acer Nitro 5** (`AN515-*`, `AN517-*`)
 - **Acer Nitro 16 / 17** (`AN16-*`, `AN17-*`)
@@ -100,6 +100,7 @@ N-Helper работает универсально на игровых ноут�
 
 - **Acer Nitro V 16** (`ANV16-41` — AMD Ryzen 7 8845HS, RTX 4050) — основная тестовая машина, полная поддержка
 - **Acer Nitro V 15** (`ANV15-51` — Intel Core i5-13420H, RTX 3050)
+- **Acer Nitro 5** (`AN515-45` — AMD Ryzen 5000, старый NitroSense 3.1 / CoolBoost) — проверено воспроизведением диагностики пользователя
 
 > Если на вашей модели какая-то функция работает иначе — создайте [Model Support Issue](https://github.com/dxrk666/N-Helper/issues/new?template=model_support.yml) и приложите `NHelper-Diagnostics-*.zip` из **Дополнительно → Система → Диагностика** (серийные номера, имена пользователей и UUID автоматически вырезаются).
 
@@ -133,12 +134,30 @@ N-Helper работает универсально на игровых ноут�
 git clone https://github.com/dxrk666/N-Helper.git
 cd N-Helper
 
-# Прогон всех юнит-тестов (868 тестов)
+# Прогон всех юнит-тестов (999 тестов)
 dotnet test tests/NHelper.Tests/NHelper.Tests.csproj -c Release
 
 # Сборка лёгкого single-file exe (~2.5 МБ)
 dotnet publish app/NHelper.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o dist
 ```
+
+### Офлайн-эмуляция железа и воспроизведение диагностики
+
+```powershell
+# Запуск UI на встроенном виртуальном архетипе модели (например, anv16-41, an515-45, ph16-71)
+NHelper.exe --simulate anv16-41
+
+# Запуск UI по локальному OEM .ini профилю NitroSense 3/4/5
+NHelper.exe --simulate-ini path\to\model.ini
+
+# Офлайн-воспроизведение архива диагностики пользователя NHelper-Diagnostics-*.zip
+NHelper.exe --replay path\to\NHelper-Diagnostics-*.zip
+
+# Запуск headless smoke-прогона матрицы моделей
+NHelper.exe --simulate-smoke [--ini-dir <dir>] [--replay-zip <zip>]
+```
+
+Все режимы эмуляции и воспроизведения работают строго изолированно в памяти от реальных транспортов WMI/EC/PawnIO, сохранённых настроек и запущенного экземпляра в трее.
 
 ---
 

@@ -2,6 +2,27 @@
 
 All notable changes to **N-Helper** are documented in this file.
 
+## [1.4.0] - 2026-12-29
+
+- **Legacy NitroSense 3.x & Broad Acer Hardware Support:**
+  - Added automatic `WindowsPowerPlan` power-mode channel for legacy NitroSense 3.x / CoolBoost models (e.g., Nitro `AN515-45`, BIOS `V1.08`) with zero WMI `0x0B` writes, including when `ManageCpuPower` is disabled.
+  - Added NitroSense 3.1 4-zone WMI RGB support and Row A1b quick brightness steps (`0% / 25 / 50 / 75 / 100`) preserving per-zone colors.
+  - Added non-polling `Fn` keyboard backlight synchronization via legacy raw keyboard scan codes (`E0 6F` / `E0 70`) and firmware `APGeEvent` backlight hotkey notifications, plus `EcProbe` v16.
+- **Hardware-First WinLock:**
+  - Unified bidirectional hardware WinLock via `GetGamingProfile(0)` / `SetGamingProfile(0)` (`0x00000002` lock / `0x01000002` unlock) serialized with `_winLockIoGate` (without polling), post-show async popup sync (`RefreshAsyncStateOnPopupShown`), UI-thread button refresh, and automatic software `WH_KEYBOARD_LL` fallback when hardware WinLock is unsupported or refused by BIOS.
+- **Nitro Key Hook & Popup Toggle Reliability:**
+  - Moved `WH_KEYBOARD_LL` (`SetWindowsHookEx` / `UnhookWindowsHookEx`) in `NitroKeyHook` onto a dedicated background thread with its own Win32 `GetMessage` / `DispatchMessage` loop and microsecond-fast `HookCallback` (moving logging and event dispatch off the hook thread) to prevent Windows' silent `LowLevelHooksTimeout` detach during UI work.
+  - Added `RimTypeKeyboard` raw-input fallback recognizing Nitro key-down (`E0 75` / scan code `117`, plus `175` and `236`) deduplicated through `_nitroKeyDebouncer` while keeping `WH_KEYBOARD_LL` key swallowing intact.
+  - Made the Nitro key `open` action a reliable show/hide popup toggle across pinned and unpinned states with Win32 `IsWindowVisible` desync handling and a 250 ms `Deactivate` auto-hide race guard.
+- **Anti-Throttle & AMD SMU Baseline Restore:**
+  - Hardened Anti-Throttle with 9 °C release hysteresis, 50 s hold/cooldown pacing, WMI write deduplication, and clean pre-mode release.
+  - Added automatic capture of stock Ryzen PM-table limits (`STAPM`, `Slow`, `Fast`, and `TempLimitC`) in `AmdRyzenSmuManager` and clean baseline restoration when switching to profiles without custom SMU limits.
+- **Offline Hardware Emulation, Replay & Model-Matrix Testing:**
+  - Added an in-memory virtual hardware backend (`app/Simulation/`: WMI, EC HID, Windows Power Plans, AMD SMU, LightingHID, and isolated in-memory settings) with strict host isolation from live daily-driver N-Helper instances, real hardware transports, and `%LOCALAPPDATA%` / `HKCU\Software\NHelper`.
+  - Added `NitroSenseIniProfileLoader` (NitroSense 3 and NitroSense 4/5 OEM `.ini` schemas), `DiagnosticZipProfileLoader` (`NHelper-Diagnostics-*.zip` replay), a 10-archetype built-in `SimulationCatalog`, and CLI flags `--simulate`, `--simulate-ini`, `--replay`, and headless `--simulate-smoke` (`--ini-dir`, `--replay-zip`).
+- **Tests:**
+  - 999 tests total (+131 over `v1.3.5`), adding `AcerCapabilitiesTests`, `AcerSmbiosTests`, `AmdRyzenSmuTests`, `KeyboardRgbAndTimeoutTests`, `SimulationModelMatrixTests`, `SimulationProfileLoaderTests`, and `WinLockAndNitroKeyToggleTests`, plus headless model-matrix smoke verification across 80 OEM models / 14 hardware archetypes.
+
 ## [1.3.5] - 2026-12-25
 
 - **Capabilities & Power Modes:**
